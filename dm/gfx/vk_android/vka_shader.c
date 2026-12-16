@@ -418,11 +418,16 @@ static int sh_put(uint64_t key, const vka_shlib *L, uint64_t ch, vka_shader *s) 
 }
 
 static const char *stage_name(int s) { static const char *n[] = {"vertex", "tess control", "tess evaluation", "geometry", "fragment", "compute", "task", "mesh"}; return s >= 0 && s < 8 ? n[s] : "?"; }
+// DM_VK_BARY_FLAT=1 (restart, default off): a pixel shader needing VK_KHR_fragment_shader_barycentric on a device without it is approximated instead of refused
+// (vka_spv_bary_flat: PerVertexKHR as Flat, the built-ins as (1/3, 1/3, 1/3)). A diagnostic only, never the shader's own result and never called fixed: it tells a
+// hang or a black picture caused by the refused draws from one in the work that ran. Read once, because refusals and modules are cached
+static int bary_flat_on(void) { static int v = -1; if (v < 0) v = VKA_ENV("DM_VK_BARY_FLAT", 0) != 0; return v; }
+static _Atomic uint64_t g_bary_flat_ok, g_bary_flat_refused;   // modules, not shaders: lib_words makes every variant and retype from these words
 // What the replay cannot run yet, decided once per shader: refused shaders keep their entry, so the draws that use them are skipped and counted
 static const char *refusal(const vka_shlib *L, const dmsh_vk_entry *e) {
     if (e->flags & (DMSH_VK_F_NV_PASSTHROUGH | DMSH_VK_F_NV_VIEWPORT)) return "NV-only geometry passthrough / viewport mask (a library built before the gs_passthrough answer)";
     if (e->flags & DMSH_VK_F_INTERLOCK) return "fragment shader interlock";
-    if ((e->flags & DMSH_VK_F_BARYCENTRIC) && !V.barycentric) return "a fragment shader needing VK_KHR_fragment_shader_barycentric / PerVertexKHR on a device without fragmentShaderBarycentric";
+    if ((e->flags & DMSH_VK_F_BARYCENTRIC) && !V.barycentric && !bary_flat_on()) return "a fragment shader needing VK_KHR_fragment_shader_barycentric / PerVertexKHR on a device without fragmentShaderBarycentric (DM_VK_BARY_FLAT=1: a diagnostic Flat approximation, not the shader's own result)";
     if (e->stage == DMSH_VK_STAGE_GS && !V.geom) return "a geometry shader on a device without geometryShader";
     if ((e->stage == DMSH_VK_STAGE_TCS || e->stage == DMSH_VK_STAGE_TES) && !V.tess) return "a tessellation shader on a device without tessellationShader";
     // NVN2 task and mesh programs, and the pixel shaders that read their per-primitive outputs (valid only in a mesh pipeline): only with VK_EXT_mesh_shader (vka_dev.c)
@@ -433,7 +438,13 @@ static const char *refusal(const vka_shlib *L, const dmsh_vk_entry *e) {
         if (!inv || inv > (V.memu ? V.props.limits.maxComputeWorkGroupInvocations : e->stage == DMSH_VK_STAGE_TS ? V.task_inv : V.mesh_inv)) return "a task / mesh workgroup larger than the device's (maxTaskWorkGroupInvocations / maxMeshWorkGroupInvocations)";
     }
     const dmsh_vk_bind *b = vka_shlib_binds(L, e);
-    for (unsigned i = 0; i < e->bind_count; i++) if (b[i].kind == DMSH_VK_KIND_UNKNOWN) return "a binding the build could not place";
+    for (unsigned i = 0; i < e->bind_count; i++) {
+        if (b[i].kind == DMSH_VK_KIND_UNKNOWN) return "a binding the build could not place";
+        if (b[i].flags & VKA_BF_ATOMIC64) {   // 64-bit image atomics: an R64ui storage image or nothing, never its own RG32 view (vka_bind.h, vka_tex.c)
+            if (b[i].desc != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) return "64-bit image atomics (R64ui) on a binding that is not a storage image";
+            if (!V.image_atomic64) return "64-bit image atomics (R64ui) on a device without VK_EXT_shader_image_atomic_int64, shaderImageInt64Atomics, shaderInt64 and R64_UINT storage atomics (the device line says which)";
+        }
+    }
     return NULL;
 }
 // A module of a stage sg_plan runs as one lane (no subgroup operations there on this device, or a subgroup size the library is not right for that cannot be pinned) has them
@@ -521,6 +532,23 @@ static void prep_words(const dmsh_vk_entry *e, uint64_t key, uint32_t **w, size_
 // vertex shader: every module of it is made from its words with those inputs flat (vka_memu_fs_flat), so the variants and retypes made from them are too
 static uint32_t *lib_words(const vka_shlib *L, const dmsh_vk_entry *e, const dmsh_vk_module *m, size_t *nb, char *err, size_t errn) {
     uint32_t *w = vka_shlib_spirv(L, m, nb, err, errn);
+    if (w && e && e->stage == DMSH_VK_STAGE_FS && (e->flags & DMSH_VK_F_BARYCENTRIC) && !V.barycentric) {
+        // DM_VK_BARY_FLAT (bary_flat_on above), in lib_words so every variant and retype is made from the approximated words. Fail closed: a module the rewrite
+        // cannot take is refused by name, never handed to the driver with the extension still in it
+        if (!bary_flat_on()) { free(w); snprintf(err, errn, "shader %016llx: VK_KHR_fragment_shader_barycentric on a device without it, and DM_VK_BARY_FLAT is off", (unsigned long long)e->key); return NULL; }
+        size_t on = 0; int npv = 0, nba = 0; char e2[256] = "";
+        uint32_t *o = vka_spv_bary_flat(w, *nb / 4, &on, &npv, &nba, e2, sizeof e2);
+        if (!o) {
+            uint64_t n = atomic_fetch_add(&g_bary_flat_refused, 1) + 1;
+            if (n <= 8 || !(n & (n - 1))) VRED("DM_VK_BARY_FLAT diagnostic approximate: pixel shader %016llx refused (%s); %llu modules rewritten, %llu refused so far (Flat provoking vertex and constant thirds: not barycentric interpolation, not fixed)",
+                                               (unsigned long long)e->key, e2[0] ? e2 : "no reason", (unsigned long long)atomic_load(&g_bary_flat_ok), (unsigned long long)n);
+            free(w); snprintf(err, errn, "shader %016llx: DM_VK_BARY_FLAT diagnostic approximation refused: %s", (unsigned long long)e->key, e2); return NULL;
+        }
+        free(w); w = o; *nb = on * 4;
+        uint64_t n = atomic_fetch_add(&g_bary_flat_ok, 1) + 1;
+        if (n == 1 || !(n & (n - 1))) VLOG("DM_VK_BARY_FLAT diagnostic approximate: %llu modules rewritten, %llu refused (the latest %016llx: %d PerVertexKHR inputs as Flat, %d barycentric built-ins as (1/3, 1/3, 1/3); faceted, not barycentric interpolation, not fixed)",
+                                           (unsigned long long)n, (unsigned long long)atomic_load(&g_bary_flat_refused), (unsigned long long)e->key, npv, nba);
+    }
     if (w && e && e->stage == DMSH_VK_STAGE_CS) {
         uint64_t indexed = 0;
         const dmsh_vk_bind *bind = vka_shlib_binds(L, e);

@@ -83,3 +83,8 @@ typedef struct {
     uint32_t ops, stages;     // subgroupSupportedOperations, subgroupSupportedStages (V.subgroup_ops, subgroup_stages)
 } vka_half_bcast_in;
 uint32_t vka_half_bcast_size(const vka_half_bcast_in *in, const char **why);
+// A pixel shader with SPV_KHR_fragment_shader_barycentric, approximated without it (vka_spvpatch.c vka_spv_bary_flat; DM_VK_BARY_FLAT=1, a diagnostic, never the
+// shader's own result): each PerVertexKHR vec4[3] input as an ordinary Flat vec4 at its location, the constant vertex index dropped, and every barycentric
+// built-in load as (1/3, 1/3, 1/3). A malloc'd copy (*out_nw words; *per_vertex / *bary the inputs and built-ins rewritten, either may be NULL), NULL with the
+// reason in err when the module is not that shape
+uint32_t *vka_spv_bary_flat(const uint32_t *w, size_t nw, size_t *out_nw, int *per_vertex, int *bary, char *err, size_t errn);

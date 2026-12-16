@@ -6,9 +6,11 @@
 #include <stdint.h>
 #include "../nvn/dmsh_abi.h"
 #include "../nvn/dmsh_abi_vk.h"
+#include "../push_blocks.h"   // all the push blocks (the runtime's header, outside the translation chain)
 
 #define VKA_NTEX (DMSH_SEPTEX_SLOT0 + DMSH_C2_SEP_SLOTS)   // texture slots of a stage: combined 0-127, separate 128-255 (nvn_obj.h NVN_SEPTEX_SLOT0)
 #define VKA_IMAGE_UNIFORM_INDEX 0x80  // host-only IMG_UBO mirror of a shader's clamped uniform image index
+#define VKA_BF_ATOMIC64 32           // a binding record's 64-bit image atomics (an R64ui storage image): bit 32 of dmsh_vk_bind.flags, free in the ABI header and named here only, so the chain header is untouched. The device must report VK_EXT_shader_image_atomic_int64 and R64_UINT storage atomics (vka_dev.c), else the shader is refused by name; the image is bound through an R64_UINT view, never its own RG32 one (vka_tex.c)
 #define VKA_NSTAGE 8                                         // NVN stages: 0 vertex, 1 fragment, 2 geometry, 3 tess control, 4 tess evaluation, 5 compute, 6 task, 7 mesh (NVN2)
 
 typedef struct { uint64_t addr, size; } vka_range;
@@ -16,7 +18,7 @@ typedef struct { uint64_t addr, size; } vka_range;
 typedef struct {
     vka_range ubo[VKA_NSTAGE][16], ssbo[VKA_NSTAGE][16];
     uint64_t tex[VKA_NSTAGE][VKA_NTEX], samp[VKA_NSTAGE][128], img[VKA_NSTAGE][32];   // pool-local guest handles, including patched and deferred binds
-    uint8_t push[2][DMSH_PUSH_SIZE];   // NVN2 pushed constants: graphics, compute
+    uint8_t push[2][DM_PUSH_SIZE_GFX];   // NVN2 pushed constants, every block: graphics (DM_PUSH_SIZE_GFX), compute (its first DM_PUSH_SIZE_CS bytes; the rest stays zero, the replay bounds it)
     int tex_base, samp_base;           // the executing queue's selected pools
     uint32_t base_instance;            // the draw's base instance (c0 + DMSH_C0_BASE_INSTANCE)
     uint32_t dispatch[3];              // the dispatch's group counts (c0 + DMSH_C0_DISPATCH, and with nvn2 also c0 + DMSH_C0_DISPATCH_NVN2)
@@ -65,7 +67,7 @@ extern int vka_texu_elem;
 // device's dev_align refuses the draw. An UNKNOWN record refuses it too. *uses_pool is set when the shader reads set 1 (the texture or sampler pool)
 int vka_walk(const vka_bstate *s, int nvn_stage, const dmsh_vk_entry *e, const dmsh_vk_bind *b, uint32_t ssbo_align, uint64_t dev_align, vka_read_fn rd, void *rd_ctx,
              vka_res *out, int max, int *uses_pool, char *why, size_t whyn);
-// Fills a driver segment as the GPU's driver would (nvn_mtl.m encode_args NVN_RB_DRV0 / DRV2 / PUSH): DMSH_DRV_SIZE bytes for banks 0 and 2, DMSH_PUSH_SIZE for the push bank.
+// Fills a driver segment as the GPU's driver would (nvn_mtl.m encode_args NVN_RB_DRV0 / DRV2 / PUSH): DMSH_DRV_SIZE bytes for banks 0 and 2, DM_PUSH_SIZE_GFX for the push bank (a compute stage's bytes past DM_PUSH_SIZE_CS are zero).
 // pool: the shader reads the pools (c2 then holds the handles without the pools' bases, as the game wrote them)
 void vka_drv_fill(const vka_bstate *s, int nvn_stage, int bank, int pool, uint8_t *d);
 size_t vka_drv_size(int bank);

@@ -130,6 +130,7 @@ typedef struct {
     // sets it (vka_draw.c vrs_pass); vrs_max: the largest side of a fragment (maxFragmentSize)
     int vrs; uint32_t vrs_max; PFN_vkCmdSetFragmentShadingRateKHR cmd_fsr;
     int barycentric;   // VK_KHR_fragment_shader_barycentric's fragmentShaderBarycentric: pixel shaders with PerVertexKHR inputs or the barycentric built-ins (DMSH_VK_F_BARYCENTRIC) are refused without it (vka_shader.c refusal)
+    int image_atomic64, image_atomic64_sparse;   // 64-bit image atomics (VKA_BF_ATOMIC64): VK_EXT_shader_image_atomic_int64 with shaderImageInt64Atomics, shaderInt64 and R64_UINT optimal storage atomics, each logged apart (vka_dev.c); sparse: R64_UINT also has a sparse 2D storage form, without which a sparse image takes no R64 view (vka_tex.c)
     int gpl;                                        // graphics pipeline libraries with fast linking (VK_EXT_graphics_pipeline_library): a pipeline the cache lacks is linked from stage libraries at once, the optimized one made in the background (vka_pso.c)
     uint32_t max_push, max_vin_bindings, subgroup_size, subgroup_min, subgroup_max, subgroup_stages;   // subgroup_stages: VkShaderStageFlags with subgroup operations
     uint32_t subgroup_ops;   // VkSubgroupFeatureFlags (subgroupSupportedOperations)
@@ -515,6 +516,8 @@ VkFormat vka_tex_id_vkfmt(int id);   // the format texture ID id is viewed in, n
 VkImageView vka_tex_id_view_bits(int id, VkCommandBuffer cb, VkImageLayout *layout);   // a storage view of its image as R32_UINT (4-byte texels), not written into the bindless table (vka_tex.c)
 int vka_tex_id_pending_rec(int id, uint8_t dim);
 int vka_tex_id_storage_pending(int id);            // texture ID id's image exists without storage use and would be remade with it at its next storage binding (a draw ends its pass first)
+VkImageView vka_tex_id_view_atomic64(int id, VkCommandBuffer cb, uint8_t dim, int storage, VkImageLayout *layout);   // an R64_UINT storage view of its 8-byte uncompressed image, for 64-bit image atomics (VKA_BF_ATOMIC64); VK_NULL_HANDLE = none fits, never the image's own RG32 view (vka_tex.c)
+int vka_tex_id_atomic64_pending(int id);            // texture ID id's image would be remade for storage use or R64_UINT in its format list at an atomic64 binding (outside the pass)
 int vka_tex_id_class(int id);                       // the numeric class of texture ID id's view format: 1 uint, 2 sint, 0 other
 int vka_tex_id_class_rec(int id);                   // the same, memoized for the recording thread (by the ID's registration version)
 VkSampler vka_samp_id_rec(int id, int integer);    // a registered sampler, or its integer-texture variant
@@ -742,6 +745,11 @@ void vka_rw_commit(uint64_t fence);          // the submission's copies, logged 
 void vka_nan_dispatch(VkCommandBuffer cb, uint64_t key, vka_img *const *ims, int n);   // after a dispatch (its writes made visible): its float storage images, as a pass's attachments
 void vka_nan_commit(uint64_t fence);
 void vka_draw_stats(uint64_t *draws, uint64_t *skipped, uint64_t *dispatches, uint64_t *pipelines);
+// A dispatch's own outcome (vka_draw.c), for the GPU hang record: every vka_dispatch call, the guest dispatches a Vulkan command was recorded for (direct / indirect; a
+// spilled direct one counts once), and the ones elided or replaced whole (an empty indirect shader, NDVE, an NDSR stand-in). Attempts less those three is skipped: refused,
+// unbound, a debug switch's, or a direct dispatch of no groups. g_dispatches above counts elided and debug-skipped ones too, so it cannot say this
+typedef struct { uint64_t attempts, direct, indirect, elided; } vka_dispatch_counts;
+void vka_dispatch_stats(vka_dispatch_counts *out);
 void vka_draw_run_break(void);   // an instanced run (DM_VK_INSTANCE) is not extended past this point (an occlusion query boundary)
 void vka_oq_draw(void);          // vka_exec.c Occlusion queries: a draw about to be recorded in the open pass (begins a query while counting)
 void vka_oq_pass_end(void);      // the open pass ends, or a clear is recorded inside it: its query ends

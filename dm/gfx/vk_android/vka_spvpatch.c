@@ -2212,3 +2212,209 @@ int vka_spv_uniform_image(uint32_t *w, size_t nw, unsigned image_binding, unsign
 done:
     free(defs); return match;
 }
+
+// vka_spv_bary_flat: SPV_KHR_fragment_shader_barycentric approximated on a device that has none, for DM_VK_BARY_FLAT=1 only (vka_shader.c; default off, and
+// the log says diagnostic approximate every time). This is not barycentric interpolation and must never be called fixed: a PerVertexKHR input becomes an
+// ordinary Flat vec4 at the same location, so all three vertex reads see the provoking vertex's value, and BaryCoordKHR / BaryCoordNoPerspKHR read the
+// constant (1/3, 1/3, 1/3), so a shader that decodes its own interpolation decodes that one vertex's value, faceted, instead of the draw being refused
+// whole. It exists to tell a hang or a black picture caused by the refused draws from one in the work that ran, nothing more.
+//
+// Only the library's shape is taken, and everything else is refused by name (the caller then refuses the shader as without the switch): PerVertexKHR Input
+// arrays of three vec4 floats at a location no ordinary input shares, read through access chains whose vertex index is a 32-bit integer constant 0..2 (a
+// component index after it is kept as it is), and vec3 float barycentric built-ins, loaded whole or by component. A whole-array load, a dynamic vertex, a
+// pointer that escapes into a call, a phi, a select, a copy or any other pointer operation, an interpolation decoration Flat cannot carry: all refused.
+// The capability, the extension, the built-in variables and their entry point interface entries go; unused array and pointer types may stay, as SPIR-V allows
+static int bf_id_operand(uint32_t op, uint32_t len, uint32_t k) {   // operand k (1-based in the instruction) may be a pointer id, for the operations that take one
+    switch (op) {
+    case 57: return k >= 4;                                            // OpFunctionCall arguments
+    case 59: return k == 4;                                            // OpVariable initializer
+    case 60: case 68: case 83: case 117: case 121: case 122: case 123: case 124: case 400: return k == 3;   // texel pointer, array length, copies and pointer casts
+    case 62: case 63: return k <= 2;                                   // OpStore, OpCopyMemory (their later operands are memory access literals)
+    case 64: return k <= 3;                                            // OpCopyMemorySized
+    case 67: case 70: return k == 3;                                   // OpPtrAccessChain, OpInBoundsPtrAccessChain: the base
+    case 80: return k >= 3;                                            // OpCompositeConstruct
+    case 82: return k == 3 || k == 4;                                  // OpCompositeInsert (the indexes after are literals)
+    case 169: return k >= 3 && k <= 5;                                 // OpSelect
+    case 228: return k == 1;                                           // OpAtomicStore
+    case 245: return k >= 3 && (k & 1);                                // OpPhi values (the labels are the even operands)
+    case 254: return k == 1;                                           // OpReturnValue
+    case 401: case 402: case 403: return k == 3 || k == 4;             // OpPtrEqual / NotEqual / Diff
+    case 12: return k >= 5;                                            // OpExtInst arguments (operand 4 is the instruction literal)
+    default: return op >= 227 && op <= 242 && k == 3 && len >= 4;       // the other atomics: the pointer
+    }
+}
+uint32_t *vka_spv_bary_flat(const uint32_t *w, size_t nw, size_t *out_nw, int *per_vertex, int *bary, char *err, size_t errn) {
+#define FAIL(...) do { snprintf(err, errn, __VA_ARGS__); goto fail; } while (0)
+    enum { BF_OpExtension = 10, BF_OpCapability = 17, BF_OpTypeArray = 28, BF_CapBary = 5284, BF_DecPerVertex = 5285, BF_BaryCoord = 5286, BF_BaryCoordNoPersp = 5287,
+           K_PV = 1, K_BARY, K_PV_ALIAS, K_BARY_ALIAS, K_BARY_COMP, K_PV_COMP };
+    uint32_t *t_op = NULL, *t_a = NULL, *t_b = NULL, *loc = NULL, *builtin = NULL, *var_ty = NULL, *var_sc = NULL, *const_ty = NULL, *const_val = NULL, *alias_of = NULL, *pv = NULL;
+    uint8_t *is_var = NULL, *has_init = NULL, *is_const = NULL, *perv = NULL, *flat = NULL, *baddec = NULL, *kind = NULL;
+    vec_t o = {0};
+    if (per_vertex) *per_vertex = 0;
+    if (bary) *bary = 0;
+    if (nw < 5 || w[0] != 0x07230203) { snprintf(err, errn, "not SPIR-V"); return NULL; }
+    uint32_t bound = w[3], nb = bound;
+    if (!bound) { snprintf(err, errn, "an id bound of 0"); return NULL; }
+    t_op = calloc(bound, 4); t_a = calloc(bound, 4); t_b = calloc(bound, 4); loc = calloc(bound, 4); builtin = calloc(bound, 4); var_ty = calloc(bound, 4);
+    var_sc = calloc(bound, 4); const_ty = calloc(bound, 4); const_val = calloc(bound, 4); alias_of = calloc(bound, 4); pv = calloc(bound, 4);
+    is_var = calloc(bound, 1); has_init = calloc(bound, 1); is_const = calloc(bound, 1); perv = calloc(bound, 1); flat = calloc(bound, 1); baddec = calloc(bound, 1); kind = calloc(bound, 1);
+    if (!t_op || !t_a || !t_b || !loc || !builtin || !var_ty || !var_sc || !const_ty || !const_val || !alias_of || !pv || !is_var || !has_init || !is_const || !perv || !flat || !baddec || !kind) FAIL("out of memory");
+    for (uint32_t i = 0; i < bound; i++) loc[i] = builtin[i] = var_sc[i] = ~0u;
+    size_t first_fn = nw;
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (!len || i + len > nw) FAIL("bad instruction at word %zu", i);
+        if (op == OpDecorate && len >= 3 && w[i + 1] < bound) {
+            uint32_t id = w[i + 1], d = w[i + 2];
+            if (d == DecLocation && len >= 4) loc[id] = w[i + 3];
+            else if (d == DecBuiltIn && len >= 4) builtin[id] = w[i + 3];
+            else if (d == BF_DecPerVertex) perv[id] = 1;
+            else if (d == DecFlat) flat[id] = 1;
+            else if (d == 13 || d == 15 || d == 16 || d == 17 || d == 31 || d == 32) baddec[id] = 1;   // NoPerspective, Patch, Centroid, Sample, Component, Index
+        } else if ((op == OpTypeFloat || op == OpTypeInt || op == OpTypeVector || op == BF_OpTypeArray || op == OpTypePointer) && len >= 3 && w[i + 1] < bound) {
+            uint32_t id = w[i + 1]; t_op[id] = op; t_a[id] = w[i + 2]; t_b[id] = len >= 4 ? w[i + 3] : 0;
+        } else if (op == OpConstant && len == 4 && w[i + 2] < bound) { is_const[w[i + 2]] = 1; const_ty[w[i + 2]] = w[i + 1]; const_val[w[i + 2]] = w[i + 3]; }
+        else if (op == OpVariable && len >= 4 && w[i + 2] < bound) { is_var[w[i + 2]] = 1; var_ty[w[i + 2]] = w[i + 1]; var_sc[w[i + 2]] = w[i + 3]; has_init[w[i + 2]] = len > 4; }
+        else if (op == OpFunction && first_fn == nw) first_fn = i;
+        i += len;
+    }
+    if (first_fn == nw) FAIL("no function");
+#define BF_F32(t) ((t) < bound && t_op[t] == OpTypeFloat && t_a[t] == 32)
+#define BF_VEC(t, n) ((t) < bound && t_op[t] == OpTypeVector && t_b[t] == (n) && BF_F32(t_a[t]))
+#define BF_ICONST(id) ((id) < bound && is_const[id] && const_ty[id] < bound && t_op[const_ty[id]] == OpTypeInt && t_a[const_ty[id]] == 32)
+    uint32_t t_f32 = 0, t_v4 = 0, t_v3 = 0; int npv = 0, nbary = 0;
+    for (uint32_t id = 0; id < bound; id++) if (perv[id]) {
+        if (!is_var[id] || var_sc[id] != SCInput) FAIL("PerVertexKHR id %u is not an Input variable", id);
+        if (loc[id] == ~0u) FAIL("PerVertexKHR input id %u has no Location", id);
+        if (builtin[id] != ~0u) FAIL("PerVertexKHR input id %u is a built-in", id);
+        if (has_init[id]) FAIL("PerVertexKHR input id %u has an initializer", id);
+        if (baddec[id]) FAIL("PerVertexKHR input id %u has an interpolation, component or index decoration Flat cannot carry", id);
+        uint32_t pt = var_ty[id], arr = pt < bound && t_op[pt] == OpTypePointer && t_a[pt] == SCInput ? t_b[pt] : 0;
+        if (!arr || arr >= bound || t_op[arr] != BF_OpTypeArray) FAIL("PerVertexKHR input id %u is not an array", id);
+        if (!BF_ICONST(t_b[arr]) || const_val[t_b[arr]] != 3) FAIL("PerVertexKHR input id %u is not an array of three", id);
+        if (!BF_VEC(t_a[arr], 4)) FAIL("PerVertexKHR input id %u is not vec4 float", id);
+        if (t_v4 && t_v4 != t_a[arr]) FAIL("more than one vec4 float type");
+        if (t_f32 && t_f32 != t_a[t_a[arr]]) FAIL("more than one 32-bit float type");
+        t_v4 = t_a[arr]; t_f32 = t_a[t_v4];
+        for (int k = 0; k < npv; k++) if (loc[pv[k]] == loc[id]) FAIL("two PerVertexKHR inputs at location %u", loc[id]);
+        kind[id] = K_PV; pv[npv++] = id;
+    }
+    for (uint32_t id = 0; id < bound; id++) if (builtin[id] == BF_BaryCoord || builtin[id] == BF_BaryCoordNoPersp) {
+        if (!is_var[id] || var_sc[id] != SCInput) FAIL("barycentric built-in id %u is not an Input variable", id);
+        if (loc[id] != ~0u || has_init[id] || perv[id]) FAIL("barycentric built-in id %u has a location, an initializer or PerVertexKHR", id);
+        uint32_t pt = var_ty[id], to = pt < bound && t_op[pt] == OpTypePointer && t_a[pt] == SCInput ? t_b[pt] : 0;
+        if (!BF_VEC(to, 3)) FAIL("barycentric built-in id %u is not vec3 float", id);
+        if (t_v3 && t_v3 != to) FAIL("more than one vec3 float type");
+        if (t_f32 && t_f32 != t_a[to]) FAIL("more than one 32-bit float type");
+        t_v3 = to; t_f32 = t_a[to]; kind[id] = K_BARY; nbary++;
+    }
+    if (!npv && !nbary) FAIL("no PerVertexKHR input or barycentric built-in");
+    for (uint32_t id = 0; id < bound; id++) if (is_var[id] && var_sc[id] == SCInput && kind[id] != K_PV && loc[id] != ~0u)
+        for (int k = 0; k < npv; k++) if (loc[pv[k]] == loc[id]) FAIL("an ordinary input shares PerVertexKHR location %u", loc[id]);
+    uint32_t p_in_v4 = 0;
+    if (npv) for (uint32_t id = 0; id < bound; id++) if (t_op[id] == OpTypePointer && t_a[id] == SCInput && t_b[id] == t_v4) p_in_v4 = id;
+    uint32_t mk_ptr = npv && !p_in_v4 ? nb++ : 0; if (mk_ptr) p_in_v4 = mk_ptr;
+    uint32_t c_third = nbary ? nb++ : 0, c_vec3 = nbary ? nb++ : 0;
+    if (!put_n(&o, w, 5)) FAIL("out of memory");
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16; const uint32_t *in = w + i;
+        if (i == first_fn) {
+            if (mk_ptr) { uint32_t x[4] = {4u << 16 | OpTypePointer, mk_ptr, SCInput, t_v4}; if (!put_n(&o, x, 4)) FAIL("out of memory"); }
+            if (nbary) { uint32_t x[] = {4u << 16 | OpConstant, t_f32, c_third, 0x3eaaaaabu, 6u << 16 | OpConstantComposite, t_v3, c_vec3, c_third, c_third, c_third};
+                         if (!put_n(&o, x, sizeof x / 4)) FAIL("out of memory"); }   // 1/3, and (1/3, 1/3, 1/3)
+            for (int k = 0; k < npv; k++) { uint32_t x[4] = {4u << 16 | OpVariable, p_in_v4, pv[k], SCInput}; if (!put_n(&o, x, 4)) FAIL("out of memory"); }
+        }
+        if (op == BF_OpCapability && len >= 2 && w[i + 1] == BF_CapBary) { i += len; continue; }
+        if (op == BF_OpExtension) {
+            static const char ext[] = "SPV_KHR_fragment_shader_barycentric";
+            if ((size_t)(len - 1) * 4 >= sizeof ext && !memcmp(in + 1, ext, sizeof ext)) { i += len; continue; }
+        }
+        if (op == OpEntryPoint) {
+            if (len < 4) FAIL("a short entry point");
+            uint32_t start = 0;
+            for (uint32_t k = 3; k < len && !start; k++) { uint32_t x = w[i + k]; if (!(x & 0xff) || !(x & 0xff00) || !(x & 0xff0000) || !(x & 0xff000000u)) start = k + 1; }
+            if (!start) FAIL("an entry point name with no end");
+            uint32_t kept = 0; for (uint32_t k = start; k < len; k++) kept += !(w[i + k] < bound && kind[w[i + k]] == K_BARY);
+            if (!put(&o, (start + kept) << 16 | op) || !put_n(&o, in + 1, start - 1)) FAIL("out of memory");
+            for (uint32_t k = start; k < len; k++) if (!(w[i + k] < bound && kind[w[i + k]] == K_BARY) && !put(&o, w[i + k])) FAIL("out of memory");
+            i += len; continue;
+        }
+        if ((op == OpName || op == OpMemberName || op == OpMemberDecorate || op == OpDecorateId || op == OpDecorateString || op == OpMemberDecorateString)
+            && len >= 2 && w[i + 1] < bound && kind[w[i + 1]] == K_BARY) { i += len; continue; }
+        if (op == OpDecorate && len >= 3 && w[i + 1] < bound) {
+            if (kind[w[i + 1]] == K_BARY) { i += len; continue; }
+            if (kind[w[i + 1]] == K_PV && w[i + 2] == BF_DecPerVertex) {
+                if (!flat[w[i + 1]]) { uint32_t x[3] = {3u << 16 | OpDecorate, w[i + 1], DecFlat}; if (!put_n(&o, x, 3)) FAIL("out of memory"); }
+                i += len; continue;
+            }
+        }
+        if (i < first_fn && op == OpVariable && len >= 4 && w[i + 2] < bound && (kind[w[i + 2]] == K_PV || kind[w[i + 2]] == K_BARY)) { i += len; continue; }   // the inputs re-emitted above, the built-ins gone
+        if (i >= first_fn && (op == OpAccessChain || op == OpInBoundsAccessChain) && len >= 4 && w[i + 3] < bound && kind[w[i + 3]]) {
+            uint32_t rt = w[i + 1], r = w[i + 2], base = w[i + 3];
+            if (r >= bound || kind[r]) FAIL("an access chain result id %u already known", r);
+            if (rt >= bound || t_op[rt] != OpTypePointer || t_a[rt] != SCInput) FAIL("an access chain into a barycentric input of no Input pointer type");
+            if (kind[base] == K_PV) {
+                if (len < 5) FAIL("an access chain into a PerVertexKHR input with no vertex index");
+                if (!BF_ICONST(w[i + 4]) || const_val[w[i + 4]] > 2) FAIL("a PerVertexKHR vertex index that is not a constant 0..2");
+                if (len == 5) {
+                    if (t_b[rt] != t_v4) FAIL("a PerVertexKHR vertex chain that is not a vec4 pointer");
+                    kind[r] = K_PV_ALIAS; alias_of[r] = base;   // dropped: its loads and component chains take the Flat input itself
+                } else if (len == 6) {
+                    if (t_b[rt] != t_f32) FAIL("a PerVertexKHR component chain that is not a float pointer");
+                    uint32_t x[5] = {5u << 16 | op, rt, r, base, w[i + 5]}; if (!put_n(&o, x, 5)) FAIL("out of memory");
+                    kind[r] = K_PV_COMP;
+                } else FAIL("an access chain of %u indexes into a PerVertexKHR input", len - 4);
+            } else if (kind[base] == K_PV_ALIAS) {
+                if (len == 4) { if (t_b[rt] != t_v4) FAIL("a PerVertexKHR vertex chain that is not a vec4 pointer"); kind[r] = K_PV_ALIAS; alias_of[r] = alias_of[base]; }
+                else if (len == 5) {
+                    if (t_b[rt] != t_f32) FAIL("a PerVertexKHR component chain that is not a float pointer");
+                    uint32_t x[5] = {5u << 16 | op, rt, r, alias_of[base], w[i + 4]}; if (!put_n(&o, x, 5)) FAIL("out of memory");
+                    kind[r] = K_PV_COMP;
+                } else FAIL("an access chain of %u indexes into a PerVertexKHR vertex", len - 4);
+            } else if (kind[base] == K_BARY || kind[base] == K_BARY_ALIAS) {
+                if (len == 4) { if (t_b[rt] != t_v3) FAIL("a barycentric chain that is not a vec3 pointer"); kind[r] = K_BARY_ALIAS; }
+                else if (len == 5) { if (t_b[rt] != t_f32) FAIL("a barycentric component chain that is not a float pointer"); kind[r] = K_BARY_COMP; }   // dropped, whatever the component: every one is 1/3
+                else FAIL("an access chain of %u indexes into a barycentric built-in", len - 4);
+            } else FAIL("an access chain into a component of a barycentric input");
+            i += len; continue;
+        }
+        if (i >= first_fn && op == OpLoad && len >= 4 && w[i + 3] < bound && kind[w[i + 3]]) {
+            uint32_t ptr = w[i + 3];
+            if (kind[ptr] == K_PV) FAIL("a whole PerVertexKHR array load");
+            if (kind[ptr] == K_PV_ALIAS) {
+                if (w[i + 1] != t_v4) FAIL("a PerVertexKHR vertex load that is not vec4 float");
+                if (!put_n(&o, in, len)) FAIL("out of memory");
+                o.w[o.n - len + 3] = alias_of[ptr];
+            } else if (kind[ptr] == K_PV_COMP) {
+                if (w[i + 1] != t_f32) FAIL("a PerVertexKHR component load that is not float");
+                if (!put_n(&o, in, len)) FAIL("out of memory");
+            } else if (kind[ptr] == K_BARY || kind[ptr] == K_BARY_ALIAS) {
+                if (w[i + 1] != t_v3) FAIL("a barycentric load that is not vec3 float");
+                uint32_t x[4] = {4u << 16 | OpCopyObject, t_v3, w[i + 2], c_vec3}; if (!put_n(&o, x, 4)) FAIL("out of memory");
+            } else {
+                if (w[i + 1] != t_f32) FAIL("a barycentric component load that is not float");
+                uint32_t x[4] = {4u << 16 | OpCopyObject, t_f32, w[i + 2], c_third}; if (!put_n(&o, x, 4)) FAIL("out of memory");
+            }
+            i += len; continue;
+        }
+        if (i >= first_fn)
+            for (uint32_t k = 1; k < len; k++)
+                if (bf_id_operand(op, len, k) && w[i + k] < bound && kind[w[i + k]]) FAIL("opcode %u uses a barycentric input pointer (id %u)", op, w[i + k]);
+        if (!put_n(&o, in, len)) FAIL("out of memory");
+        i += len;
+    }
+    o.w[3] = nb;
+    if (per_vertex) *per_vertex = npv;
+    if (bary) *bary = nbary;
+    free(t_op); free(t_a); free(t_b); free(loc); free(builtin); free(var_ty); free(var_sc); free(const_ty); free(const_val); free(alias_of); free(pv);
+    free(is_var); free(has_init); free(is_const); free(perv); free(flat); free(baddec); free(kind);
+    *out_nw = o.n; return o.w;
+fail:
+    free(t_op); free(t_a); free(t_b); free(loc); free(builtin); free(var_ty); free(var_sc); free(const_ty); free(const_val); free(alias_of); free(pv);
+    free(is_var); free(has_init); free(is_const); free(perv); free(flat); free(baddec); free(kind); free(o.w);
+    return NULL;
+#undef BF_ICONST
+#undef BF_VEC
+#undef BF_F32
+#undef FAIL
+}
