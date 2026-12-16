@@ -1401,6 +1401,10 @@ static void miss_compute(const prog_t *p, unsigned i, uint64_t key) {
     if (layer_root()) VRED("compute shader %016llx missing: its dispatch is skipped until the shader layer has it%s", (unsigned long long)key, k == 32 ? " (the last one logged by key)" : "");
     else VRED("compute shader %016llx missing: its dispatch is skipped (no shader layer: DM_VK_LAYER=0, or neither DM_VK_LAYER_DIR nor DM_TEMP)%s", (unsigned long long)key, k == 32 ? " (the last one logged by key)" : "");
 }
+// [re4-diag-v2] missing-shader totals by program stage, for the GPU-hang report (the first 32 keys are logged where they are met; a hang
+// with missing shaders is correlation, not proof they caused it)
+static _Atomic int g_missing_stage[6];
+void vka_missing_counts(int out[6]) { for (int i = 0; i < 6; i++) out[i] = atomic_load(&g_missing_stage[i]); }
 int vka_prog_shaders(const prog_t *p, vka_progsh *out) {
     memset(out, 0, sizeof *out);
     if (!p || !p->serial) return 0;
@@ -1427,7 +1431,7 @@ int vka_prog_shaders(const prog_t *p, vka_progsh *out) {
             if (sibling) { en = vka_shlib_find(sibling, key); L = sibling; }
         }
         if (!en) {
-            out->bad |= VKA_BAD_MISSING; missing = 1;
+            out->bad |= VKA_BAD_MISSING; missing = 1; if (i < 6) atomic_fetch_add(&g_missing_stage[i], 1);
             miss_note(p, i, key);
             miss_compute(p, i, key);
             static _Atomic int n;

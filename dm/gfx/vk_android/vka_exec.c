@@ -666,6 +666,9 @@ void vka_exec_hang_report(uint64_t fence) {
     unsigned k = g_slot_k;
     if (g_slot_ts[k]) VRED("GPU hang: the submission being recorded (frame %llu) had handed %u parts to the queue, %u of them seen finished", (unsigned long long)g_slot_frame[k],
                            g_slot_parts[k] - 1, g_part_seen);
+    { int mc[6]; void vka_missing_counts(int out[6]); vka_missing_counts(mc);
+      VRED("[re4-diag-v2] GPU hang context: missing shader lookups by program stage %d/%d/%d/%d/%d/%d, barycentric %d, draws %llu skipped %llu this run (missing shaders are not proof of the hang)",
+           mc[0], mc[1], mc[2], mc[3], mc[4], mc[5], V.barycentric, (unsigned long long)g_stat_draws, (unsigned long long)g_stat_skipped); }
     vka_qtrace_dump(1);   // the scheduler's and the submissions' last events (vka_worker.c, DM_VK_QS_TRACE)
     void vka_crumbs_dump(void); vka_crumbs_dump();   // how far the GPU got (DM_VK_CRUMBS)
 }
