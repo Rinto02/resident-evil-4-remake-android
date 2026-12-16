@@ -2,7 +2,7 @@
 """Ampere instructions through the offline translator (dmsh_xlate, arch sm86): SUATOM (0x593), the image atomic Donkey Kong Bananza's agl technique compute shaders (agl_technique_pfx) take an
 append counter with; SURED (0x59f), its form without a result, and UP2UR with a mask other than 1
 (Mario Kart World 1.8.0); shared memory's scaled address, IMAD.HI and ATOMS.CAS (upstream seedds/nxnative: Fire Emblem Fortune's Weave, Pokémon Pokopia); and the instructions tested on the atomic's result below. Needs DMSH_TEST_XLATE (the translator) like the other translator tests."""
-import json, os, re, struct, subprocess, sys, tempfile, unittest
+import json, os, re, shutil, struct, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parents[1] / 'tools'
@@ -103,6 +103,43 @@ class Suatom(Translated):
 
     def test_up2ur_mask(self):   # translates (it threw "UP2UR with a merge source or another mask" before)
         self.translate(inst(*UP2UR) + inst(*EXIT))
+
+
+class WideImageAtomic(Translated):
+    """SURED.MAX / MIN.U64 (the U32 encoding above with size 2 at bits 73..76 and the operation at 87..91; the value pair R0, R1): an Android
+    job (ssbo_align) takes one native r64ui atomic, a Metal job the RG32Uint marker pair unchanged"""
+
+    def spv(self, op, **extra):
+        hi = SURED[0] | 2 << 9 | op << 23
+        with tempfile.TemporaryDirectory(prefix='ampere_wide_') as d:
+            work = Path(d); (work / 'k.bin').write_bytes(inst(hi, SURED[1]) + inst(*EXIT))
+            job = [dict(key='k', stage='cs', arch='sm86', code=str(work / 'k.bin'), tex={}, img={}, attr={}, fout={}, local=[32, 1, 1],
+                        debug=True, nvn2_cs=[0, 0, 3, 0x40, 0], **extra)]
+            (work / 'jobs.json').write_text(json.dumps(job))
+            r = subprocess.run([os.environ['DMSH_TEST_XLATE'], str(work / 'jobs.json'), d], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            if extra and (val := os.environ.get('SPIRV_VAL') or shutil.which('spirv-val')):
+                v = subprocess.run([val, '--target-env', 'vulkan1.3', str(work / 'k.spv')], capture_output=True, text=True)
+                self.assertEqual(v.returncode, 0, v.stdout + v.stderr)
+            data = (work / 'k.spv').read_bytes()
+        w, ops, i = struct.unpack(f'<{len(data) // 4}I', data), {}, 5
+        while i < len(w):
+            n = w[i] >> 16; ops.setdefault(w[i] & 0xffff, []).append(list(w[i + 1:i + n])); i += max(1, n)
+        return data, ops
+
+    def test_android_one_r64ui_atomic(self):
+        for op, opcode in ((2, 239), (1, 237)):   # Max OpAtomicUMax, Min OpAtomicUMin
+            data, ops = self.spv(op, ssbo_align=64, subgroup_size=64, gs_passthrough=False)
+            self.assertEqual([t[7] for t in ops[25]], [40])   # OpTypeImage, R64ui alone (no RG32ui marker)
+            self.assertTrue({11, 12, 5016} <= {c[0] for c in ops[17]})   # Int64, Int64Atomics, Int64ImageEXT
+            self.assertIn(b'SPV_EXT_shader_image_int64', data)
+            self.assertEqual(len(ops[opcode]), 1)
+            self.assertIn(104, ops)   # OpImageQuerySize: the bounds guard is kept
+
+    def test_metal_marker_unchanged(self):
+        _, ops = self.spv(2)
+        self.assertEqual([t[7] for t in ops[25]], [35])   # Rg32ui
+        self.assertEqual(len(ops[239]), 2)   # the marker pair
 
 
 class Bmsk(Translated):

@@ -229,7 +229,8 @@ static partial class SwshXlate
         int prim = Array.IndexOf(layout, -1, 3), pad = Array.IndexOf(layout, -2, 3);
         int planeEnd = prim >= 0 ? prim : pad >= 0 ? pad : layout.Length, primEnd = pad >= 0 ? pad : layout.Length;
         var vertex = layout[3..planeEnd].Where(c => c >= 4 && c < 132).Select(c => (c - 4) >> 2).Concat(pad >= 0 ? layout[(pad + 1)..] : Array.Empty<int>()).Distinct().OrderBy(g => g);
-        var primitive = prim >= 0 ? layout[(prim + 1)..primEnd].Where(c => c >= 4).Select(c => (c - 4) >> 2).Distinct().OrderBy(g => g) : Enumerable.Empty<int>();
+        // generic locations alone: 141 is the primitive id built-in
+        var primitive = prim >= 0 ? layout[(prim + 1)..primEnd].Where(c => c >= 4 && c < 132).Select(c => (c - 4) >> 2).Distinct().OrderBy(g => g) : Enumerable.Empty<int>();
         return new JsonObject
         {
             ["max_vertices"] = layout[0], ["max_primitives"] = layout[1],
@@ -265,7 +266,7 @@ static partial class SwshXlate
                 var acc = new Accessor(code, job);
                 // Job debug = false: turn off DebugMode (DebugMode skips the AST optimizer and the output is full of temporaries; semantics unchanged)
                 // The Metal bounds flags read tables only the Metal host fills (dmsh_abi.h): Apple jobs only (Android jobs carry "ssbo_align")
-                var flags = TranslationFlags.MetalImageAtomics | (job["ssbo_align"] == null && job["rt"] == null ? TranslationFlags.MetalUniformBounds | TranslationFlags.MetalBufferImageBias | TranslationFlags.MetalStorageBounds : 0) | (job["debug"] is JsonNode dbg && !(bool)dbg ? 0 : TranslationFlags.DebugMode) | ((string)job["stage"] switch { "cs" => TranslationFlags.Compute, "ts" => TranslationFlags.Compute | TranslationFlags.TaskShader, "ms" => TranslationFlags.Compute | TranslationFlags.MeshShader, _ => 0 }) | ((string)job["arch"] == "sm86" ? TranslationFlags.Ampere : 0);
+                var flags = TranslationFlags.MetalImageAtomics | (job["ssbo_align"] != null ? TranslationFlags.VulkanImageAtomicInt64 : 0) | (job["ssbo_align"] == null && job["rt"] == null ? TranslationFlags.MetalUniformBounds | TranslationFlags.MetalBufferImageBias | TranslationFlags.MetalStorageBounds : 0) | (job["debug"] is JsonNode dbg && !(bool)dbg ? 0 : TranslationFlags.DebugMode) | ((string)job["stage"] switch { "cs" => TranslationFlags.Compute, "ts" => TranslationFlags.Compute | TranslationFlags.TaskShader, "ms" => TranslationFlags.Compute | TranslationFlags.MeshShader, _ => 0 }) | ((string)job["arch"] == "sm86" ? TranslationFlags.Ampere : 0);
                 if (job["first_store"] is JsonValue firstStore && (bool)firstStore &&
                     job["ssbo_align"] != null && (string)job["stage"] == "cs" &&
                     job["local"] is JsonArray && job["rt"] == null &&

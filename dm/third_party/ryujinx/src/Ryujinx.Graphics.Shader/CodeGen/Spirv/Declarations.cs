@@ -318,6 +318,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
         private static void DeclareImages(CodeGenContext context, IEnumerable<TextureDefinition> images)
         {
             bool extendedFormats = false;
+            bool imageInt64 = false;
 
             foreach (TextureDefinition image in images)
             {
@@ -332,8 +333,18 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                     context.AddCapability(Capability.StorageImageExtendedFormats);
                 }
 
+                // nxnative: a native 64-bit image atomic's r64ui image (SPV_EXT_shader_image_int64), its sampled type u64; the extension and capabilities once
+                if (image.Format == TextureFormat.R64Uint && !imageInt64)
+                {
+                    imageInt64 = true;
+                    context.AddExtension("SPV_EXT_shader_image_int64");
+                    context.AddCapability(Capability.Int64);
+                    context.AddCapability(Capability.Int64Atomics);
+                    context.AddCapability(Capability.Int64ImageEXT);
+                }
+
                 SpvInstruction imageType = context.TypeImage(
-                    context.GetType(image.Format.GetComponentType()),
+                    image.Format == TextureFormat.R64Uint ? context.TypeInt(64, 0) : context.GetType(image.Format.GetComponentType()),
                     dim,
                     image.Type.HasFlag(SamplerType.Shadow),
                     image.Type.HasFlag(SamplerType.Array),
@@ -429,6 +440,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 TextureFormat.R10G10B10A2Unorm => ImageFormat.Rgb10A2,
                 TextureFormat.R10G10B10A2Uint => ImageFormat.Rgb10a2ui,
                 TextureFormat.R11G11B10Float => ImageFormat.R11fG11fB10f,
+                TextureFormat.R64Uint => ImageFormat.R64ui,
                 _ => throw new ArgumentException($"Invalid texture format \"{format}\"."),
             };
         }

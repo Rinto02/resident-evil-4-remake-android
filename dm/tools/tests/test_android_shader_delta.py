@@ -822,7 +822,7 @@ class RequireAll(unittest.TestCase):
         src = (REPO / 'dm/gfx/tools/vk_android_build.py').read_text()
         self.assertIn('delta.not_built_there(_excuse,', src, 'REQUIRE_ALL takes the manifest\'s "-" shaders out of the failures')
         self.assertIn("_excuse = MANIFEST or load_manifest()[0]", src, 'a key list\'s build takes them from the manifest too')
-        self.assertIn("MANIFEST, _why = (None, 'DMSH_VK_RAW') if RAW else load_manifest()", src, 'a key list uses the manifest (no "a key list" exception)')
+        self.assertIn("MANIFEST, _why = (None, 'repair') if _repair_lib else (None, 'DMSH_VK_RAW') if RAW else load_manifest()", src, 'a key list uses the manifest (no "a key list" exception); only a repair takes its place')
         self.assertIn('delta.check(MANIFEST, keys, _hashes)', src)
         self.assertIn('delta.reuse_candidates(MANIFEST, ORDER, heads)', src)
         req = next(l for l in src.splitlines() if "os.environ.get('DMSH_VK_REQUIRE_ALL') == '1'" in l and l.startswith('if '))
@@ -836,6 +836,62 @@ class RequireAll(unittest.TestCase):
         manifest = profile / 'vk_delta.tsv'
         if manifest.is_file():
             self.assertNotIn(false_entry, delta.parse_manifest(manifest.read_text(encoding='utf-8'))['hashes'])
+
+
+class Repair(unittest.TestCase):
+    """The repair [re4-repair-v1]: delta.repair_keys' changed set and one-step closure, and a synthetic older library merged with the one
+    shader it lacked (vk_android_build.py's _write_library, the reused entries byte for byte, the header this version)"""
+
+    def test_repair_keys(self):
+        ms, ps, vs, cs, keep = (f'{i:016x}' for i in (1, 2, 3, 4, 5))
+        failed_ps, its_vs = f'{6:016x}', f'{7:016x}'
+        keys = [ms, ps, vs, cs, keep, failed_ps, its_vs]
+        stage = {ms: 'ms', ps: 'ps', vs: 'vs', cs: 'cs', keep: 'cs', failed_ps: 'ps', its_vs: 'vs'}
+        facts = {ms: {'mesh': [1], 'pair': [ps]}, cs: {'local': [64, 1, 1]}}
+        prev = {ms: {'mesh': [0], 'pair': [ps]}, cs: {'local': [64, 1, 1]}}
+        plan = delta.repair_keys(keys, {k: 0 for k in keys if k not in (ms, failed_ps)}, stage, facts, prev,
+                                 {vs: {ps}, its_vs: {failed_ps}}, {vs: set(), its_vs: {failed_ps}}, {failed_ps: {its_vs}, ps: {vs}})
+        self.assertEqual(plan['failed'], {ms, failed_ps})
+        self.assertEqual(plan['changed'], {ms, vs})   # the mesh facts row, and the vertex shader whose paired pixel set differs
+        self.assertEqual(plan['closure'], {ms, ps, vs, failed_ps, its_vs})   # + the mesh seed's pixel shader and the failed pixel shader's vertex shader, one step
+        self.assertNotIn(keep, plan['closure']); self.assertNotIn(cs, plan['closure'])
+        bare = delta.repair_keys(keys, {k: 0 for k in keys if k != ms}, stage, facts, None, {}, None, {})
+        self.assertEqual((bare['changed'], bare['closure']), (set(), {ms, ps}), 'no previous tables: the failed and their partners alone')
+
+    def test_synthetic_library_merge(self):
+        source = (REPO / 'dm/gfx/tools/vk_android_build.py').read_text(encoding='utf-8')
+        names = {'_write_library', 'stored_bytes', 'key_int', 'Stored', 'entry_parts'}
+        nodes = [n for n in ast.parse(source).body if getattr(n, 'name', '') in names]
+        ns = dict(delta=delta, re=re, os=os, sys=sys, struct=struct, VK=VK, GAME=type('Game', (), {'id': GAME})(),
+                  CHAIN='a139922bad5c', VKV='222222222222', INPUTS='5dd843bed8d1', ABI='0123456789ab', BLOB_MAX=1 << 48, KIND_NUM={},
+                  ANSWERS=dict(subgroup_size=64, ssbo_align=64), stage=lambda *args: None, sync_layer_directory=lambda path: None,
+                  dim_byte=lambda d: 0)
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), 'vk_android_build.py', 'exec'), ns)
+        with tempfile.TemporaryDirectory() as d:
+            base, out = Path(d) / 'base.lib', str(Path(d) / 'dmsh_vk.lib')
+            a, b, c = (f'{i:016x}' for i in (10, 11, 12))
+            ma, mb, mc = spirv(12, 1), spirv(15, 2), spirv(9, 3)
+            write_lib(base, '111111111111', abi='0123456789ab', shaders=[(a, [ma], b'1234'), (b, [mb], b'')], codec=0)
+            old = delta.Library(str(base))
+            plan = delta.repair_keys([a, b, c], old.index, {a: 'cs', b: 'cs', c: 'cs'}, {}, None, {}, None, {})
+            self.assertEqual(plan['closure'], {c})
+            results = []
+            for k in (a, b):   # keys and index, less the closure: the delta's reuse path
+                refl, mods = delta.reused_result(old, 'cs', old.entry(old.index[k]))
+                results.append((k, 'ok', '', (refl, [(v, size, bytes(st), codec, None) for v, size, st, codec in mods])))
+            old.close()
+            new = {'stage': 'cs', 'reused': 'synthetic', 'lib': {'entry': entry(c).hex(), 'binds': bind(0).hex(), 'c1': ''}}
+            results.append((c, 'ok', '', (new, [(0, len(mc), mc, VK['CODEC_RAW'], None)])))
+            ns['_write_library'](results, out, False, None)
+            lib = delta.Library(out)
+            self.assertEqual((lib.version, lib.abi, lib.ne), ('222222222222', '0123456789ab', 3), 'the merged library is this version')
+            self.assertEqual(lib.entry(lib.index[a])[-1][0][2], ma)
+            self.assertEqual(lib.entry(lib.index[a])[3], b'1234')
+            self.assertEqual(lib.entry(lib.index[b])[-1][0][2], mb)
+            self.assertEqual(lib.entry(lib.index[c])[-1][0][2], mc)
+            lib.close()
+            self.assertIn('never a silent full retranslation', source)
+            self.assertIn('[re4-repair-v1] base=', source); self.assertIn('full:no', source)
 
 
 if __name__ == '__main__':

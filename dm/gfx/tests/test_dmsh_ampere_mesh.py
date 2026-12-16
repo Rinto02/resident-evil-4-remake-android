@@ -176,7 +176,29 @@ class Mesh(unittest.TestCase):
         self.assertIsNone(self.clip_array_length(ops))
         self.assertNotIn([self.CAP_CLIP_DISTANCE], ops.get(self.OP_CAPABILITY, []))
 
-    def test_refused_clip_distance_past_eight(self):
+    BUILTIN_PRIMITIVE_ID = 7
+
+    def primitive_id(self, ops):
+        decos = {}
+        for dc in ops[OP_DECORATE]: decos.setdefault(dc[0], {})[dc[1]] = dc[2:]
+        return [d for d in decos.values() if d.get(DEC_BUILTIN) == [self.BUILTIN_PRIMITIVE_ID]], decos
+
+    def test_primitive_id_mesh(self):   # code 141 first per primitive, then a generic: the built-in, PerPrimitiveEXT, no location of its own
+        (_, ops), res = self.translate(self.MESH, stage='ms', local=[32, 1, 1], mesh=[64, 32, 64, 0, 1, 2, 3, 4, 5, -1, 141, 8, 9])
+        found, decos = self.primitive_id(ops)
+        self.assertEqual(len(found), 1); self.assertIn(DEC_PER_PRIMITIVE, found[0]); self.assertNotIn(DEC_LOCATION, found[0])
+        self.assertEqual(res['mesh']['primitive_locations'], [1])
+
+    def test_primitive_id_alone(self):   # no per-primitive generic: primitive_locations empty, so the library sets no F_MESH_PRIM
+        (_, ops), res = self.translate(self.MESH, stage='ms', local=[32, 1, 1], mesh=[64, 32, 64, 0, 1, 2, 3, 4, 5, -1, 141])
+        self.assertEqual(len(self.primitive_id(ops)[0]), 1)
+        self.assertEqual(res['mesh']['primitive_locations'], [])
+
+    def test_primitive_id_without_plane_copy(self):   # too large for the copy: the direct store and its 0 start
+        (_, ops), _ = self.translate(self.CLIP, stage='ms', local=[32, 1, 1], mesh=[256, 256, 128, 0, 1, 2, 3, *range(4, 24), -1, 141, 24])
+        self.assertEqual(len(self.primitive_id(ops)[0]), 1)
+
+    def test_refused_clip_distance_past_eight(self):   # 141 per vertex stays refused: it is the per-primitive id alone
         self.refused(self.CLIP, 'plane code out of range', stage='ms', local=[32, 1, 1], mesh=[32, 32, 128, 0, 1, 2, 3, 141])
 
     def test_position_invariant_under_relaxed_precision(self):   # as the vertex stages' gl_Position: a prepass and an EQUAL pass must agree on it

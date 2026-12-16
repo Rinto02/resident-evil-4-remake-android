@@ -33,5 +33,8 @@ namespace Ryujinx.Graphics.Shader.Translation
         // whatever lay after it in the GPU's address space
         MetalStorageBounds = 1 << 9,
         VulkanFirstStore = 1 << 10,
+        // Vulkan: the gated 64-bit image atomic (MetalImageAtomics' U64 max / min, no result) as one native r64ui atomic
+        // (SPV_EXT_shader_image_int64), in place of the RG32Uint marker pair the Metal source rewrite takes
+        VulkanImageAtomicInt64 = 1 << 11,
     }
 }
