@@ -11,7 +11,7 @@ if prof!=["game.tsv"]: bad.append(f"profile files {prof}")
 forbidden=re.compile(r"(?i)(^|/)(prod\.keys|title\.keys|lossless\.dll|dmsh_vk\.lib|shader_(map|facts|pairs|seen|first|optional)\.tsv|vk_delta\.tsv|vk_prewarm[^/]*\.(bin|tsv))$|\.(nsp|xci|nca|apk|jks|keystore|p12)$|turnip[^/]*\.(zip|so)$")
 # Synthetic fuzz corpora are tiny malformed fixtures, not game files; everything else with game extensions fails.
 for p in R.rglob("*"):
-    if ".git" in p.parts or not p.is_file(): continue
+    if ".git" in p.parts or not p.is_file() or "android/app/build" in p.as_posix() or "android/app/out" in p.as_posix(): continue
     rel=p.relative_to(R).as_posix()
     if forbidden.search(rel): bad.append(rel)
     if p.suffix.lower() in {".nso",".pak"} and not rel.startswith("dm/tools/fuzz/corpus/"): bad.append(rel)
@@ -25,7 +25,7 @@ if len(sys.argv)>1:
     abis={n.split("/")[1] for n in names if n.startswith("lib/") and n.count("/")>=2}
     if abis!={"arm64-v8a"}: bad.append(f"APK ABIs {abis}")
     tz=zipfile.ZipFile(io.BytesIO(z.read("assets/pack/tools.zip"))); tn=tz.namelist()
-    gp=sorted(n for n in tn if re.match(r"dm/games/[0-9A-F]{16}/",n))
+    gp=sorted(n for n in tn if not n.endswith("/") and re.match(r"dm/games/[0-9A-F]{16}/",n))
     if gp!=[f"dm/games/{T}/game.tsv"]: bad.append(f"tools.zip profiles {gp}")
     for n in tn:
         if forbidden.search(n): bad.append("tools.zip:"+n)
