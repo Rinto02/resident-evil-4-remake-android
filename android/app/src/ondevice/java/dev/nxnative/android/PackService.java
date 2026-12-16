@@ -983,17 +983,17 @@ public final class PackService extends Service {
         if (gen != null && s.equals("shaders")) {
             j.generatedShaderCount(GeneratedProfile.shaderCount(gen.root));
             File base = ShaderLibs.hostLibrary(pack, j.titleId(), BuildConfig.NX_DMSH_VK_CHAIN, BuildConfig.NX_DMSH_VK_ABI, BuildConfig.NX_DMSH_VK_ABI_COMPAT);
-            ShaderLibs.Header head = base == null ? null : ShaderLibs.header(base);
-            if (base == null || head == null) {
+            ShaderLibs.Header repairHead = base == null ? null : ShaderLibs.header(base);
+            if (base == null || repairHead == null) {
                 stepLog(j, "[re4-repair-v1] full shader build: the pack holds no whole shader library (a fresh install)");
-            } else if (!BuildConfig.NX_DMSH_VK_ABI.equals(head.abi)) {
-                return "[re4-repair-v1] the pack's shader library is of ABI " + (head.abi.isEmpty() ? "none" : head.abi) + ", this app's is "
+            } else if (!BuildConfig.NX_DMSH_VK_ABI.equals(repairHead.abi)) {
+                return "[re4-repair-v1] the pack's shader library is of ABI " + (repairHead.abi.isEmpty() ? "none" : repairHead.abi) + ", this app's is "
                         + BuildConfig.NX_DMSH_VK_ABI + ": refusing a silent full retranslation";
             } else {
                 File prev = GeneratedProfile.prevTables(gen.root);
                 PackEngine.setenv("DMSH_VK_REPAIR_LIB", base.getPath());
                 PackEngine.setenv("DMSH_VK_PREV_TABLES", prev == null ? "" : prev.getPath());
-                stepLog(j, "[re4-repair-v1] repair, not a full build: base=" + base + " entries=" + head.entryCount + " abi=" + head.abi
+                stepLog(j, "[re4-repair-v1] repair, not a full build: base=" + base + " entries=" + repairHead.entryCount + " abi=" + repairHead.abi
                         + " prev_tables=" + (prev == null ? "none" : prev.getPath()));
             }
         }
