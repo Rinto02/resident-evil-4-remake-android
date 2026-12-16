@@ -892,6 +892,7 @@ class Repair(unittest.TestCase):
             lib.close()
             self.assertIn('never a silent full retranslation', source)
             self.assertIn('[re4-repair-v1] base=', source); self.assertIn('full:no', source)
+            self.assertIn("len(REPAIR['closure']) * 4 > len(keys)", source, 'the whole closure, not only the failed set, is bounded to a quarter')
 
 
 if __name__ == '__main__':

@@ -1548,8 +1548,8 @@ if _repair_lib:
         REPAIR = delta.repair_keys(keys, _L.index, STAGE_OF, FACTS, _prev_facts, PAIRS, _prev_pairs, VS_OF)
         if len(REPAIR['failed']) * 4 > len(keys):
             _repair_stop(f"{len(REPAIR['failed'])} of {len(keys)} shaders are not in the base library, past the quarter a repair may hold")
-        if len(REPAIR['closure']) >= len(keys):
-            _repair_stop(f"the changed set is {len(REPAIR['closure'])} of {len(keys)} shaders, the whole set")
+        if len(REPAIR['closure']) * 4 > len(keys):
+            _repair_stop(f"failed={len(REPAIR['failed'])} changed={len(REPAIR['changed'])} closure={len(REPAIR['closure'])} of {len(keys)} shaders, past the quarter a repair may hold")
         _kc = [k for k in ORDER if k in _L.index and k not in REPAIR['closure'] and k not in heads]
         if _kc: stage('keeping the shaders the older library already has')
         def _reuse(k):
