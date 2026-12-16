@@ -51,7 +51,7 @@ jobs:
         run: |
           export RE4_SIGN_STORE="$RUNNER_TEMP/re4.jks" RE4_SIGN_ALIAS=re4
           cd android/app
-          ./gradlew apk -PnxGames=0400569027BF4000 -PnxApp=re4 -PnxLabel="RE4 Android" -PnxLsfg=false -PnxPackStage="$RUNNER_TEMP/nxpack/stage" -PnxVersion=0.1.1-diagnostic -PnxVersionCode=$((1000 + GITHUB_RUN_NUMBER)) --stacktrace
+          ./gradlew apk -PnxGames=0400569027BF4000 -PnxApp=re4 -PnxLabel="RE4 Android" -PnxLsfg=false -PnxPackStage="$RUNNER_TEMP/nxpack/stage" -PnxVersion=0.1.2-diagnostic -PnxVersionCode=$((1000 + GITHUB_RUN_NUMBER)) --stacktrace
       - name: Inspect APK
         run: |
           APK=android/app/out/nxnative-android-re4.apk
