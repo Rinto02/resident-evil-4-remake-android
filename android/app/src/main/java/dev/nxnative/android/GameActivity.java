@@ -1079,6 +1079,17 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                     "HOME=" + files, "TMPDIR=" + getCacheDir(), "DM_BUILD_COMMIT=" + BuildConfig.NX_COMMIT,
                     "DM_CTL=" + new File(files, "ctl.txt"), "NX_EXIT_RECORD=" + ExitWatch.record(this)));   // live control lines (android/TESTING.md "Live control", android/tools/nxctl.sh); DM_CTL= in env.txt turns it off
             if (control != null) env.add("DM_CONTROL_NACP=" + control);
+            // [re4-diag-v2] a generated profile ships no measured core mask: read it from the player's own main.npdm of the pack's version
+            // (DumpLayout.npdmInfo, the same read the identify log prints) and pass it to the host (hle_svc.c dm_core_mask). Unreadable or not a
+            // number version: nothing is set and the profile's core_mask stands, which the host's memory line names either way. A player's own
+            // DM_CORE_MASK line comes later and wins, as every typed line does
+            Profile coreProf = Profile.of(id);
+            if (program == 0 && coreProf != null && coreProf.generated()) {
+                try {
+                    long mask = DumpLayout.npdmInfo(game, Long.parseLong(pack.version))[1];
+                    if (mask > 0) env.add("DM_CORE_MASK=0x" + Long.toHexString(mask));
+                } catch (RuntimeException e) { /* the profile's mask stands; the host log says which ran */ }
+            }
             programEnv(id, program, env);   // DM_EXEC_OUT for every game (oe::ExecuteProgram, RequestToRelaunchApplication: ProgramSwitch), and the program this start is
             // The shader layer lives in the pack (shaders/layer, kept between runs: LayerDir); a pack folder that cannot take it leaves the host's own place, DM_TEMP/shader_layer
             layerRoot = LayerDir.resolve(packDir, temp);

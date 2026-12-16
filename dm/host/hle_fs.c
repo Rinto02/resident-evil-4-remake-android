@@ -17,6 +17,10 @@
 #include "nup_image.h"
 #include "save_sync.h"
 
+// [re4-diag-v2] crash.c's fs/service ring; the fs unit tests link this file without it. Mounts, file opens, entry types, directory opens and
+// not-mounted paths are recorded with their result (the first 32 lines of the ring also log live); reads, writes and closes are not
+__attribute__((weak)) void dm_diag_note(const char *fmt, ...) { (void)fmt; }
+
 // Every take-over in this file runs on the big host stack (hle_bigstack.c): path buffers are sized by PATH_MAX and one file open takes 6-7 KB of stack, while a game's save thread can have as little as 8 KB (Super Mario 3D World + Bowser's Fury)
 #undef HLE_FORCE
 #define HLE_FORCE HLE_FORCE_BIG
@@ -260,7 +264,7 @@ static int img_path(const char *p, int *mi, int64_t *k) {
 }
 // soft: game files that cannot be opened answer "target not found" with a [RED] line instead of stopping the host (add-on content: the game runs without that DLC)
 // releasable: Unmount releases the name (add-on content, cache storage: mount_releasable)
-static Result mount_impl(const char *name, const char *dir, int ro, int txn, int soft, int save, int releasable, const char *overlay) {
+static Result mount_impl_inner(const char *name, const char *dir, int ro, int txn, int soft, int save, int releasable, const char *overlay) {
     pthread_once(&g_txn_lock_once, txn_locks_init);
     PATH_LOCK(); pthread_mutex_lock(&g_lock);
     int back = -1;
@@ -358,6 +362,11 @@ static Result mount_impl(const char *name, const char *dir, int ro, int txn, int
     if (!ro && !txn) mkdir(dir, 0755);
     LOG("fs mount %s: → %s%s%s%s", name, shown, ro || txn_err ? " (read-only)" : txn ? " (transactional save: work directory, swapped in atomically on Commit)" : "", ov ? " (overlay first)" : "", reused ? " (an unmounted entry taken again)" : "");
     return RES_OK;
+}
+static Result mount_impl(const char *name, const char *dir, int ro, int txn, int soft, int save, int releasable, const char *overlay) {
+    Result r = mount_impl_inner(name, dir, ro, txn, soft, save, releasable, overlay);
+    dm_diag_note("fs mount %.31s ro=%d txn=%d save=%d -> %#x (%.120s)", name ? name : "(null)", ro, txn, save, r, dir ? dir : "(null)");
+    return r;
 }
 static Result mount_ex(const char *name, const char *dir, int ro, int txn, int soft) {
     return mount_impl(name, dir, ro, txn, soft, txn, 0, NULL);
@@ -759,6 +768,7 @@ HLE_FORCE("_ZN2nn2fs13IsPathMountedEPKc", "fsp-srv; looks up the host mount tabl
     PATH_LOCK();
     for (int i = 0; c && i < g_nmnt; i++) if (mnt_is(&g_mnt[i], path, (size_t)(c - path))) return 1;
     if (g_flag.fs) LOG("fs path not mounted: %s", path ? path : "(null)");
+    dm_diag_note("fs IsPathMounted %.160s -> 0 (not mounted)", path ? path : "(null)");
     return 0;
 }
 // The length limits nnmusl checks next (sdk+0x8f17c..0x8f254): Horizon's 0x300 bytes for paths and entry names, and no separate UTF-16 limit (false skips that check)
@@ -1368,7 +1378,7 @@ static int64_t img_serve(mount_t *m, int64_t k, const char *path) {
 }
 // Xbox button labels (DM_XBOX_LABELS=1, below h_fs_GetFileOpenMode): a font archive the game opens is served patched from memory; -1 when it is not one or the patch did not apply
 static int labels_open(const char *path, int mode);
-HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Result, h_fs_OpenFile, uint64_t *out, const char *path, int mode) { dm_thread_service_request();
+static Result fs_open_file_impl(uint64_t *out, const char *path, int mode) { dm_thread_service_request();
     int mi; int64_t k; uint64_t fst0 = now_ns();
     pthread_once(&g_fslog_once, fslog_init);
     { int lf = labels_open(path, mode); if (lf >= 0) { g_fmode[lf] = (uint8_t)mode; *out = FH_OUT(lf); return RES_OK; } }
@@ -1408,6 +1418,11 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
     fs_stat_note(0, fst0, 0);
     if (g_flag.fs) LOG("fs open [%.2fs] %s mode=%d → fd %d", (now_ns() - g_t0_ns) / 1e9, path, mode, fd);
     return RES_OK;
+}
+HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Result, h_fs_OpenFile, uint64_t *out, const char *path, int mode) {
+    Result r = fs_open_file_impl(out, path, mode);
+    dm_diag_note("fs OpenFile %.160s mode=%d -> %#x handle=%#llx", path ? path : "(null)", mode, r, (unsigned long long)(r ? 0 : *out));
+    return r;
 }
 HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", Result, h_fs_ReadFile, size_t *out, uint64_t h, int64_t off, void *buf, size_t sz) { dm_thread_service_request(); h = FH_IN(h);
     if (!h) { *out = 0; return RES_FAIL; }   // a file handle is an fd; 0 is stdin and never a file the game opened: the null handle the game keeps using after a failed open
@@ -1822,12 +1837,18 @@ static Result rename_entry(const char *from, const char *to) {
 HLE_FORCE("_ZN2nn2fs10RenameFileEPKcS2_", "fsp-srv → rename(2)", Result, h_fs_RenameFile, const char *from, const char *to) { dm_thread_service_request(); return rename_entry(from, to); }
 // The Great Ace Attorney Chronicles (SDK 10) imports it; a directory carries its guest name the same way as a file
 HLE_FORCE("_ZN2nn2fs15RenameDirectoryEPKcS2_", "fsp-srv → rename(2) of a directory", Result, h_fs_RenameDir, const char *from, const char *to) { dm_thread_service_request(); return rename_entry(from, to); }
-HLE_FORCE("_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc", "fsp-srv → stat(2)", Result, h_fs_GetEntryType, int32_t *out, const char *path) { dm_thread_service_request();
+static Result fs_entry_type_impl(int32_t *out, const char *path) { dm_thread_service_request();
     int mi; int64_t k;
     if (img_path(path, &mi, &k)) { if (k < 0) return err_res("stat", path); if (img_serve(&g_mnt[mi], k, path) < 0) return RES_PATH_NOT_FOUND; *out = g_mnt[mi].img->e[k].type ? ENT_FILE : ENT_DIR; return RES_OK; }   // a damaged .zs without a substitute is "not found" here too (img_serve)
     HP(path); struct stat st;
     if (stat(hp, &st)) return err_res("stat", hp);
     *out = S_ISDIR(st.st_mode) ? ENT_DIR : ENT_FILE; return RES_OK;
+}
+
+HLE_FORCE("_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc", "fsp-srv → stat(2)", Result, h_fs_GetEntryType, int32_t *out, const char *path) {
+    Result r = fs_entry_type_impl(out, path);
+    dm_diag_note("fs GetEntryType %.160s -> %#x type=%d", path ? path : "(null)", r, r ? -1 : *out);
+    return r;
 }
 
 // ---------- Directories ----------
@@ -1943,7 +1964,7 @@ static int dir_snapshot(dirh_t *h, const mount_t *m, const char *rest) {
     if (err) { errno = err; return -1; }
     return 0;
 }
-HLE_FORCE("_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci", "fsp-srv → opendir(3)", Result, h_fs_OpenDirectory, uint64_t *out, const char *path, int mode) { dm_thread_service_request();
+static Result fs_open_dir_impl(uint64_t *out, const char *path, int mode) { dm_thread_service_request();
     if (!path) { errno = EINVAL; return RES_FAIL; }
     char fwd[1024], normed[1024], norm_path[1024];
     const char *p = fwd_slashes(path, fwd, sizeof fwd), *c = strchr(p, ':'), *rest = NULL, *open_path = p;
@@ -1978,6 +1999,11 @@ HLE_FORCE("_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci", "fsp-srv → o
         break;
     }
     *out = (uint64_t)h; return RES_OK;
+}
+HLE_FORCE("_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci", "fsp-srv → opendir(3)", Result, h_fs_OpenDirectory, uint64_t *out, const char *path, int mode) {
+    Result r = fs_open_dir_impl(out, path, mode);
+    dm_diag_note("fs OpenDirectory %.160s mode=%d -> %#x", path ? path : "(null)", mode, r);
+    return r;
 }
 HLE_FORCE("_ZN2nn2fs13ReadDirectoryEPlPNS0_14DirectoryEntryENS0_15DirectoryHandleEl", "fsp-srv → readdir(3)", Result, h_fs_ReadDirectory, int64_t *count, DirectoryEntry *ents, uint64_t hh, int64_t max) { dm_thread_service_request();
     if (!hh) { *count = 0; return RES_FAIL; }

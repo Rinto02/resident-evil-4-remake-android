@@ -4024,13 +4024,58 @@ NVN_NOPROTO(nvnCommandBufferEvaluateDlss, void, NVNcommandBuffer *c, const dlss_
 // NVN2 push constants: (command buffer, a word seen 0, byte offset, size, data). The bytes form a constant block of the graphics stages or of compute, which their shaders read
 // as c[24] (DMSH_PUSH_BANK; NVN2 compute's own c0 layout starts with them, which the translator maps there). Donkey Kong Bananza's upscaler pushes (1 / w, 1 / h, w, h) of its
 // target for its graphics passes, and two integer rectangles (source, destination) for its compute network
+// [re4-diag-v2] The translator knows further push blocks (graphics 1..5, compute 1: InstEmitAmpere.cs AMapC0 / AStageBlock), but nothing in this tree proves how the API names
+// one: the word before the offset may be the block, or the offset may already hold block * 0x100 (no prototype, nvn_protos.h; the word was only ever seen 0 here). So the host
+// is left as it was (one block, anything past it dropped, a nonzero word ignored), and this census settles it from a run that reaches NVN: the first 64 distinct (compute, deferred, word, offset, size)
+// tuples, each logged when first seen, with call and dropped counts summed up again at 1,000, 10,000, ... calls in all. Calls of a tuple past the 64 are counted, not kept.
+// Default on, no switch: a mutex and a scan of at most 64 rows a push, and no line a call
+enum { PUSH_CENSUS_MAX = 64 };
+typedef struct { uint64_t w, off, n, count, dropped, x4, x5; uint8_t compute, deferred; } push_census_t;   // x4 / x5: a deferred call's last two registers as first seen (below), 0 otherwise
+static push_census_t g_push_census[PUSH_CENSUS_MAX];
+static unsigned g_push_census_n;
+static uint64_t g_push_total, g_push_dropped, g_push_overflow, g_push_next_summary = 1000;   // overflow: calls whose tuple is past the 64 kept
+static pthread_mutex_t g_push_mu = PTHREAD_MUTEX_INITIALIZER;
+static void push_census_log(const char *what, const push_census_t *e) {
+    LOG("[re4-diag-v2] nvn push %s compute=%u deferred=%u word=%#llx offset=%#llx size=%#llx count=%llu dropped=%llu x4=%#llx x5=%#llx", what, e->compute, e->deferred,
+        (unsigned long long)e->w, (unsigned long long)e->off, (unsigned long long)e->n, (unsigned long long)e->count, (unsigned long long)e->dropped,
+        (unsigned long long)e->x4, (unsigned long long)e->x5);
+}
+static void push_census(int compute, int deferred, uint64_t w, uint64_t off, uint64_t n, int dropped, uint64_t x4, uint64_t x5) {
+    pthread_mutex_lock(&g_push_mu);
+    g_push_total++; g_push_dropped += dropped != 0;
+    push_census_t *e = NULL;
+    for (unsigned i = 0; i < g_push_census_n; i++)
+        if (g_push_census[i].compute == compute && g_push_census[i].deferred == deferred && g_push_census[i].w == w && g_push_census[i].off == off && g_push_census[i].n == n) { e = &g_push_census[i]; break; }
+    if (!e && g_push_census_n < PUSH_CENSUS_MAX) {
+        e = &g_push_census[g_push_census_n++];
+        *e = (push_census_t){w, off, n, 0, 0, x4, x5, (uint8_t)compute, (uint8_t)deferred};
+        e->count = 1; e->dropped = dropped != 0;
+        push_census_log("new", e);   // at once: a run that crashes before the first summary still names every tuple it reached
+    } else if (e) { e->count++; e->dropped += dropped != 0; }
+    else if (!g_push_overflow++) LOG("[re4-diag-v2] nvn push census full: %d distinct tuples kept, later ones only counted (first past it: compute=%d deferred=%d word=%#llx offset=%#llx size=%#llx)",
+                                     PUSH_CENSUS_MAX, compute, deferred, (unsigned long long)w, (unsigned long long)off, (unsigned long long)n);
+    if (g_push_total == g_push_next_summary) {
+        if (g_push_next_summary <= UINT64_MAX / 10) g_push_next_summary *= 10;
+        LOG("[re4-diag-v2] nvn push summary calls=%llu dropped=%llu distinct=%u overflow_calls=%llu host_block=%#x", (unsigned long long)g_push_total,
+            (unsigned long long)g_push_dropped, g_push_census_n, (unsigned long long)g_push_overflow, DMSH_PUSH_SIZE);
+        for (unsigned i = 0; i < g_push_census_n; i++) push_census_log("tuple", &g_push_census[i]);
+    }
+    pthread_mutex_unlock(&g_push_mu);
+}
 static void push_const(NVNcommandBuffer *c, int compute, uint64_t w, uint64_t off, uint64_t n, const void *data) {
+    int dropped = !data || off > DMSH_PUSH_SIZE || n > DMSH_PUSH_SIZE - off;   // as off + n past the block, without the sum wrapping
+    push_census(compute, 0, w, off, n, dropped, 0, 0);
     if (w) { static int once; if (!once++) LOG("[RED] push constants with the word before the offset %#llx: its meaning is not known", (unsigned long long)w); }
-    if (off + n > DMSH_PUSH_SIZE || !data) { static int k; if (k++ < 8) LOG("[RED] push constants at %#llx + %#llx: beyond the host's %#x-byte block, dropped", (unsigned long long)off, (unsigned long long)n, DMSH_PUSH_SIZE); return; }
+    if (dropped) { static int k; if (k++ < 8) LOG("[RED] push constants at %#llx + %#llx: beyond the host's %#x-byte block, dropped", (unsigned long long)off, (unsigned long long)n, DMSH_PUSH_SIZE); return; }
     p_push_const *r = RECN(c, OP_PUSH_CONST, p_push_const, data, n); r->compute = (uint16_t)compute; r->offset = (uint16_t)off; r->size = (uint32_t)n; memcpy(r->data, data, n);
 }
 NVN_NOPROTO(nvnCommandBufferPushGraphicsConstants, void, NVNcommandBuffer *c, uint64_t w, uint64_t off, uint64_t n, const void *data) { push_const(c, 0, w, off, n, data); }
 NVN_NOPROTO(nvnCommandBufferPushComputeConstants, void, NVNcommandBuffer *c, uint64_t w, uint64_t off, uint64_t n, const void *data) { push_const(c, 1, w, off, n, data); }
+// [re4-diag-v2] The deferred pair is in the name table (names.txt) with no prototype and no implementation anywhere in this tree, so its registers are taken as the plain
+// pair's only to census them: x1..x3 as word / offset / size, x4 and x5 kept raw as first seen (a data address the GPU reads at execution, if the form is BindTexturesDeferred's,
+// is not known). Nothing is dereferenced or recorded and every call counts as dropped, as the unimplemented stub dropped it before, only now the log says what was asked
+NVN_NOPROTO(nvnCommandBufferPushGraphicsConstantsDeferred, void, NVNcommandBuffer *c, uint64_t x1, uint64_t x2, uint64_t x3, uint64_t x4, uint64_t x5) { (void)c; push_census(0, 1, x1, x2, x3, 1, x4, x5); }
+NVN_NOPROTO(nvnCommandBufferPushComputeConstantsDeferred, void, NVNcommandBuffer *c, uint64_t x1, uint64_t x2, uint64_t x3, uint64_t x4, uint64_t x5) { (void)c; push_census(1, 1, x1, x2, x3, 1, x4, x5); }
 // NVN2 command buffer modes Donkey Kong Bananza sets on every command buffer it begins: they tune how the GPU's front end runs the commands (whether compute may overlap the next
 // work, how geometry is processed, how commands are recorded), not what they produce. The host records and replays every command in order on Metal, so none changes its result.
 // Logged once each with the first value; open: what the values select on the console

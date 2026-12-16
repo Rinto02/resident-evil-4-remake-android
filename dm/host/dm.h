@@ -187,6 +187,13 @@ void crash_watch_frame(void);
 void crash_watch_pregame_done(void);
 uint64_t crash_watch_progress_count(void);
 void crash_dump_now(const char *why);   // Dump state on demand (threads + graphics wait points), without exiting
+// [re4-diag-v2] bounded crash evidence (crash.c): a numeric ring of the last SVCs (no formatting or lock on the hot path; SleepThread / GetCurrentProcessorNumber /
+// GetSystemTick are only counted, so they cannot flush it) and a text ring of the last fs / service calls (its first 32 lines also log live, so an early-boot
+// crash names them even without a dump). Both rings print on a crash and in crash_dump_now; no environment switch is needed. Files that unit tests link without
+// crash.c carry weak no-ops for these
+uint64_t dm_diag_svc_enter(int num, const uint64_t *regs, uint64_t orig);   // the ring sequence (0 = counted only); regs x0-x5 and x30 are kept
+void dm_diag_svc_leave(uint64_t seq, const uint64_t *regs);                  // x0-x2 as the SVC left them (an SVC that never returns stays "in flight")
+void dm_diag_note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 // Diagnostic switches: read once from environment variables when main starts (getenv takes the libc global environment lock, and on a hot path it would make all guest threads queue up)
 extern uint64_t g_t0_ns;   // Host start time (now_ns), used for relative times in the log
 static inline double dm_rel_s(void) { return (double)(now_ns() - g_t0_ns) / 1e9; }   // seconds since the host started, as the log's own relative times

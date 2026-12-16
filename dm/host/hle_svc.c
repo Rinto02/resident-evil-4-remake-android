@@ -14,6 +14,29 @@
 #include <mach/mach.h>
 #endif
 
+// [re4-diag-v2] crash.c's rings; the memory unit tests link this file without it
+__attribute__((weak)) uint64_t dm_diag_svc_enter(int num, const uint64_t *regs, uint64_t orig) { (void)num; (void)regs; (void)orig; return 0; }
+__attribute__((weak)) void dm_diag_svc_leave(uint64_t seq, const uint64_t *regs) { (void)seq; (void)regs; }
+__attribute__((weak)) void dm_diag_note(const char *fmt, ...) { (void)fmt; }
+// The cores GetInfo CoreMask answers: DM_CORE_MASK=<mask> when the launcher read it from the player's own main.npdm on the device (a generated profile:
+// GameActivity, DumpLayout.npdmInfo), else the profile's core_mask. A mask with no core or a core past 31 is not an NPDM thread capability: named once, and
+// the profile's stands. Read once (mem_init_once, under its pthread_once, is the first caller)
+static const char *g_core_mask_from = "the profile's core_mask";
+static uint64_t dm_core_mask(void) {
+    static _Atomic uint64_t cached;
+    uint64_t m = atomic_load(&cached);
+    if (m) return m;
+    m = DM_GAME_CORE_MASK;
+    const char *e = getenv("DM_CORE_MASK");
+    if (e && *e) {
+        char *end = NULL; uint64_t v = strtoull(e, &end, 0);
+        if (end && !*end && v && !(v >> 32)) { m = v; g_core_mask_from = "DM_CORE_MASK, read from the player's main.npdm on the device"; }
+        else LOG("[RED] [re4-diag-v2] DM_CORE_MASK=%s is not a core mask (a core in 0-31 at least): the profile's %#llx stands", e, (unsigned long long)m);
+    }
+    atomic_store(&cached, m);
+    return m;
+}
+
 // Reserve one whole block of guest address space, partitioned the Horizon way (address values are the real addresses returned by the host's mmap).
 // It only takes address space, not memory.
 // Size 5 GB: the game needs the first 1 GB (alias region, stacks) + one whole heap block (application memory pool of 3285 MiB, see APP_POOL below),
@@ -76,6 +99,13 @@ static void mem_init_once(void) {
     if (!(g_alias_bits = calloc((g_alias_cap >> 18) + 1, sizeof *g_alias_bits))) die("alias region page bitmap calloc");
     if (!(g_alias_exposed = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_exposed))) die("alias exposure bitmap calloc");
     LOG("guest AS %p +%#llx  heap %p alias %p stack %p", g_as, (unsigned long long)g_reserve, g_heap, g_alias, g_stack);
+    // [re4-diag-v2] the exact split, not two decimals: a heap or region failure is judged against these numbers (the default alias is the profile's;
+    // DM_ALIAS_SIZE only when it is set, as before -- no size is changed here)
+    LOG("[re4-diag-v2] memory exact: reserve=%#llx front=0x10000000 alias=%p+%#llx (%s) stack=%p+%#llx heap=%p cap=%#llx pool=%#llx sys_resource=%#llx mem_used=%#llx core_mask=%#llx (%s) stdalloc_cap=%#llx",
+        (unsigned long long)g_reserve, g_alias, (unsigned long long)g_alias_cap, as && *as ? "DM_ALIAS_SIZE" : "the profile's mem_alias",
+        g_stack, (unsigned long long)g_stack_cap, g_heap, (unsigned long long)g_heap_cap, (unsigned long long)DM_GAME_APP_POOL,
+        (unsigned long long)DM_GAME_SYS_RESOURCE, (unsigned long long)DM_GAME_MEM_USED, (unsigned long long)dm_core_mask(), g_core_mask_from,
+        (unsigned long long)DM_GAME_STDALLOC_CAP);
     dm_gfx_guest_region(g_heap, g_heap_cap, "heap"); dm_gfx_guest_region(g_alias, g_alias_cap, "alias");
     const char *aw = getenv("DM_ALIAS_WINDOWS");
     if (aw && atoi(aw) > 0) { pthread_t th; if (!pthread_create(&th, NULL, alias_windows_thread, (void *)(uintptr_t)atoi(aw))) pthread_detach(th); }
@@ -715,7 +745,11 @@ static void *alias_windows_thread(void *arg) {
 // A region of 256 MB or more is logged when made; DM_REGIONS=<file> writes the live table every 2 s (the NSP script's heap check reads it, with a Switch-sized DM_ALIAS_SIZE)
 typedef struct { uint64_t off, size, via; char who[40]; } region_t;   // via: the outermost sdk return address on the way (the SDK API the request came through)
 static region_t *g_rgn; static int g_nrgn, g_rgn_cap; static pthread_mutex_t g_rgn_lock = PTHREAD_MUTEX_INITIALIZER;   // grows as needed: Unity 6 takes all its memory as regions
-static _Thread_local uint64_t t_rgn_size, t_rgn_via; static _Thread_local char t_rgn_who[40];
+static _Thread_local uint64_t t_rgn_size, t_rgn_via, t_rgn_seq; static _Thread_local char t_rgn_who[40];
+// [re4-diag-v2] every region ask and got at every size, the first 64 of each: the got gate sits at the store of the new address, so an ask with no got of its
+// number is a request the SDK's VammManager did not satisfy -- exactly what the old log (successes of 256 MB and more only) could not show
+static _Atomic uint64_t g_rgn_ask_n, g_rgn_got_n, g_stdalloc_n;
+#define DM_DIAG_REGION_LIVE 64
 // Where a request at an sdk function's entry gate returns to in the game: buf gets "main+0x…", *via the outermost sdk return address on the way (0 = none)
 static void guest_caller(const uint64_t *r, char *buf, size_t n, uint64_t *via) {
     // at the function's entry the return address is the x30 the gate block pushed (at the block's sp, regs[99]: x29, x30; entry.S), x30 itself holds the gate's own
@@ -733,10 +767,21 @@ static void guest_caller(const uint64_t *r, char *buf, size_t n, uint64_t *via) 
 static void region_ask(uint64_t *r, int param) {
     (void)param;
     t_rgn_size = r[2]; guest_caller(r, t_rgn_who, sizeof t_rgn_who, &t_rgn_via);
+    t_rgn_seq = atomic_fetch_add(&g_rgn_ask_n, 1) + 1;
+    if (t_rgn_seq <= DM_DIAG_REGION_LIVE)
+        LOG("[re4-diag-v2] region ask #%llu size=%#llx out=%#llx returning to %s via sdk+%#llx%s", (unsigned long long)t_rgn_seq,
+            (unsigned long long)t_rgn_size, (unsigned long long)r[1], t_rgn_who, (unsigned long long)t_rgn_via,
+            t_rgn_seq == DM_DIAG_REGION_LIVE ? " (later asks not logged)" : "");
 }
 static void region_got(uint64_t *r, int param) {
     mem_init();
     uint64_t a = param >= 0 && param < 31 ? r[param] : 0, ab = (uint64_t)(uintptr_t)g_alias;
+    { uint64_t n = atomic_fetch_add(&g_rgn_got_n, 1) + 1;
+      if (n <= DM_DIAG_REGION_LIVE)
+        LOG("[re4-diag-v2] region got #%llu (ask #%llu) size=%#llx addr=%#llx %s%#llx returning to %s via sdk+%#llx%s", (unsigned long long)n,
+            (unsigned long long)t_rgn_seq, (unsigned long long)t_rgn_size, (unsigned long long)a,
+            a >= ab && a - ab < g_alias_cap ? "alias+" : "OUTSIDE the alias region (alias cap ", (unsigned long long)(a >= ab && a - ab < g_alias_cap ? a - ab : g_alias_cap),
+            t_rgn_who, (unsigned long long)t_rgn_via, n == DM_DIAG_REGION_LIVE ? " (later gots not logged)" : ""); }
     if (a < ab || a - ab >= g_alias_cap) return;
     pthread_mutex_lock(&g_rgn_lock);
     if (g_nrgn == g_rgn_cap) {
@@ -775,12 +820,26 @@ static uint64_t alias_room(void) {
 }
 static void stdalloc_init(uint64_t *r, int param) {
     (void)param;
-    if (r[1]) return;   // a heap over memory the game passes in: no address region
-    uint64_t cap = DM_GAME_STDALLOC_CAP ? DM_GAME_STDALLOC_CAP : alias_room();
-    if (!cap || r[2] <= cap) return;
+    // [re4-diag-v2] every decision, the first 16: a supplied-memory heap and a fitting request were silent before, and a null-address request with no room
+    // at all still goes to the SDK unchanged (it then fails there) -- that case is named here instead of guessed from a later null
     char who[40]; uint64_t via; guest_caller(r, who, sizeof who, &via);
+    uint64_t n = atomic_fetch_add(&g_stdalloc_n, 1) + 1, asked = r[2];
+    if (r[1]) {   // a heap over memory the game passes in: no address region
+        if (n <= 16) LOG("[re4-diag-v2] StandardAllocator #%llu supplied addr=%#llx size=%#llx unchanged, returning to %s via sdk+%#llx", (unsigned long long)n,
+            (unsigned long long)r[1], (unsigned long long)asked, who, (unsigned long long)via);
+        return;
+    }
+    uint64_t cap = DM_GAME_STDALLOC_CAP ? DM_GAME_STDALLOC_CAP : alias_room();
+    if (!cap || r[2] <= cap) {
+        if (n <= 16) LOG("[re4-diag-v2] StandardAllocator #%llu addr=null size=%#llx cap=%#llx %s, returning to %s via sdk+%#llx", (unsigned long long)n,
+            (unsigned long long)asked, (unsigned long long)cap,
+            cap ? "fits, unchanged" : "NO ROOM in the alias region, left unchanged for the SDK to refuse", who, (unsigned long long)via);
+        return;
+    }
     LOG("[mem] StandardAllocator::Initialize(nullptr, %.2f GB) returning to %s: %.2f GB of address space, %s", r[2] / 1073741824.0, who, cap / 1073741824.0,
         DM_GAME_STDALLOC_CAP ? "the profile's stdalloc_cap" : "what the alias region has room for (the profile key stdalloc_cap sets it)");
+    if (n <= 16) LOG("[re4-diag-v2] StandardAllocator #%llu addr=null size=%#llx capped to %#llx (%s), returning to %s via sdk+%#llx", (unsigned long long)n,
+        (unsigned long long)asked, (unsigned long long)cap, DM_GAME_STDALLOC_CAP ? "the profile's stdalloc_cap" : "the alias room", who, (unsigned long long)via);
     r[2] = cap;
 }
 // ---- Unreal's engine region ----
@@ -850,7 +909,48 @@ static void *regions_thread(void *arg) {
 
 int svc_thread(int num, uint64_t *regs);   // hle_thread.c: thread and synchronization kind
 
-uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
+// [re4-diag-v2] exact SetHeapSize / GetInfo answers, bounded and default-on: the env log of the first RE4 crash showed which GetInfo types were asked
+// (DM_THR prints the inputs) but never the values, so a wrong or zero answer could not be told from a right one. The first 32 heap requests and the first
+// 64 GetInfo calls log live with their caller; every later one is still in crash.c's SVC ring (inputs and x0-x2 out)
+static void diag_lr(uint64_t lr, char *buf, size_t n) {
+    module_t *m = module_of((void *)(uintptr_t)lr);
+    if (m) snprintf(buf, n, "%s+%#llx", m->name, (unsigned long long)(lr - (uint64_t)(uintptr_t)m->base));
+    else snprintf(buf, n, "%#llx", (unsigned long long)lr);
+}
+static void diag_setheap(uint64_t req, uint64_t previous, uint64_t used_beside, uint32_t result, uint64_t lr) {
+    static _Atomic uint64_t n; uint64_t k = atomic_fetch_add(&n, 1) + 1;
+    if (k > 32) return;
+    char who[48]; diag_lr(lr, who, sizeof who);
+    LOG("[re4-diag-v2] SetHeapSize #%llu req=%#llx previous=%#llx cap=%#llx pool=%#llx used_beside_heap=%#llx -> result=%#x base=%p lr=%s%s",
+        (unsigned long long)k, (unsigned long long)req, (unsigned long long)previous, (unsigned long long)g_heap_cap,
+        (unsigned long long)APP_POOL, (unsigned long long)used_beside, result, g_heap, who, k == 32 ? " (later requests only in the SVC ring)" : "");
+}
+static const char *diag_info_name(uint32_t id) {
+    switch (id) {
+    case I_CoreMask: return "CoreMask"; case I_PriorityMask: return "PriorityMask";
+    case I_AliasAddr: return "AliasAddr"; case I_AliasSize: return "AliasSize";
+    case I_HeapAddr: return "HeapAddr"; case I_HeapSize: return "HeapSize";
+    case I_TotalMem: return "TotalMemorySize"; case I_UsedMem: return "UsedMemorySize";
+    case I_RandomEntropy: return "RandomEntropy"; case I_AslrAddr: return "AslrAddr"; case I_AslrSize: return "AslrSize";
+    case I_StackAddr: return "StackAddr"; case I_StackSize: return "StackSize";
+    case I_SysResTotal: return "TotalSystemResourceSize"; case I_SysResUsed: return "UsedSystemResourceSize";
+    case I_ProgramId: return "ProgramId"; case I_UserExcAddr: return "UserExceptionContextAddr";
+    case I_TotalNonSys: return "TotalNonSystemMemorySize"; case I_UsedNonSys: return "UsedNonSystemMemorySize";
+    case I_AliasExtraSize: return "AliasExtraSize"; case I_RemoteAddr: return "RemoteAddr"; case I_RemoteSize: return "RemoteSize";
+    case I_RemoteUsage0: return "RemoteUsage0"; case I_RemoteUsage1: return "RemoteUsage1"; case I_PageSize: return "PageSize";
+    default: return "?";
+    }
+}
+static void diag_getinfo(uint32_t id, uint64_t handle, uint64_t subid, uint32_t result, uint64_t v, uint64_t lr) {
+    static _Atomic uint64_t n; uint64_t k = atomic_fetch_add(&n, 1) + 1;
+    if (k > 64) return;
+    char who[48]; diag_lr(lr, who, sizeof who);
+    LOG("[re4-diag-v2] GetInfo #%llu type=%#x (%s) handle=%#llx subid=%#llx -> result=%#x value=%#llx lr=%s%s",
+        (unsigned long long)k, id, diag_info_name(id), (unsigned long long)handle, (unsigned long long)subid, result,
+        (unsigned long long)v, who, k == 64 ? " (later calls only in the SVC ring)" : "");
+}
+
+static uint64_t svc_dispatch_inner(int num, uint64_t *regs, uint64_t orig_addr) {
     { void hlecount_svc(int); hlecount_svc(num); }   // DM_HLECOUNT: svc counts by number
     mem_init();
     if (svc_thread(num, regs)) return regs[0];
@@ -859,17 +959,17 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         size_t size = regs[1];
         // Larger than the heap region: ResultOutOfMemory (0xD001), as Horizon's KPageTable::SetHeapSize returns. nn::os::SetMemoryHeapSize turns only that, 103 and LimitReached into
         // os::ResultOutOfMemory and aborts on anything else; Donkey Kong Country: Tropical Freeze finds its heap size by a binary search between 3 and 6 GB, which needs the error back
-        if (size > g_heap_cap) { LOG("SetHeapSize OOM: req %#zx > cap %#zx", size, g_heap_cap); regs[0] = 0xD001; return 0; }
+        if (size > g_heap_cap) { LOG("SetHeapSize OOM: req %#zx > cap %#zx", size, g_heap_cap); diag_setheap(size, g_heap_cur, used_beside_heap(), 0xD001, regs[30]); regs[0] = 0xD001; return 0; }
         pthread_mutex_lock(&g_map_lock);
         size_t previous = g_heap_cur;
         if (size < previous && (map_source_busy((uintptr_t)g_heap + size, previous - size) || device_shared((uintptr_t)g_heap + size, previous - size, "SetHeapSize shrinking over"))) {
-            pthread_mutex_unlock(&g_map_lock); regs[0] = 0xD401; return 0;
+            pthread_mutex_unlock(&g_map_lock); diag_setheap(size, previous, used_beside_heap(), 0xD401, regs[30]); regs[0] = 0xD401; return 0;
         }
         uint64_t used = used_beside_heap();
         if (used > APP_POOL || size > APP_POOL - used) {   // ResultLimitReached: more than the total less the used memory GetInfo reports; games retry in 2 MB decrements
             // Logged once (Mario's retries would repeat it)
             static int once; if (!once++) LOG("[mem] SetHeapSize %#zx > app pool %#llx less used memory %#llx", size, (unsigned long long)APP_POOL, (unsigned long long)used);
-            pthread_mutex_unlock(&g_map_lock); regs[0] = 0x10801; return 0;
+            pthread_mutex_unlock(&g_map_lock); diag_setheap(size, previous, used, 0x10801, regs[30]); regs[0] = 0x10801; return 0;
         }
         int rc = 0;
         if (size > g_heap_cur) { dm_gfx_guest_open(g_heap + g_heap_cur, size - g_heap_cur); rc = mprotect(g_heap + g_heap_cur, size - g_heap_cur, PROT_READ | PROT_WRITE); }
@@ -879,6 +979,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         else if (size > g_heap_cur) LOG("[mem] heap %.2f GB (heap region %.2f GB)", size / 1073741824.0, g_heap_cap / 1073741824.0);
         g_heap_cur = size;
         pthread_mutex_unlock(&g_map_lock);
+        diag_setheap(size, previous, used, 0, regs[30]);
         regs[0] = 0; regs[1] = (uint64_t)g_heap; return 0;
     }
     case 0x02: case 0x03: { // Permission/attribute stubs must not modify a borrowed source.
@@ -1148,12 +1249,12 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         regs[0] = 0; return 0;
     }
     case 0x29: {  // GetInfo(out*, id, handle, subid) → x1 = value
-        uint32_t id = (uint32_t)regs[1]; uint64_t v = 0;
+        uint32_t id = (uint32_t)regs[1]; uint64_t v = 0, handle = regs[2], subid = regs[3];
         switch (id) {
         // The cores the NPDM allows the process (profile core_mask; cores 0-2 without the key). A game sizes per-core tables from the highest core here and indexes them with
         // GetCurrentProcessorNumber, which answers the core a thread asked for: a mask smaller than the NPDM's makes those writes land past the table (The Duskbloods Network Test,
         // cores 0-5: a thread on core 4 wrote into the block behind a three-entry table)
-        case I_CoreMask: v = DM_GAME_CORE_MASK; break;
+        case I_CoreMask: v = dm_core_mask(); break;   // [re4-diag-v2] the player's NPDM mask when the launcher read it (dm_core_mask), else the profile's
         case I_PriorityMask: v = 0; break;
         case I_AliasAddr: v = (uint64_t)g_alias; break;   case I_AliasSize: v = g_alias_cap; break;
         case I_HeapAddr:  v = (uint64_t)g_heap;  break;   case I_HeapSize:  v = g_heap_cap;  break;
@@ -1205,13 +1306,24 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         }
         default:
             // Invalid info types fail before the kernel writes the value. The caller's x1 survives the SVC.
+            diag_getinfo(id, handle, subid, 0xf001, regs[1], regs[30]);
             regs[0] = 0xf001;   // ResultInvalidEnumValue (kernel module 1, description 120)
             return 0;
         }
+        diag_getinfo(id, handle, subid, 0, v, regs[30]);
         regs[0] = 0; regs[1] = v; return 0;
     }
     default:
         if (!g_seen[num & 0xff]) { g_seen[num & 0xff] = 1; LOG("SVC %#x x0=%#llx x1=%#llx x2=%#llx (placeholder returns success)", num, regs[0], regs[1], regs[2]); }
         regs[0] = 0; return 0;
     }
+}
+
+// [re4-diag-v2] every SVC through crash.c's numeric ring, thread SVCs included (svc_dispatch_inner calls svc_thread first). The entry is written before the
+// SVC runs, so one that blocks, exits the thread or aborts is still the ring's last line, marked in flight; the result registers are filled in on return
+uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
+    uint64_t seq = dm_diag_svc_enter(num, regs, orig_addr);
+    uint64_t r = svc_dispatch_inner(num, regs, orig_addr);
+    dm_diag_svc_leave(seq, regs);
+    return r;
 }

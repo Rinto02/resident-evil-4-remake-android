@@ -4910,6 +4910,14 @@ def ue_shaders(d, label, decode=None):
     return list(iter_ue_shaders(d, label, decode))
 
 
+def mesh_prim_rejected(h):
+    """The per-primitive header output-map bytes mesh_facts does not know, as [[offset, value], ...] for the nonzero ones: the system values at 0x30..0x34, the low
+    nibble of 0x35 (its high nibble is position; the recorded value is that nibble alone), and 0x46..0x4f (the colours, the clip distances and what follows).
+    Empty when the header holds only position and the generic vectors (0x36..0x45). A refused program keeps this in its facts row ("mesh_prim_rejected"), so the
+    shader build's census (vk_android_build.py diag_census_lines) can name the bits in aggregate instead of one warning a program that does not say which"""
+    vals = [(o, h[o] & 0xf if o == 0x35 else h[o]) for o in (*range(0x30, 0x36), *range(0x46, 0x50))]
+    return [[o, v] for o, v in vals if v]
+
 def mesh_facts(key, st, ctl, code, keys, mesh_pairs):
     """The translator's layout of an NVN2 task / mesh program (dmsh_xlate job "mesh", Ryujinx StructuredIr/MeshShaderInfo.cs; after azmasm/switch2mac nx2_split.py, MIT):
     "local" the workgroup (control +0x58 threads), "mesh" [max vertices (+0x60), max primitives (+0x62), task memory bytes (+0x5a), the per-vertex planes, then -1 and the
@@ -4922,8 +4930,8 @@ def mesh_facts(key, st, ctl, code, keys, mesh_pairs):
     The flat inputs (pixel SPH from byte 0x18, 2 bits per component, 1 = flat) of the pixel shaders its BAHS variation draws it with (var_pairs) that the mesh does not write
     per vertex must be those values: Mario Kart World 1.8.0's 19 mesh programs agree; a difference is a red line. A task program has [0, 0, task memory bytes].
     "pair": the mesh's pixel shaders / the task's mesh programs, for the library build"""
-    def warn(why):   # one program's layout not understood: a red line, and no layout (the translator then refuses it), not the end of the split
-        print(f'[RED] {st} program {key}: {why}', flush=True); return {'local': [max(threads, 1), 1, 1], 'shared': 0, 'pair': pairs}
+    def warn(why, extra=None):   # one program's layout not understood: a red line, and no layout (the translator then refuses it), not the end of the split
+        print(f'[RED] {st} program {key}: {why}', flush=True); return {'local': [max(threads, 1), 1, 1], 'shared': 0, 'pair': pairs, **(extra or {})}
     threads, payload = struct.unpack_from('<HH', ctl, 0x58); maxv, maxp = struct.unpack_from('<HH', ctl, 0x60)
     pairs = sorted(b for a, b, t in mesh_pairs if a == key)
     if not threads: return warn('control +0x58 thread count is 0')
@@ -4951,7 +4959,8 @@ def mesh_facts(key, st, ctl, code, keys, mesh_pairs):
     second = struct.unpack_from('<I', ctl, 0x64)[0]
     if second and len(code) < second + 0x50: return warn(f'control +0x64 {second:#x} is past its code area ({len(code):#x} bytes)')
     h = code[second:second + 0x50] if second else bytes(0x50)
-    if any(h[0x30:0x35]) or h[0x35] & 0xf or any(h[0x46:0x50]): return warn('its per-primitive header has outputs besides position and the generic vectors')
+    rejected = mesh_prim_rejected(h)
+    if rejected: return warn('its per-primitive header has outputs besides position and the generic vectors', {'mesh_prim_rejected': rejected})
     prim = tuple(c for c in range(4) if h[0x35] >> (4 + c) & 1) + tuple(4 + i for i in range(128) if h[0x36 + i // 8] >> (i % 8) & 1)
     if flats and next(iter(flats)) != prim: print(f'[RED] mesh program {key}: per-primitive values {list(prim)} (second header) are not the flat inputs {list(next(iter(flats)))} of its pixel shaders {pairs}', flush=True)
     if prim: layout += [-1, *prim]

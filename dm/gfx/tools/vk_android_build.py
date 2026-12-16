@@ -287,6 +287,170 @@ def check_library(path, validator, nj):
     return bad
 
 
+# ---- the diagnostic census [re4-diag-v2]: aggregate counts only, for a build whose shaders partly fail or bind what the host does not know yet.
+# Every failure group is printed, not the ten most common with their digits masked: masking hid the actual constant-bank numbers and some five
+# thousand failures in unshown groups, so a whole device cycle named neither. Only what makes one shader's line differ from another's for no
+# diagnostic reason is normalized (shader keys, instruction addresses and encodings, SPIR-V ids, the validator's line number, long addresses);
+# bank numbers, stages, opcodes, offsets and formats are kept. The binding counts are of the shaders translated here and built (a failed
+# shader has no reflection, a reused one keeps its older library's), so they are a floor, not the library's whole truth
+DIAG = '[re4-diag-v2]'
+
+
+def diag_error_group(err):
+    """One failure's error text as its census group (above): the translator's "Ampere <opcode> at 0x<address>: ... (<instruction words>)" keeps its
+    opcode and its reason, bank numbers and offsets in the reason included"""
+    e = re.sub(r'\b(Ampere (?:instruction )?[0-9a-fA-F]{3} at )0x[0-9a-fA-F]+', r'\g<1>0x#', err or '')
+    e = re.sub(r'\([0-9a-fA-F]{32}\)', '(<inst>)', e)
+    e = re.sub(r'\([0-9a-fA-F]{16,31}$', '(<inst>)', e)   # an error kept to 160 characters (run_batch) may end inside the instruction words
+    e = re.sub(r'\b[0-9a-f]{16}\b', '<key>', e)
+    e = re.sub(r'%\d+', '%#', e)
+    e = re.sub(r'\berror: line \d+:', 'error: line #:', e)
+    e = re.sub(r'\b0x[0-9a-fA-F]{9,}\b', '0x<addr>', e)
+    return ' '.join(e.split()) or '(no error text)'
+
+
+def image_texel_facts(data):
+    """SPIR-V bytes → " [texel <format>/<scalar bits> x<pointers>; ...]" for its OpImageTexelPointer instructions, or ''. spirv-val refuses such a
+    pointer by the formats it allows, without naming the one the module declares, and a failed shader keeps no reflection: the declared format
+    (the image type behind the variable, through its access chains) and the texel scalar's width are taken from the module here, at the failure"""
+    formats = ('Unknown Rgba32f Rgba16f R32f Rgba8 Rgba8Snorm Rg32f Rg16f R11fG11fB10f R16f Rgba16 Rgb10A2 Rg16 Rg8 R16 R8 Rgba16Snorm Rg16Snorm '
+               'Rg8Snorm R16Snorm R8Snorm Rgba32i Rgba16i Rgba8i R32i Rg32i Rg16i Rg8i R16i R8i Rgba32ui Rgba16ui Rgba8ui R32ui Rgb10a2ui Rg32ui '
+               'Rg16ui Rg8ui R16ui R8ui R64ui R64i').split()   # the SPIR-V ImageFormat enumeration, in order
+    try:
+        m = spv.Module(data)
+        chains = {x[2]: x[3] for x in m.ins if x[0] & 0xffff in (spv.OP_ACCESS_CHAIN, spv.OP_IN_BOUNDS_ACCESS_CHAIN) and len(x) > 3}
+        out = collections.Counter()
+        for x in m.ins:
+            if x[0] & 0xffff != spv.OP_IMAGE_TEXEL_POINTER or len(x) < 4: continue
+            width = '?'
+            if x[1] in m.types and m.op(x[1]) == spv.OP_TYPE_POINTER:
+                s = m.scalar_of(m.pointee(x[1])[1])
+                it = m.int_type(s)
+                width = it[0] if it else m.types[s][2] if m.op(s) == spv.OP_TYPE_FLOAT else '?'
+            vid, seen = x[3], set()
+            while vid in chains and vid not in seen: seen.add(vid); vid = chains[vid]
+            fmt = '?'
+            if vid in m.vars:
+                elem, _ = m.strip_arrays(m.pointee(m.vars[vid][0])[1])
+                img = m.types[elem][2] if m.op(elem) == spv.OP_TYPE_SAMPLED_IMAGE else elem
+                if m.op(img) == spv.OP_TYPE_IMAGE and len(m.types[img]) > 8:
+                    n = m.types[img][8]; fmt = formats[n] if 0 <= n < len(formats) else f'fmt{n}'
+            out[(fmt, width)] += 1
+        return ' [texel ' + '; '.join(f'{f}/{w} x{n}' for (f, w), n in sorted(out.items(), key=lambda kv: str(kv[0]))) + ']' if out else ''
+    except Exception:
+        return ''   # a diagnostic beside the validator's own line: never the failure itself
+
+
+def diag_census_lines(results, stage_of, facts, bf_rw=1, bf_atomic=2, bf_noslot=8):
+    """The census lines (above) of one build: results as fin() gives them [(key, status, error, (reflection, modules) or None)], stage_of key → stage,
+    facts the split's answer table, and the binding flag bits (dmsh_abi_vk.h BF_RW / BF_ATOMIC / BF_NOSLOT). Aggregate counts only: no shader key,
+    no per-shader line"""
+    lines = []
+    def line(text): lines.append(f'{DIAG} {text}')
+    def add(table, key, shader, n=1):
+        e = table.setdefault(key, [0, set()]); e[0] += n; e[1].add(shader)
+    def counted(table, what, unit='bindings'):
+        if not table: line(f'{what}: none'); return
+        for key in sorted(table, key=str):
+            n, shaders = table[key]
+            line(f'{what}: {key} {unit}={n} shaders={len(shaders)}')
+
+    bad = [r for r in results if r[1] != 'ok']
+    groups = {}
+    for key, st, err, _ in bad: groups.setdefault((st, diag_error_group(err)), collections.Counter())[stage_of.get(key, '?')] += 1
+    line(f'failure groups: {len(groups)} groups, {len(bad)} shaders (every group; only shader keys, instruction addresses/words, SPIR-V ids and validator line numbers normalized)')
+    for (st, err), stages in sorted(groups.items(), key=lambda kv: (-sum(kv[1].values()), kv[0])):
+        line(f'fail [{st}] {sum(stages.values())} (' + ' '.join(f'{s}={n}' for s, n in sorted(stages.items())) + f') {err}')
+    banks = collections.Counter()
+    for key, st, err, _ in bad:
+        for why, bank in re.findall(r'(constant bank|stage buffer bank) c\[(\d+)\]', err or ''):
+            banks[(stage_of.get(key, '?'), int(bank), 'not-stage-bank' if why == 'constant bank' else 'past-push-block')] += 1
+    line('rejected banks (stage x actual bank, from the failure text): ' +
+         (', '.join(f'{s} c[{b}] {w}={n}' for (s, b, w), n in sorted(banks.items())) or 'none'))
+
+    okr = [r[3][0] for r in results if r[1] == 'ok' and r[3] and not r[3][0].get('reused')]
+    line(f'bindings below are of the {len(okr)} shaders translated here and built (failed shaders have no reflection; reused ones are not counted)')
+    reads, dynamic, highest = {}, collections.Counter(), {}
+    for i, x in enumerate(okr):
+        d = (x.get('drv_reads') or {}).get(str(abi.PUSH_BANK))
+        if d is None: continue
+        if d.get('dynamic'): dynamic[x['stage']] += 1
+        for o in d.get('offsets') or ():
+            add(reads, (x['stage'], o // abi.PUSH_SIZE), i)
+            highest[x['stage']] = max(highest.get(x['stage'], -1), o)
+        if not d.get('offsets'): add(reads, (x['stage'], 'no-constant-offset'), i)
+    if not reads: line(f'c[{abi.PUSH_BANK}] push reads: none')
+    for s in sorted({k[0] for k in reads}):
+        blocks = ', '.join(f'block {b}: rows={reads[(s, b)][0]} shaders={len(reads[(s, b)][1])}' if isinstance(b, int) else f'{b} shaders={len(reads[(s, b)][1])}'
+                           for b in sorted((k[1] for k in reads if k[0] == s), key=str))
+        line(f'c[{abi.PUSH_BANK}] push reads {s}: {blocks}; highest constant offset ' +
+             (f'{highest[s]:#x}' if s in highest else 'none') + f'; computed index in {dynamic[s]} shaders')
+
+    desc_names = {spv.VK_SAMPLER: 'sampler', spv.VK_COMBINED: 'combined', spv.VK_SAMPLED_IMAGE: 'sampled', spv.VK_STORAGE_IMAGE: 'storage-image',
+                  spv.VK_UNIFORM_TEXEL: 'uniform-texel', spv.VK_STORAGE_TEXEL: 'storage-texel', spv.VK_UNIFORM_BUFFER: 'uniform-buffer', spv.VK_STORAGE_BUFFER: 'storage-buffer'}
+    storage, gmem, handles, pools, undecoded, atomic_ok = {}, {}, {}, {}, {}, {}
+    for i, x in enumerate(okr):
+        for b in x.get('bindings') or ():
+            s, kind, flags = x['stage'], b.get('kind'), b.get('flags') or 0
+            if kind == abi.KIND_SBUF_UBO and b.get('reg') is not None and b['reg'] + 3 >= 17:
+                # storage_slots takes any cb_slot >= 3 for a uniform slot: c[24] comes out the bogus SBUF_UBO reg 21 the host refuses (its slots are 0..15),
+                # and a stage bank past it a higher reg still. The block is the entry's push block (its byte offset in c[24] / the block size)
+                add(storage, f"{s} SBUF_UBO reg={b['reg']} bank=c[{b['reg'] + 3}] block={(b.get('off') or 0) // abi.PUSH_SIZE} rw={bool(flags & bf_rw)}", i)
+            elif kind == abi.KIND_SBUF and (b.get('reg') is None or flags & bf_noslot):
+                add(storage, f'{s} SBUF slot-not-decoded rw={bool(flags & bf_rw)}', i)
+            if kind in (abi.KIND_GMEM_MAP, abi.KIND_GMEM_LOG, abi.KIND_SHARED_SPILL):
+                add(gmem, f"{s} {str(kind).upper()} rw={bool(flags & bf_rw)}", i)
+            if kind in (abi.KIND_TEX_POOL, abi.KIND_SAMP_POOL):
+                add(pools, f"{s} {str(kind).upper()} (handle traced to no bank)", i)
+            if kind == abi.KIND_UNKNOWN or flags & bf_noslot:
+                add(undecoded, f"{s} kind={kind} desc={desc_names.get(b.get('desc'), b.get('desc'))} noslot={bool(flags & bf_noslot)}", i)
+            if flags & bf_atomic:
+                d = b.get('dim') or {}
+                add(atomic_ok, f"{s} kind={kind} dim={d.get('dim')} type={d.get('type')}", i)
+            # a texture / image / sampler handle's bank is in its SPIR-V name (<stage>_<t|i|s>..._cb<slots>_<handle>, dmsh_build.py decode_tex: the low
+            # 16 bits of slots the texture or image bank, the high 16 less one a separate sampler's, the handle's low 14 bits its word), whether or not
+            # the classifier knew the bank: c[24] and the stage banks are counted from the name, the kind it came out as kept
+            mm = re.match(r'[a-z]+_([tis])\w*?_cb(\d+)_([0-9A-F]+)', b.get('name') or '')
+            if not mm: continue
+            letter, slots, h = mm.group(1), int(mm.group(2)), int(mm.group(3), 16)
+            ty, o0, o1 = h >> 28, (h & 0x3fff) * 4, ((h >> 14) & 0x3fff) * 4
+            shape = 'array' if (b.get('count') or 1) != 1 else 'single'
+            common = f"{s} {letter} {desc_names.get(b.get('desc'), b.get('desc'))} kind={kind} handle-type={ty} {shape}"
+            if slots & 0xffff >= abi.PUSH_BANK:
+                add(handles, f'{common} texture/image bank=c[{slots & 0xffff}] block={o0 // abi.PUSH_SIZE}', i)
+            if slots >> 16 and (slots >> 16) - 1 >= abi.PUSH_BANK:
+                add(handles, f"{common} separate-sampler bank=c[{(slots >> 16) - 1}] block={o1 // abi.PUSH_SIZE}", i)
+    counted(storage, f'c[{abi.PUSH_BANK}]/out-of-range storage')
+    counted(handles, f'c[{abi.PUSH_BANK}]/stage-bank handles')
+    counted(pools, 'pool handles')
+    counted(gmem, 'gmem-map use')
+    counted(undecoded, 'unknown/no-slot bindings')
+    counted(atomic_ok, 'image-atomic bindings built')
+
+    texel, texel_unknown = {}, collections.Counter()
+    for key, st, err, _ in bad:
+        found = re.findall(r'([A-Za-z][A-Za-z0-9]*|\?)/(\d+|\?) x(\d+)', err or '') if '[texel ' in (err or '') else []
+        for fmt, width, n in found: add(texel, f"{stage_of.get(key, '?')} {fmt}/{width}bit", key, int(n))
+        if 'OpImageTexelPointer' in (err or '') and not found: texel_unknown[stage_of.get(key, '?')] += 1
+    counted(texel, 'OpImageTexelPointer validation failures (declared format/scalar)', 'pointers')
+    if texel_unknown:
+        line('OpImageTexelPointer validation failures without a declared format in the error: ' + ', '.join(f'{s}={n}' for s, n in sorted(texel_unknown.items())))
+
+    keys = {r[0] for r in results}
+    rejected = [tuple((int(o), int(v)) for o, v in f['mesh_prim_rejected']) for k, f in (facts or {}).items() if k in keys and f.get('mesh_prim_rejected')]
+    if not rejected:
+        line('mesh per-primitive rejected bits: none recorded (no refused mesh program, or a split from before mesh_prim_rejected)')
+    else:
+        byte_counts = collections.Counter(p for r in rejected for p in r)
+        bit_counts = collections.Counter((o, b) for r in rejected for o, v in r for b in range(8) if v >> b & 1)
+        line(f'mesh per-primitive rejected bits: {len(rejected)} programs, {len(set(rejected))} distinct masks (0x35 is its low nibble alone)')
+        line('mesh rejected bytes: ' + ', '.join(f'{o:#04x}={v:#04x} in {n}' for (o, v), n in sorted(byte_counts.items())))
+        line('mesh rejected bits: ' + ', '.join(f'{o:#04x}.b{b} in {n}' for (o, b), n in sorted(bit_counts.items())))
+        for mask, n in sorted(collections.Counter(rejected).items(), key=lambda kv: (-kv[1], kv[0])):
+            line(f'mesh rejected mask x{n}: ' + ' '.join(f'{o:#04x}={v:#04x}' for o, v in mask))
+    return lines
+
+
 if __name__ != '__main__': raise ImportError('vk_android_build.py is a script')
 argv = sys.argv[1:]
 if len(argv) == 2 and argv[0] == '--check':
@@ -755,7 +919,7 @@ def finish(key, w, job, c1):
         if spv.shuffle_lds(x, VK['SHARED_MAX']): mods.append((VK['MOD_SHUFFLE_LDS'], x.data()))
     for variant, data in mods:
         err = validate(data, w, f'{key}_{variant}')
-        if err: return 'spirv-val failed', err, None
+        if err: return 'spirv-val failed', err + (image_texel_facts(data) if 'OpImageTexelPointer' in err else ''), None
     fa = facts_of(key, stage, m, job, res)
     if hmma: fa['flags'] |= VK['F_HMMA']; fa['hmma_fns'] = [spv.HMMA_NAME]   # (lowered: the helper function is gone)
     if gl: fa['flags'] |= VK['F_GL_DEPTH']
@@ -1556,7 +1720,9 @@ if _bad and os.environ.get('DMSH_VK_REQUIRE_ALL') == '1':   # the phone's job: a
     if _there: print(f'{len(_there)} shaders did not build, as in the Mac\'s build of this version (the profile\'s {delta.MANIFEST} has them as "-"): ' + ', '.join(sorted(_there)[:5]), flush=True)
     _bad = [r for r in _bad if r[0] not in _there]
     for lvl, n in collections.Counter(r[1] for r in _bad).items(): print(f'[RED] {lvl}: {n} shaders, e.g. {next(r for r in _bad if r[1] == lvl)[0]}: ' + next(r for r in _bad if r[1] == lvl)[2])
-    if _bad: sys.exit(f'[RED] {len(_bad)} of {len(results)} shaders did not build: no library written (DMSH_VK_REQUIRE_ALL)')
+    if _bad:
+        for _l in diag_census_lines(results, STAGE_OF, FACTS, VK['BF_RW'], VK['BF_ATOMIC'], VK['BF_NOSLOT']): print(_l, flush=True)   # the summary below is not reached: the census is what the next fix is chosen from
+        sys.exit(f'[RED] {len(_bad)} of {len(results)} shaders did not build: no library written (DMSH_VK_REQUIRE_ALL)')
 if not want:
     for n in os.listdir(out):
         if n == 'spv': shutil.rmtree(os.path.join(out, n))
@@ -1610,8 +1776,7 @@ if REUSED: print(f'kept from older libraries: {len(REUSED)} shaders (the counts 
 print(f'shaders {len(results)}: ok {st["ok"]}, ' + ', '.join(f'{k} {v}' for k, v in st.items() if k != 'ok'))
 print('  by stage: ' + ', '.join(f'{s} {n}/{m}' for s, m in sorted(collections.Counter(STAGE_OF[r[0]] for r in results).items())
                                   for n in [sum(1 for r in results if r[1] == 'ok' and STAGE_OF[r[0]] == s)]))
-for lvl in [k for k in st if k != 'ok']:
-    for e, n in collections.Counter(re.sub(r'\b[0-9a-f]{16}\b|%\d+|\d+', '#', r[2]) for r in results if r[1] == lvl).most_common(10): print(f'  [{lvl}] {n:5d}  {e}')
+for _l in diag_census_lines(results, STAGE_OF, FACTS, VK['BF_RW'], VK['BF_ATOMIC'], VK['BF_NOSLOT']): print(_l)
 mods = sum(len(r[3][1]) for r in results if r[1] == 'ok'); raw = sum(m[1] for r in results if r[1] == 'ok' for m in r[3][1])
 print(f'modules {mods}, every one valid for spirv-val --target-env vulkan1.3 ({sum(1 for x in okr if x["flags"] & VK["F_GL_DEPTH"])} with the GL depth constant); library {lib}: {size / 1e6:.1f} MB ({raw / 1e6:.1f} MB of SPIR-V before compression)')
 fl = collections.Counter(n for x in okr for n, v in VK.items() if n.startswith('F_') and x['flags'] & v)

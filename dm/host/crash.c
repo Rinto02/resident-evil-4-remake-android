@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include <sys/mman.h>
 #include <stdatomic.h>
+#include <stdarg.h>
 #include <time.h>
 #include "lse_unaligned.h"
 #if PLAT_MAC
@@ -32,6 +33,71 @@ static int watch_sample(const char *path) {
     return (waitpid(child, &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) ? -1 : 0;
 }
 #endif
+
+
+// ---- [re4-diag-v2] last-calls rings ----
+// Why: the first RE4 diagnostic crash (SIGSEGV at 0x10, 63 SVCs, right after the RomFS mount line) could not be named, because the default log hides fs opens,
+// service requests and every SVC but the last. These rings are always on and bounded: SVCs are kept as numbers only (one atomic increment and a few stores, no
+// lock, no formatting, no clock read), fs / service calls as one short line each. A slot's sequence is stored last and checked when dumping, so a slot being
+// written or already overwritten by the wrap is skipped rather than printed half-torn; a long wait that returns after its slot was reused does not write into
+// the new entry. What is NOT in them: direct HLE takeovers other than nn::fs and nn::sf::hipc (there is no central dispatch for those), fs reads/writes/closes
+// (opens, entry types, directories and mounts are), and the three counted-only SVCs below
+#define DM_DIAG_SVC_N 128
+#define DM_DIAG_NOTE_N 64
+#define DM_DIAG_NOTE_LIVE 32   // the first fs / service lines also log as they happen (early boot; later ones only reach the log in a dump)
+static struct { _Atomic uint64_t seq; int num, done; uint64_t tid, orig, lr, in[6], out[3]; } g_diag_svc[DM_DIAG_SVC_N];
+static _Atomic uint64_t g_diag_svc_n, g_diag_svc_skipped;
+static struct { _Atomic uint64_t seq; char text[224]; } g_diag_note[DM_DIAG_NOTE_N];
+static _Atomic uint64_t g_diag_note_n;
+uint64_t dm_diag_svc_enter(int num, const uint64_t *regs, uint64_t orig) {
+    if (num == 0x0B || num == 0x10 || num == 0x1E) { atomic_fetch_add_explicit(&g_diag_svc_skipped, 1, memory_order_relaxed); return 0; }   // SleepThread, GetCurrentProcessorNumber, GetSystemTick
+    uint64_t seq = atomic_fetch_add_explicit(&g_diag_svc_n, 1, memory_order_relaxed) + 1;
+    typeof(g_diag_svc[0]) *e = &g_diag_svc[(seq - 1) & (DM_DIAG_SVC_N - 1)];
+    e->num = num; e->done = 0; e->tid = (uint64_t)(uintptr_t)pthread_self(); e->orig = orig; e->lr = regs[30];
+    for (int i = 0; i < 6; i++) e->in[i] = regs[i];
+    e->out[0] = e->out[1] = e->out[2] = 0;
+    atomic_store_explicit(&e->seq, seq, memory_order_release);
+    return seq;
+}
+void dm_diag_svc_leave(uint64_t seq, const uint64_t *regs) {
+    if (!seq) return;
+    typeof(g_diag_svc[0]) *e = &g_diag_svc[(seq - 1) & (DM_DIAG_SVC_N - 1)];
+    if (atomic_load_explicit(&e->seq, memory_order_acquire) != seq) return;   // the ring wrapped past it while it waited
+    e->out[0] = regs[0]; e->out[1] = regs[1]; e->out[2] = regs[2]; e->done = 1;
+}
+void dm_diag_note(const char *fmt, ...) {
+    char line[224]; va_list ap; va_start(ap, fmt); vsnprintf(line, sizeof line, fmt, ap); va_end(ap);
+    uint64_t seq = atomic_fetch_add_explicit(&g_diag_note_n, 1, memory_order_relaxed) + 1;
+    typeof(g_diag_note[0]) *e = &g_diag_note[(seq - 1) & (DM_DIAG_NOTE_N - 1)];
+    memcpy(e->text, line, sizeof e->text);
+    atomic_store_explicit(&e->seq, seq, memory_order_release);
+    if (seq <= DM_DIAG_NOTE_LIVE) LOG("[re4-diag-v2] #%llu %s%s", (unsigned long long)seq, line,
+        seq == DM_DIAG_NOTE_LIVE ? " (later fs/service calls only in the crash ring)" : "");
+}
+static void diag_dump(void) {
+    uint64_t total = atomic_load(&g_diag_svc_n), show = total > 64 ? 64 : total;
+    fprintf(stderr, "[dm] [re4-diag-v2] SVC ring: %llu recorded (%llu SleepThread/GetCurrentProcessorNumber/GetSystemTick counted only), last %llu:\n",
+        (unsigned long long)total, (unsigned long long)atomic_load(&g_diag_svc_skipped), (unsigned long long)show);
+    for (uint64_t seq = total - show + 1; show && seq <= total; seq++) {
+        typeof(g_diag_svc[0]) *e = &g_diag_svc[(seq - 1) & (DM_DIAG_SVC_N - 1)];
+        if (atomic_load_explicit(&e->seq, memory_order_acquire) != seq) { fprintf(stderr, "[dm] [re4-diag-v2]   svc #%llu (overwritten or being written)\n", (unsigned long long)seq); continue; }
+        module_t *m = module_of((void *)(uintptr_t)e->lr); char lr[48];
+        if (m) snprintf(lr, sizeof lr, "%s+%#llx", m->name, (unsigned long long)(e->lr - (uint64_t)(uintptr_t)m->base));
+        else snprintf(lr, sizeof lr, "%#llx", (unsigned long long)e->lr);
+        fprintf(stderr, "[dm] [re4-diag-v2]   svc #%llu %#x tid=%#llx orig=%#llx lr=%s in x0=%#llx x1=%#llx x2=%#llx x3=%#llx x4=%#llx x5=%#llx %s x0=%#llx x1=%#llx x2=%#llx\n",
+            (unsigned long long)seq, e->num, (unsigned long long)(e->tid & 0xffffffffull), (unsigned long long)e->orig, lr,
+            (unsigned long long)e->in[0], (unsigned long long)e->in[1], (unsigned long long)e->in[2], (unsigned long long)e->in[3],
+            (unsigned long long)e->in[4], (unsigned long long)e->in[5], e->done ? "->" : "IN FLIGHT (never returned), x0-x2 not written:",
+            (unsigned long long)e->out[0], (unsigned long long)e->out[1], (unsigned long long)e->out[2]);
+    }
+    total = atomic_load(&g_diag_note_n); show = total > 48 ? 48 : total;
+    fprintf(stderr, "[dm] [re4-diag-v2] fs/service ring: %llu recorded, last %llu:\n", (unsigned long long)total, (unsigned long long)show);
+    for (uint64_t seq = total - show + 1; show && seq <= total; seq++) {
+        typeof(g_diag_note[0]) *e = &g_diag_note[(seq - 1) & (DM_DIAG_NOTE_N - 1)];
+        if (atomic_load_explicit(&e->seq, memory_order_acquire) != seq) { fprintf(stderr, "[dm] [re4-diag-v2]   #%llu (overwritten or being written)\n", (unsigned long long)seq); continue; }
+        fprintf(stderr, "[dm] [re4-diag-v2]   #%llu %.223s\n", (unsigned long long)seq, e->text);
+    }
+}
 
 static _Atomic uint64_t g_watch_last_ns;
 static _Atomic uint64_t g_watch_count;
@@ -163,7 +229,7 @@ void crash_set_trap_hook(int (*fn)(ucontext_t *uc)) { g_trap_hook = fn; }
 void crash_set_dump_hook(void (*fn)(void)) { g_dump_hook = fn; }
 void crash_set_wait_dump(void (*fn)(void)) { g_wait_dump = fn; }
 // Dump the current state on demand (without exiting): the iOS app has no no-progress watchdog, so when the smoke test fails it sends dump through DM_LOG_PORT to trigger this -- what each guest thread is waiting on + the graphics-side wait points, the same thing the watchdog prints
-void crash_dump_now(const char *why) { fprintf(stderr, "[dm] state dump (%s): tick %u / stage %s\n", why, atomic_load(&g_watch_tick), g_watch_stage[atomic_load(&g_watch_stage_idx)]); if (g_dump_hook) g_dump_hook(); if (g_wait_dump) g_wait_dump(); }
+void crash_dump_now(const char *why) { fprintf(stderr, "[dm] state dump (%s): tick %u / stage %s\n", why, atomic_load(&g_watch_tick), g_watch_stage[atomic_load(&g_watch_stage_idx)]); diag_dump(); if (g_dump_hook) g_dump_hook(); if (g_wait_dump) g_wait_dump(); }
 // Only the first crashing thread prints its state: when several threads crash at once (Unity's job threads often do), the dumps used to interleave and the process hung in the dump without exiting.
 // Later threads stop in pause() until the process exits; the first thread re-entering (crashing again while printing, or the SIGALRM of the 15 s safety below) exits at once.
 static _Atomic uintptr_t g_crash_owner;
@@ -325,6 +391,7 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
             else if (dladdr((void *)v, &di) && di.dli_sname && di.dli_fname && strstr(di.dli_fname, "dmhost")) { fprintf(stderr, " [%+d]%s+%#llx", i * 8, di.dli_sname, (unsigned long long)(v - (uint64_t)di.dli_saddr)); n++; }
         }
         fputc('\n', stderr); }
+    diag_dump();   // [re4-diag-v2] the last SVC / fs / service calls, before the thread dump
     if (g_dump_hook) g_dump_hook();
 #if PLAT_ANDROID
     // Hand the signal on to the handler that was there before ours (debuggerd's, behind ART's libsigchain), so the phone also writes a tombstone and logs a native backtrace with

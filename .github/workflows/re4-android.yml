@@ -31,6 +31,7 @@ jobs:
         run: |
           python3 dm/tools/tests/test_android_generated_profile.py -v
           python3 dm/gfx/tests/test_vk_per_vertex.py -v
+          python3 dm/gfx/tools/test_shader_diag_census.py -v
       - name: Stable signing key
         env:
           KS: ${{ secrets.RE4_KEYSTORE_BASE64 }}
@@ -50,7 +51,7 @@ jobs:
         run: |
           export RE4_SIGN_STORE="$RUNNER_TEMP/re4.jks" RE4_SIGN_ALIAS=re4
           cd android/app
-          ./gradlew apk -PnxGames=0400569027BF4000 -PnxApp=re4 -PnxLabel="RE4 Android" -PnxLsfg=false -PnxPackStage="$RUNNER_TEMP/nxpack/stage" -PnxVersion=0.1.0-diagnostic -PnxVersionCode=$((1000 + GITHUB_RUN_NUMBER)) --stacktrace
+          ./gradlew apk -PnxGames=0400569027BF4000 -PnxApp=re4 -PnxLabel="RE4 Android" -PnxLsfg=false -PnxPackStage="$RUNNER_TEMP/nxpack/stage" -PnxVersion=0.1.1-diagnostic -PnxVersionCode=$((1000 + GITHUB_RUN_NUMBER)) --stacktrace
       - name: Inspect APK
         run: |
           APK=android/app/out/nxnative-android-re4.apk

@@ -3,9 +3,12 @@
 # update whose shader tables are generated only on the player's phone, from
 # that player's own copy, into app-private storage (GeneratedProfile.java).
 # Memory: the generic Switch 2 virtual-address policy of dm/games/profile_guess.py
-# (9 GB Ounce app pool, large alias region); sys_resource 20 MiB. The diagnostic
-# identify log prints the player's NPDM system resource and core mask, so a
-# difference is named there instead of guessed here. core_mask stays default.
+# (9 GB Ounce app pool, large alias region); sys_resource 20 MiB. [re4-diag-v2]
+# core_mask 0x3f is what the diagnostic identify log read from the player's
+# NPDM (cores 0-5; the host default 0x7 was proven wrong, not measured), and it
+# is only the fallback: at launch the launcher reads the mask from that player's
+# own main.npdm again and passes DM_CORE_MASK, which wins. The heap/alias split
+# is still the unmeasured generic policy; no size is changed on this evidence.
 title_id	0400569027BF4000
 program_id	0400569027BF4000
 name	Resident Evil 4
@@ -17,5 +20,6 @@ mem_alias	0x118000000
 mem_stack	0x10000000
 app_pool	0x240000000
 sys_resource	0x1400000
+core_mask	0x3f
 shader_groups	re_chunk=romfs
 shader_note	Resident Evil 4 shaders generated on device

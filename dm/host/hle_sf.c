@@ -12,6 +12,10 @@
 #include <pthread.h>
 #include <stdatomic.h>
 
+// [re4-diag-v2] crash.c's fs/service ring; the sf unit tests link this file without it. This is the host's only central service point (nn::sf::hipc
+// connect and request); the direct HLE takeovers of the other services have no dispatch to record at
+__attribute__((weak)) void dm_diag_note(const char *fmt, ...) { (void)fmt; }
+
 #define SF_H0 0xd0000u   // session handles: outside the kernel handle table (0x1000 + slot, 4096 slots, hle_thread.c)
 #define SF_MAX 64
 // Shared owner for a host service session: duplicate handles and active requests share one owner, destroyed outside g_sf_mu on the last release.
@@ -140,12 +144,15 @@ HLE_FORCE("_ZN2nn2sf4hipc20ConnectToHipcServiceEPNS_3svc6HandleEPKc", "connect t
     for (size_t k = 0; k < sizeof sf_served / sizeof *sf_served; k++)
         if (!strncmp(name, sf_served[k].name, 8)) {
             *out = sf_new(sf_served[k].name, 0, sf_served[k].answer, NULL, NULL); LOG("sf: %s → host session %#x (every request succeeds with zeroed output)", sf_served[k].name, *out);
+            dm_diag_note("sf connect %.15s -> 0 session=%#x (zeroed output)", sf_served[k].name, *out);
             return RES_OK;
         }
     unsigned long nreg; const sf_service_ent *reg = sf_registered(&nreg);
     for (unsigned long k = 0; k < nreg; k++)
-        if (!strncmp(name, reg[k].name, 8)) { *out = sf_new(reg[k].name, 0, reg[k].answer, NULL, NULL); LOG("sf: %s → host session %#x", reg[k].name, *out); return RES_OK; }
+        if (!strncmp(name, reg[k].name, 8)) { *out = sf_new(reg[k].name, 0, reg[k].answer, NULL, NULL); LOG("sf: %s → host session %#x", reg[k].name, *out);
+            dm_diag_note("sf connect %.15s -> 0 session=%#x", reg[k].name, *out); return RES_OK; }
     LOG("[RED] sf: the game connects to service %.8s itself, which the host does not serve", name);
+    dm_diag_note("sf connect %.8s -> 0xe15 (not served)", name);
     return 0xe15u;   // sm ResultNotRegistered
 }
 HLE_FORCE("_ZN2nn2sf4hipc24CloseClientSessionHandleENS_3svc6HandleE", "close a session (kernel handle) → the host session", void, h_sf_Close, uint32_t h) {
@@ -198,6 +205,7 @@ HLE_FORCE("_ZN2nn2sf4hipc15SendSyncRequestENS_3svc6HandleEPvm", "send a request 
     if (i < 0 || size < 0x40) {
         pthread_mutex_unlock(&g_sf_mu);
         LOG("[RED] sf: SendSyncRequest on %#x (%llu bytes), not a host session", h, (unsigned long long)size);
+        dm_diag_note("sf SendSyncRequest handle=%#x bytes=%llu -> 0xe401 (not a host session)", h, (unsigned long long)size);
         return 0xe401u;   // kernel ResultInvalidHandle
     }
     int slot_dom = g_sf[i].domain;
@@ -205,7 +213,7 @@ HLE_FORCE("_ZN2nn2sf4hipc15SendSyncRequestENS_3svc6HandleEPvm", "send a request 
     o->refs++;
     pthread_mutex_unlock(&g_sf_mu);
 
-    Result ret = RES_OK;
+    Result ret = RES_OK; int diag_done = 0;   // [re4-diag-v2] the parsed request below, else the exit at out:
     uint8_t *base = (uint8_t *)m;
     unsigned type = m[0] & 0xffff, nx = m[0] >> 16 & 15, na = m[0] >> 20 & 15, nb = m[0] >> 24 & 15, nw = m[0] >> 28 & 15, ndw = m[1] & 0x3ff;
     sf_obj *target = o;
@@ -271,6 +279,7 @@ HLE_FORCE("_ZN2nn2sf4hipc15SendSyncRequestENS_3svc6HandleEPvm", "send a request 
         if (!child) { h_sf_Close(q.out_move); res = 0xe401u; }
         q.out_move = 0;
     }
+    dm_diag_note("sf %s object=%u command=%u words=%u -> %#x%s", o->name, obj, cmd, ndw, res, !res && !target->answer ? " (zeroed output)" : ""); diag_done = 1;
     if (first || trace) LOG("sf: %s object %u command %u (%u data words in): %s%s%s", o->name, obj, cmd, ndw, res ? "fails" : o->answer ? "success" : "success, zeroed output",
                             q.out_copy ? ", a copied handle" : "", q.out_move ? ", a moved session" : "");
     // The response: no descriptors. The special header (its handle counts) and the handles come right after the HIPC header, when there are any; the CMIF part starts at the next
@@ -289,6 +298,7 @@ HLE_FORCE("_ZN2nn2sf4hipc15SendSyncRequestENS_3svc6HandleEPvm", "send a request 
         memcpy(base + at, &child, sizeof child);
     }
 out:
+    if (!diag_done) dm_diag_note("sf %s request type=%u -> %#x (not a served command)", o->name, type, ret);
     if (target && target != o) sf_obj_put(target);
     sf_obj_put(o);
     return ret;
