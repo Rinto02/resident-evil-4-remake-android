@@ -2704,9 +2704,14 @@ public final class MainActivity extends Activity {
 
     /** The newest log of a game (titleId), or of any run (null) */
     private void shareLog(String titleId) {
-        File log = LogProvider.newest(this, titleId);
+        // [re4-diag-v2] the exit record's own run first: a crash whose notice was suppressed (stopped/graceful/user-requested
+        // in ExitNotice.cause, or a restored screen marking it shown) still leaves that exact log shareable from Settings
+        java.util.Map<String, String> rec = ExitWatch.read(this);
+        File log = titleId == null || titleId.equalsIgnoreCase(rec.get("title")) ? ExitWatch.logOf(this, rec) : null;
+        if (log == null) log = LogProvider.newest(this, titleId);
         if (log == null) { error(titleId == null ? Tx.s(R.string.home_no_log_yet) : Tx.s(R.string.home_no_log_of_this_game)); return; }
-        shareLog(log);
+        File dg = ExitWatch.digestOf(log);
+        shareLog(log, dg.isFile() ? dg : null);
     }
 
     /** One log file */

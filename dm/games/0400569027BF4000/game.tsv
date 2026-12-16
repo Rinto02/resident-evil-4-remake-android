@@ -8,15 +8,20 @@
 # NPDM (cores 0-5; the host default 0x7 was proven wrong, not measured), and it
 # is only the fallback: at launch the launcher reads the mask from that player's
 # own main.npdm again and passes DM_CORE_MASK, which wins. The heap/alias split
-# is still the unmeasured generic policy; no size is changed on this evidence.
+# alias was then measured on device 2026-12-16: the generic 4.375 GiB alias
+# null-crashed in nnMain before GPU work, and the same build with a 64 GiB alias
+# (DM_ALIAS_SIZE=0x1000000000, the Switch-sized region profile_guess.py gives
+# large-reservation engines) booted to the engine logo and warning screen.
+# mem_reserve/mem_alias below bake exactly that tested layout (front 256 MiB +
+# 64 GiB alias + 256 MiB stack + 128 MiB heap); DM_ALIAS_SIZE still wins.
 title_id	0400569027BF4000
 program_id	0400569027BF4000
 name	Resident Evil 4
 ondevice_profile	131072
 modules	main subsdk2 sdk
 romfs_marker	re_chunk_000.pak
-mem_reserve	0x140000000
-mem_alias	0x118000000
+mem_reserve	0x1028000000
+mem_alias	0x1000000000
 mem_stack	0x10000000
 app_pool	0x240000000
 sys_resource	0x1400000
