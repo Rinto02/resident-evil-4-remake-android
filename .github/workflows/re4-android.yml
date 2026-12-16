@@ -1,0 +1,69 @@
+name: RE4 Android diagnostic
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Clean tree gate
+        run: python3 ci/audit_clean.py
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.14'}
+      - uses: actions/setup-dotnet@v4
+        with: {dotnet-version: '10.0.x'}
+      - name: Tools and Android SDK
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q zsh cmake ninja-build
+          python3 -m pip install -q fonttools
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          echo "sdk.dir=$ANDROID_HOME" > android/app/local.properties
+      - name: Synthetic tests
+        run: |
+          python3 dm/tools/tests/test_android_generated_profile.py -v
+          python3 dm/gfx/tests/test_vk_per_vertex.py -v
+      - name: Stable signing key
+        env:
+          KS: ${{ secrets.RE4_KEYSTORE_BASE64 }}
+          KP: ${{ secrets.RE4_KEYSTORE_PASSWORD }}
+        run: |
+          test -n "$KS" && test -n "$KP"
+          printf %s "$KS" | base64 -d > "$RUNNER_TEMP/re4.p12"
+          keytool -importkeystore -noprompt -srckeystore "$RUNNER_TEMP/re4.p12" -srcstoretype PKCS12 -srcstorepass "$KP" -destkeystore "$RUNNER_TEMP/re4.jks" -deststoretype JKS -deststorepass "$KP" >/dev/null
+          rm "$RUNNER_TEMP/re4.p12"
+      - name: On-device packer stage
+        run: |
+          python3 scripts/fetch_online_deps.py
+          zsh android/ondevice/build.sh "$RUNNER_TEMP/nxpack" all
+      - name: Build one-game APK
+        env:
+          RE4_SIGN_PASS: ${{ secrets.RE4_KEYSTORE_PASSWORD }}
+        run: |
+          export RE4_SIGN_STORE="$RUNNER_TEMP/re4.jks" RE4_SIGN_ALIAS=re4
+          cd android/app
+          ./gradlew apk -PnxGames=0400569027BF4000 -PnxApp=re4 -PnxLabel="RE4 Android" -PnxLsfg=false -PnxPackStage="$RUNNER_TEMP/nxpack/stage" -PnxVersion=0.1.0-diagnostic -PnxVersionCode=$((1000 + GITHUB_RUN_NUMBER)) --stacktrace
+      - name: Inspect APK
+        run: |
+          APK=android/app/out/nxnative-android-re4.apk
+          test -f "$APK"
+          python3 ci/audit_clean.py "$APK"
+          "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$APK" | head -5
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$APK" | head -20
+          sha256sum "$APK" | tee android/app/out/SHA256SUMS
+          ls -l "$APK"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: resident-evil-4-remake-android-diagnostic
+          path: |
+            android/app/out/nxnative-android-re4.apk
+            android/app/out/SHA256SUMS
+          if-no-files-found: error
