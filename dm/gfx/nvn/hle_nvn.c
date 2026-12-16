@@ -22,6 +22,7 @@
 #include "../../host/front.h"
 #include "nvn_dirty.h"
 #include "nvn_dlss_range.h"
+#include "../push_blocks.h"   // the push constants' blocks (the runtime's header, outside the translation chain)
 #if PLAT_APPLE
 #include <mach/mach.h>
 #include <mach/thread_policy.h>
@@ -4024,11 +4025,11 @@ NVN_NOPROTO(nvnCommandBufferEvaluateDlss, void, NVNcommandBuffer *c, const dlss_
 // NVN2 push constants: (command buffer, a word seen 0, byte offset, size, data). The bytes form a constant block of the graphics stages or of compute, which their shaders read
 // as c[24] (DMSH_PUSH_BANK; NVN2 compute's own c0 layout starts with them, which the translator maps there). Donkey Kong Bananza's upscaler pushes (1 / w, 1 / h, w, h) of its
 // target for its graphics passes, and two integer rectangles (source, destination) for its compute network
-// [re4-diag-v2] The translator knows further push blocks (graphics 1..5, compute 1: InstEmitAmpere.cs AMapC0 / AStageBlock), but nothing in this tree proves how the API names
-// one: the word before the offset may be the block, or the offset may already hold block * 0x100 (no prototype, nvn_protos.h; the word was only ever seen 0 here). So the host
-// is left as it was (one block, anything past it dropped, a nonzero word ignored), and this census settles it from a run that reaches NVN: the first 64 distinct (compute, deferred, word, offset, size)
-// tuples, each logged when first seen, with call and dropped counts summed up again at 1,000, 10,000, ... calls in all. Calls of a tuple past the 64 are counted, not kept.
-// Default on, no switch: a mutex and a scan of at most 64 rows a push, and no line a call
+// [re4-push-v1] The word before the offset is the block index (push_blocks.h: the census below measured graphics words 0, 1 and 5 and compute 0 and 1, offsets inside a
+// block, against shaders reading graphics blocks 0..5 and compute 0 and 1). The plain pair decodes it (dm_push_decode) and records the whole c[24] space's offset; a word,
+// offset or size outside that shape is dropped whole and counted invalid, never clamped into a wrong block. The census stays: the first 64 distinct (compute, deferred, word,
+// offset, size) tuples, each logged when first seen, with call and dropped counts summed up again at 1,000, 10,000, ... calls in all, so a game pushing another shape (or the
+// deferred pair at all) still names it. Calls of a tuple past the 64 are counted, not kept. Default on, no switch: a mutex and a scan of at most 64 rows a push, no line a call
 enum { PUSH_CENSUS_MAX = 64 };
 typedef struct { uint64_t w, off, n, count, dropped, x4, x5; uint8_t compute, deferred; } push_census_t;   // x4 / x5: a deferred call's last two registers as first seen (below), 0 otherwise
 static push_census_t g_push_census[PUSH_CENSUS_MAX];
@@ -4062,12 +4063,24 @@ static void push_census(int compute, int deferred, uint64_t w, uint64_t off, uin
     }
     pthread_mutex_unlock(&g_push_mu);
 }
+static _Atomic uint64_t g_push_accepted[2][DM_PUSH_BLOCKS_GFX], g_push_invalid[2];   // the [re4-push-v1] record counters (push_blocks.h), any recording thread
+void dm_push_stats_get(dm_push_stats *out) {
+    for (int k = 0; k < 2; k++) { out->invalid[k] = atomic_load_explicit(&g_push_invalid[k], memory_order_relaxed);
+        for (int b = 0; b < DM_PUSH_BLOCKS_GFX; b++) out->accepted[k][b] = atomic_load_explicit(&g_push_accepted[k][b], memory_order_relaxed); }
+}
 static void push_const(NVNcommandBuffer *c, int compute, uint64_t w, uint64_t off, uint64_t n, const void *data) {
-    int dropped = !data || off > DMSH_PUSH_SIZE || n > DMSH_PUSH_SIZE - off;   // as off + n past the block, without the sum wrapping
+    uint32_t total = 0;
+    int dropped = !data || !dm_push_decode(compute, w, off, n, &total);   // the word is the block; past the kind's blocks, outside a block or straddling one is not that shape
     push_census(compute, 0, w, off, n, dropped, 0, 0);
-    if (w) { static int once; if (!once++) LOG("[RED] push constants with the word before the offset %#llx: its meaning is not known", (unsigned long long)w); }
-    if (dropped) { static int k; if (k++ < 8) LOG("[RED] push constants at %#llx + %#llx: beyond the host's %#x-byte block, dropped", (unsigned long long)off, (unsigned long long)n, DMSH_PUSH_SIZE); return; }
-    p_push_const *r = RECN(c, OP_PUSH_CONST, p_push_const, data, n); r->compute = (uint16_t)compute; r->offset = (uint16_t)off; r->size = (uint32_t)n; memcpy(r->data, data, n);
+    if (dropped) {
+        atomic_fetch_add_explicit(&g_push_invalid[compute], 1, memory_order_relaxed);
+        static _Atomic int k; if (atomic_fetch_add(&k, 1) < 8)
+            LOG("[RED] [re4-push-v1] invalid %s push word=%#llx offset=%#llx size=%#llx data=%d: dropped whole (blocks %d of %#x bytes)", compute ? "compute" : "graphics",
+                (unsigned long long)w, (unsigned long long)off, (unsigned long long)n, data != NULL, dm_push_blocks(compute), DMSH_PUSH_SIZE);
+        return;
+    }
+    atomic_fetch_add_explicit(&g_push_accepted[compute][w], 1, memory_order_relaxed);
+    p_push_const *r = RECN(c, OP_PUSH_CONST, p_push_const, data, n); r->compute = (uint16_t)compute; r->offset = (uint16_t)total; r->size = (uint32_t)n; memcpy(r->data, data, n);
 }
 NVN_NOPROTO(nvnCommandBufferPushGraphicsConstants, void, NVNcommandBuffer *c, uint64_t w, uint64_t off, uint64_t n, const void *data) { push_const(c, 0, w, off, n, data); }
 NVN_NOPROTO(nvnCommandBufferPushComputeConstants, void, NVNcommandBuffer *c, uint64_t w, uint64_t off, uint64_t n, const void *data) { push_const(c, 1, w, off, n, data); }

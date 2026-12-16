@@ -431,6 +431,7 @@ enum { NVL = 64 };
 static vlearn g_vl[NVL]; static int g_nvl, g_vl_loaded; static char g_vl_path[1024]; static pthread_mutex_t g_vlmu = PTHREAD_MUTEX_INITIALIZER;
 enum { VL_PER_IMAGE = VKFL_MAX };   // learned formats one image takes at most (vka_img.fl.x)   // under g_vlmu
 static int vl_bytes(VkFormat v) {   // bytes per texel of an uncompressed colour (kind 0..2) format of the textures (an image's own format or its sRGB view format), else 0
+    if (v == VK_FORMAT_R64_UINT) return 8;   // no NVN texture format is R64: the view a 64-bit atomic binding forces over an 8-byte image (VKA_BF_ATOMIC64)
     for (int nf = 1; nf < 0x100; nf++) {
         fmt_ent e = fmt_ent_of(nf); int bw = 0, bh = 0, bpb;
         if (e.vk == VK_FORMAT_UNDEFINED || !(e.vk == v || (e.srgb && srgb_twin(e.vk) == v) || raw_unorm_twin(e.vk) == v)) continue;
@@ -709,6 +710,9 @@ static vka_img *img_create_(const tex_t *t, const vka_fmt *f, uint32_t base, int
     // that view (EXTENDED_USAGE); views in formats without it leave storage out (vka_view)
     if (!(u & VK_IMAGE_USAGE_STORAGE_BIT) && (d->flags & NVN_TEXTURE_FLAGS_IMAGE) && ubwc && f->kind <= 2)
         for (int k = 0; k < im->fl.nx; k++) if (feats((VkFormat)im->fl.x[k]) & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) { u |= VK_IMAGE_USAGE_STORAGE_BIT; fl |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT; break; }
+    // R64_UINT in the list (a 64-bit atomic binding learned it): it has storage and transfer use, not the sampled or attachment use the image's own format may
+    // have, so the image's usage is the listed formats' between them (EXTENDED_USAGE) and the R64 view takes storage alone (vka_view)
+    for (int k = 0; k < im->fl.nx; k++) if (im->fl.x[k] == VK_FORMAT_R64_UINT) fl |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
     if (!res && !is3d && !is1d && im->w == im->h && im->layers >= 6 && im->layers % 6 == 0 && im->samples == 1) fl |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     uint32_t rtw = 0, rth = 0, rtd = 0; int ntl = res ? nvn_tex_sparse_tiles(d, &rtw, &rth, &rtd) : 0;
     if (res) {   // the format takes sparse residency at this shape, with the usage it would have (storage use dropped: sampled sparse textures have none)
@@ -2610,7 +2614,8 @@ VkImageView vka_view(vka_img *im, VkFormat fmt, VkImageViewType type, VkImageAsp
     // A view in a format without storage use (an sRGB twin, or the image's own format when its storage use comes through a listed format: EXTENDED_USAGE, img_create)
     // leaves storage out; a view in another format that has it (R32_UINT over RGB9E5, R11G11B10 or RGBA8, bound as a shader image) keeps it (vka_fmtlist.h vkfl_view_usage)
     _Static_assert(VKFL_USAGE_STORAGE == VK_IMAGE_USAGE_STORAGE_BIT && VKFL_FEAT_STORAGE_IMAGE == VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT, "vka_fmtlist.h usage bits");
-    VkImageViewUsageCreateInfo vu = {VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, .usage = vkfl_view_usage(im->usage, feats(fmt))};
+    VkImageViewUsageCreateInfo vu = {VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+                                     .usage = fmt == VK_FORMAT_R64_UINT ? im->usage & VK_IMAGE_USAGE_STORAGE_BIT : vkfl_view_usage(im->usage, feats(fmt))};   // (R64: storage alone, whatever sampled or attachment use its image has)
     VkImageViewCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .pNext = vu.usage != im->usage ? &vu : NULL, .image = im->img, .viewType = type, .format = fmt, .components = *swz, .subresourceRange = {asp, level, nlevels, layer, nlayers}};
     VkImageView view = VK_NULL_HANDLE; VkResult r = vk.vkCreateImageView(V.dev, &ci, NULL, &view);
     if (r) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("image view of serial %llu format %d type %d levels %u+%u layers %u+%u: %d", (unsigned long long)im->serial, fmt, type, level, nlevels, layer, nlayers, r); }
@@ -3899,8 +3904,15 @@ VkImageView vka_tex_id_view_bits(int id, VkCommandBuffer cb, VkImageLayout *layo
     if (layout) *layout = VK_IMAGE_LAYOUT_GENERAL;
     return id_view(id, cb, 1, 1, NULL, VK_FORMAT_R32_UINT);   // (dim 1: 2D)
 }
+// A 64-bit image atomic binding's view (VKA_BF_ATOMIC64): the image's 8-byte texels as R64_UINT, learned into its format list and remade once as for a game's
+// own view in another format (img_view_learn_fmt, img_storage_upgrade), strict, and not written into the bindless table (the table's slot keeps the texture's own
+// view, which every other access takes). VK_NULL_HANDLE when the device, the format or the image cannot take it: the caller skips the work, never binds RG32
+VkImageView vka_tex_id_view_atomic64(int id, VkCommandBuffer cb, uint8_t dim, int storage, VkImageLayout *layout) {
+    if (layout) *layout = VK_IMAGE_LAYOUT_GENERAL;
+    return id_view(id, cb, dim, storage, NULL, VK_FORMAT_R64_UINT);
+}
 static VkImageView id_view(int id, VkCommandBuffer cb, uint8_t dim, int storage, vka_img **imo, VkFormat force) {
-    int writes = wbf_view_writes(storage); storage &= VKA_VIEW_STORAGE;   // (VKA_VIEW_RO: a shader image the shader only reads)
+    int writes = wbf_view_writes(storage) || force == VK_FORMAT_R64_UINT; storage &= VKA_VIEW_STORAGE;   // (VKA_VIEW_RO: a shader image the shader only reads; a 64-bit atomic writes, whatever the record said)
     pthread_mutex_lock(&g_tmu);
     const treg_ent *te = treg_lookup(id);
     if (id <= 0 || !te->t.serial) { pthread_mutex_unlock(&g_tmu); return VK_NULL_HANDLE; }
@@ -3926,7 +3938,11 @@ static VkImageView id_view(int id, VkCommandBuffer cb, uint8_t dim, int storage,
     vka_fmt vf = view_fmt(&e, im);
     int want = dim & DMSH_VK_DIM_SINT ? 2 : dim & DMSH_VK_DIM_UINT ? 1 : 0, have = vf.kind == 1 ? 1 : vf.kind == 2 ? 2 : 0;
     VkFormat ovr = VK_FORMAT_UNDEFINED;
-    if (force) {   // (vka_tex_id_view_bits: a colour format of 4-byte texels)
+    if (force == VK_FORMAT_R64_UINT) {   // (vka_tex_id_view_atomic64: 8-byte uncompressed colour, one sample, storage, and a device that reported every fact)
+        if (!V.image_atomic64 || !storage || vf.bw != 1 || vf.bh != 1 || vf.bpb != 8 || vf.kind > 2 || im->f.kind > 2 || compressed(&im->f) || im->f.bpb != 8
+            || im->aspect != VK_IMAGE_ASPECT_COLOR_BIT || im->samples != 1 || (im->rs && !V.image_atomic64_sparse)) goto unbound;
+        ovr = force;
+    } else if (force) {   // (vka_tex_id_view_bits: a colour format of 4-byte texels)
         if (vf.bw != 1 || vf.bh != 1 || vf.bpb != 4 || im->aspect != VK_IMAGE_ASPECT_COLOR_BIT) goto unbound;
         ovr = force;
     } else if (want != have && !(vf.kind >= 3 && want == 0)) {
@@ -4097,6 +4113,19 @@ int vka_tex_id_storage_pending(int id) {
     const treg_ent *te = treg_lookup(id);
     smap_ent *e = id > 0 && te->t.serial ? map_get(te->t.serial) : NULL;
     int r = e && e->im && ((!(e->im->usage & VK_IMAGE_USAGE_STORAGE_BIT) && storage_able(e->im, VK_FORMAT_UNDEFINED) && !e->im->holds) || e->im->m.z);   // (a zero-shared image gets memory of its own: outside the pass too)
+    pthread_mutex_unlock(&g_tmu);
+    return r;
+}
+int vka_tex_id_atomic64_pending(int id) {
+    pthread_mutex_lock(&g_tmu);
+    const treg_ent *te = treg_lookup(id);
+    smap_ent *e = id > 0 && te->t.serial ? map_get(te->t.serial) : NULL;
+    vka_img *im = e ? e->im : NULL;
+    // What an atomic64 binding would record commands for: memory of its own for a zero-shared image, or a remake (storage use, or R64_UINT learned into the
+    // list) that img_storage_upgrade can actually take. A sparse, held, level-child or parent image is not remade, so it is not pending either: its binding
+    // is refused in the pass rather than ending every pass for a remake that never happens
+    int r = im && V.image_atomic64 && (im->m.z || ((!(im->usage & VK_IMAGE_USAGE_STORAGE_BIT) || !img_lists(im, VK_FORMAT_R64_UINT))
+                                                    && storage_able(im, VK_FORMAT_R64_UINT) && !im->holds && !im->par && !im->nkids));
     pthread_mutex_unlock(&g_tmu);
     return r;
 }

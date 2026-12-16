@@ -50,6 +50,7 @@ static int g_vattr_clear = 1;   // DM_VK_VATTR_CLEAR: a BindVertexAttribState re
                                 // 0 = the old merge, where the attributes past its count keep the earlier binds' formats and offsets
 uint64_t vka_n_rp;   // render passes the draws opened (vka_exec.c replay statistics)
 static uint64_t g_draws, g_skipped, g_dispatches;
+static vka_dispatch_counts g_disp;   // each dispatch's outcome (vka.h vka_dispatch_stats), for the hang record
 static uint64_t g_skip_dev[VKS_N];   // the skips the warning counts by cause (vka_skipwarn.h: the device's, shaders missing from the pack), also counted in g_skipped; read by vka_draw_skips
 // The cause of a draw or dispatch skipped for its shaders (resolve's bad): a shader the pack's library does not have (VKA_BAD_MISSING) is the pack's, not the driver's
 // What a skipped draw counts for the skipped-work notice (vka_skipwarn.h): a refused shader is the driver's; a shader the pack's library lacks is counted as missing only
@@ -160,7 +161,7 @@ int vka_state_op(vka_dstate *d, uint32_t op, const void *a) {
     case OP_VP_SWIZZLE: { const p_vp_swizzle *b = a; if (b->first >= 0 && b->first + b->n <= 16) memcpy(d->vp_sw[b->first], b->sw, 4 * (size_t)b->n); break; }
     case OP_BLEND_COLOR: memcpy(d->blend_color, ((const p_blend_color *)a)->rgba, 16); break;
     case OP_ALPHA_REF: d->alpha_ref = ((const p_alpha_ref *)a)->ref; break;
-    case OP_PUSH_CONST: { const p_push_const *b = a; if ((uint32_t)b->offset + b->size <= DMSH_PUSH_SIZE) { memcpy(d->b.push[b->compute ? 1 : 0] + b->offset, b->data, b->size); d->s_push = vka_stamp(); } break; }
+    case OP_PUSH_CONST: { const p_push_const *b = a; if (dm_push_replay_ok(b->compute != 0, b->offset, b->size)) { memcpy(d->b.push[b->compute ? 1 : 0] + b->offset, b->data, b->size); d->s_push = vka_stamp(); } break; }   // every block (push_blocks.h); a record outside its kind's logical size copies nothing and stamps nothing, so the memo never keys on bytes that never landed
     case OP_TF_BIND: { const p_tf_bind *b = a; if (b->index >= 0 && b->index < 4) d->tf[b->index] = *b; break; }   // kept for the captures (vka_tf.c)
     case OP_TF_STATE: { const p_tf_state *b = a; d->tf_on = b->what == 0 || b->what == 3; break; }
     case OP_PRIM_RESTART: d->restart = *(const p_prim_restart *)a; break;
@@ -1099,7 +1100,7 @@ static int res_word(const vka_bstate *s, const vka_res *r, int n, int binding, i
         if (r[i].binding != binding || word < 0) continue;
         if (r[i].what == VKA_R_BUF) return (!r[i].size || (uint64_t)word * 4 + 4 <= r[i].size) && cpu_read(r[i].addr + (uint64_t)word * 4, v, 4);
         if (r[i].what == VKA_R_DRV) {
-            static uint8_t seg[DMSH_DRV_SIZE > DMSH_PUSH_SIZE ? DMSH_DRV_SIZE : DMSH_PUSH_SIZE];
+            static uint8_t seg[DMSH_DRV_SIZE > DM_PUSH_SIZE_GFX ? DMSH_DRV_SIZE : DM_PUSH_SIZE_GFX];
             size_t sz = vka_drv_size(r[i].bank); if ((size_t)word * 4 + 4 > sz) return 0;
             vka_drv_fill(s, 1, r[i].bank, 0, seg); memcpy(v, seg + (size_t)word * 4, 4); return 1;
         }
@@ -1464,7 +1465,7 @@ static void drv_key(const vka_dstate *d, int st, int bi_, int pool, uint64_t k[3
 static int drv_seg(const vka_dstate *d, int st, int bank, int pool, VkDescriptorBufferInfo *bi, c0_at *c0) {
     size_t sz = vka_drv_size(bank); vka_span s;
     // One memo slot per segment kind: c0, c2 and the push bank. Any other driver bank (an all-zero c17-style read of DMSH_DRV_SIZE bytes) takes the fill below: sharing
-    // the push bank's slot, an all-zero push block matched it and the 0x100-byte span was bound with a 0xA00-byte range (other draws' scratch, or past the buffer)
+    // the push bank's slot, an all-zero push block matched it and the push span was bound with a 0xA00-byte range (other draws' scratch, or past the buffer)
     int bi_ = bank == 0 ? 0 : bank == 2 ? 1 : bank == DMSH_PUSH_BANK ? 2 : -1;
     if (g_drv_memo && bi_ >= 0 && st != 5 && sz <= DMSH_DRV_SIZE) {
         static uint8_t tmp[DMSH_DRV_SIZE];
@@ -1607,6 +1608,10 @@ static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const
         g_w.ad[k] = r[i].what == VKA_R_BUF ? r[i].addr : 0; g_w.dim[k] = r[i].dim;
         *w = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = r[i].binding, .dstArrayElement = r[i].elem, .descriptorCount = 1, .descriptorType = (VkDescriptorType)r[i].desc};
         int ok = 1;
+        if ((r[i].flags & VKA_BF_ATOMIC64) && r[i].desc != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {   // refused at the shader (vka_shader.c); a texel buffer or buffer here is a record that got past it
+            static _Atomic int k; if (atomic_fetch_add(&k, 1) < 8) VRED("shader %016llx binding %u: 64-bit image atomics on descriptor type %u, not a storage image: the work is skipped", (unsigned long long)sh->key, r[i].binding, r[i].desc);
+            g_skip_dev[VKS_FEATURE]++; return 0;
+        }
         switch (r[i].desc) {
         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: {
             int storage = r[i].desc == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -1648,7 +1653,15 @@ static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const
             VkImageView v = VK_NULL_HANDLE; VkSampler s = VK_NULL_HANDLE; VkImageLayout lay = VK_IMAGE_LAYOUT_GENERAL;
             if (r[i].desc != VK_DESCRIPTOR_TYPE_SAMPLER) {
                 int tid = r[i].what == VKA_R_TEX || r[i].what == VKA_R_IMG ? r[i].tid : 0;
-                if (tid && vka_tex_id_is_buffer(tid)) {   // a buffer texture read as an image: its copy (vka_tbuf.c, made in make_images); as a storage image, not done
+                if (r[i].flags & VKA_BF_ATOMIC64) {
+                    // 64-bit image atomics: the R64_UINT view or no work at all. No placeholder, no null descriptor and never the image's own RG32 view: an
+                    // atomic through any of those is a wrong result that looks like a run (vka_tex.c vka_tex_id_view_atomic64; make_images remade it outside the pass)
+                    if (tid && !vka_tex_id_is_buffer(tid)) v = vka_tex_id_view_atomic64(tid, g_cb, r[i].dim, wbf_view_of_binding(storage, r[i].flags, DMSH_VK_BF_RW), &lay);
+                    if (!v) { static _Atomic int k; if (atomic_fetch_add(&k, 1) < 8) { char why[320] = "nothing bound"; if (tid) vka_tex_id_desc(tid, why, sizeof why);
+                        VRED("shader %016llx binding %u: 64-bit image atomics have no R64_UINT view of texture ID %d, shape %#x (%s): the work is skipped, RG32 is not bound in its place", (unsigned long long)sh->key, r[i].binding, tid, r[i].dim, why); }
+                        g_skip_dev[VKS_FEATURE]++; return 0; }
+                    tid = 0;   // (not the ordinary view's notes: its class is the R64 one the shader declares)
+                } else if (tid && vka_tex_id_is_buffer(tid)) {   // a buffer texture read as an image: its copy (vka_tbuf.c, made in make_images); as a storage image, not done
                     if (!storage) v = vka_tbuf_image_view(tid, r[i].dim);
                     else { static _Atomic int k; if (atomic_fetch_add(&k, 1) < 8) VRED("shader %016llx binding %u: buffer texture ID %d bound as a storage image: not done, it reads and writes nothing", (unsigned long long)sh->key, r[i].binding, tid); }
                     if (!v && !V.null_desc) v = placeholder(r[i].dim, storage);
@@ -1726,7 +1739,7 @@ static void tex_masks(vka_shader *const sh[VKA_NSTAGE], uint64_t tu[5], uint64_t
         int rg = vka_shader_tex_range(s); if (rg < 0 || rg >= 5) continue;
         vka_res *r = g_wk.r[st]; uint64_t um = 0, sm = 0, fm = 0, lo = (uint64_t)rg * DMSH_VK_STAGE_BINDINGS;
         for (int i = 0; i < g_wk.n[st]; i++) {
-            if ((r[i].what != VKA_R_TEX && r[i].what != VKA_R_IMG) || !r[i].tid || (r[i].dim & (DMSH_VK_DIM_SINT | DMSH_VK_DIM_UINT))) continue;
+            if ((r[i].what != VKA_R_TEX && r[i].what != VKA_R_IMG) || !r[i].tid || (r[i].flags & VKA_BF_ATOMIC64) || (r[i].dim & (DMSH_VK_DIM_SINT | DMSH_VK_DIM_UINT))) continue;   // (an R64ui image is already the class its shader declares: no retype may touch it)
             if (r[i].desc != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && r[i].desc != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && r[i].desc != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
                 && r[i].desc != VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER && r[i].desc != VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) continue;   // (a buffer texture: its texel buffer view is of its own format, vka_tbuf.c)
             if (r[i].binding < lo || r[i].binding >= lo + 64) continue;
@@ -1872,9 +1885,11 @@ static int make_images(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], in
         if (!sh[st]) continue;
         const vka_res *r = g_wk.r[st];
         for (int i = 0; i < g_wk.n[st]; i++) if ((r[i].what == VKA_R_TEX || r[i].what == VKA_R_IMG) && r[i].tid
-                                                 && (vka_tex_id_pending_rec(r[i].tid, r[i].dim) || (r[i].what == VKA_R_IMG && vka_tex_id_storage_pending(r[i].tid)))) {   // (an image remade with storage use copies its content: outside the pass)
+                                                 && (vka_tex_id_pending_rec(r[i].tid, r[i].dim) || (r[i].what == VKA_R_IMG && vka_tex_id_storage_pending(r[i].tid))
+                                                     || ((r[i].flags & VKA_BF_ATOMIC64) && vka_tex_id_atomic64_pending(r[i].tid)))) {   // (an image remade with storage use, or R64_UINT in its list, copies its content: outside the pass)
             any = 1; if (dry) return 1;
-            vka_tex_id_view(r[i].tid, g_cb, r[i].dim, wbf_view_of_binding(r[i].what == VKA_R_IMG, r[i].flags, DMSH_VK_BF_RW), NULL);
+            if (r[i].flags & VKA_BF_ATOMIC64) vka_tex_id_view_atomic64(r[i].tid, g_cb, r[i].dim, wbf_view_of_binding(r[i].desc == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, r[i].flags, DMSH_VK_BF_RW), NULL);
+            else vka_tex_id_view(r[i].tid, g_cb, r[i].dim, wbf_view_of_binding(r[i].what == VKA_R_IMG, r[i].flags, DMSH_VK_BF_RW), NULL);
         }
         for (int i = 0; i < g_wk.n[st]; i++) if (r[i].what == VKA_R_TEX && r[i].tid && vka_tbuf_pending(r[i].tid, r[i].dim)) {   // a buffer texture read as an image: its copy (vka_tbuf.c), outside the pass
             any = 1; if (dry) return 1;
@@ -2492,7 +2507,7 @@ static int vegetation_cut(const vka_dstate *d, vka_shader *const *sh) {
         if (!shader) continue;
         for (unsigned j = 0; j < shader->e->bind_count; j++) {
             const dmsh_vk_bind *binding = &shader->b[j];
-            if ((binding->flags & (DMSH_VK_BF_RW | DMSH_VK_BF_ATOMIC | DMSH_VK_BF_NOSLOT)) ||
+            if ((binding->flags & (DMSH_VK_BF_RW | DMSH_VK_BF_ATOMIC | VKA_BF_ATOMIC64 | DMSH_VK_BF_NOSLOT)) ||
                 binding->kind == DMSH_VK_KIND_GMEM_LOG || binding->kind == DMSH_VK_KIND_UNKNOWN)
                 return 0;
         }
@@ -3326,7 +3341,7 @@ static VkPipeline cs_pipe(vka_shader *cs, const vka_layout *lay) {
             int img = r[i].what == VKA_R_IMG && (r[i].desc == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE || r[i].desc == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER);
             int tex = r[i].what == VKA_R_TEX && (r[i].desc == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || r[i].desc == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
                                                  || r[i].desc == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER);   // (a texture: its fetches and samples)
-            if (!(img || tex) || r[i].binding >= 64 || (r[i].dim & (DMSH_VK_DIM_SINT | DMSH_VK_DIM_UINT))) continue;
+            if (!(img || tex) || r[i].binding >= 64 || (r[i].flags & VKA_BF_ATOMIC64) || (r[i].dim & (DMSH_VK_DIM_SINT | DMSH_VK_DIM_UINT))) continue;   // (an R64ui image: no retype)
             int c = r[i].tid ? vka_tex_id_class_rec(r[i].tid) : 0; uint64_t bit = 1ull << r[i].binding;
             if (r[i].elem) c = 0;   // (an array binding keeps its float type)
             if (c == 1) um |= bit; else if (c == 2) sm |= bit; else fm |= bit;
@@ -3517,7 +3532,7 @@ static int ndsr_iface(const vka_shader *s) {
         const dmsh_vk_bind *x = &s->b[i];
         switch (x->kind) {
         case DMSH_VK_KIND_TEX: if (x->desc != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || !x->skind || x->dim != 1 || x->count > 1) return 0; nt++; break;
-        case DMSH_VK_KIND_IMG: if (x->desc != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE || !(x->flags & DMSH_VK_BF_RW) || (x->flags & DMSH_VK_BF_ATOMIC) || x->dim != 1 || x->count > 1) return 0; ni++; break;
+        case DMSH_VK_KIND_IMG: if (x->desc != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE || !(x->flags & DMSH_VK_BF_RW) || (x->flags & (DMSH_VK_BF_ATOMIC | VKA_BF_ATOMIC64)) || x->dim != 1 || x->count > 1) return 0; ni++; break;
         case DMSH_VK_KIND_SBUF: if (x->flags & DMSH_VK_BF_RW) return 0; ns++; break;
         case DMSH_VK_KIND_DRVCB: if (x->reg == DMSH_PUSH_BANK) nb++; break;
         case DMSH_VK_KIND_SUPPORT: break;
@@ -3793,6 +3808,7 @@ static void first_store_record(const first_store_write *writes, unsigned count) 
 }
 
 void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
+    g_disp.attempts++;
     if (!g_cb || !draws_on() || !statics()) { g_skipped++; return; }
     if (!d->inited) vka_dstate_reset(d);
     vka_rp_end();
@@ -3805,13 +3821,13 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
         static _Atomic int logged;
         if (!atomic_exchange(&logged, 1)) VLOG("indirect dispatch of empty compute shader %016llx elided", (unsigned long long)sh[5]->key);
         vka_barrier(g_cb);
-        g_dispatches++;
+        g_dispatches++; g_disp.elided++;
         return;
     }
     if (VKA_ENV("DM_VK_SKIP_NDVE", 1) && vka_is_ndve_key(sh[5]->key)) {
         if (vka_nan_on()) vka_tex_watch_dispatch(sh[5]->key);
         vka_barrier(g_cb);
-        g_dispatches++;
+        g_dispatches++; g_disp.elided++;
         return;
     }
     vka_layout lay; if (!vka_layout_of(sh, 1, &lay)) SKIP("dispatch skipped: no pipeline layout");
@@ -3903,12 +3919,12 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
                 && (fb.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT);
           if (!fmt_ok) VRED("NDSR blit: format %d -> %d cannot be blitted with a linear filter on this device: FSR or the network (DM_VK_NDSR)", a->f.vk, b->f.vk);
         }
-        if (fits && mode == 4 && (ndsr_sgsr(tin, tout, a, b, fb, sq, rc) || ndsr_fsr(tin, tout, a, b, fb, sq, 0, rc))) { g_dispatches++; return; }   // SGSR 1, else FSR 1
+        if (fits && mode == 4 && (ndsr_sgsr(tin, tout, a, b, fb, sq, rc) || ndsr_fsr(tin, tout, a, b, fb, sq, 0, rc))) { g_dispatches++; g_disp.elided++; return; }   // SGSR 1, else FSR 1 (elided: replaced whole)
         // FSR 1, or for sqrt(colour) every mode (a blit cannot square), as compute passes; then the blit; else the network
         // A blit of part of the input may sample the texels beside it (Vulkan clamps a blit's filter at the image's edges only): the bilinear or nearest pass instead, whose
         // taps stay inside the rectangle. Where that pass cannot run either, the network does: never the blit
         int crop_in = rc[0] || rc[1] || (uint32_t)rc[2] != (a ? a->w : 0) || (uint32_t)rc[3] != (a ? a->h : 0);
-        if (fits && (mode == 2 || sq || crop_in) && ndsr_fsr(tin, tout, a, b, fb, sq, mode == 2 ? 0 : mode == 3 ? 2 : 1, rc)) { g_dispatches++; return; }
+        if (fits && (mode == 2 || sq || crop_in) && ndsr_fsr(tin, tout, a, b, fb, sq, mode == 2 ? 0 : mode == 3 ? 2 : 1, rc)) { g_dispatches++; g_disp.elided++; return; }
         if (fits && crop_in) {
           static uint64_t seen[16]; int k = 0; for (; k < 16 && seen[k] && seen[k] != sh[5]->key; k++) {}
           if (k < 16 && !seen[k]) { seen[k] = sh[5]->key; VLOG("NDSR network %016llx: no crop-aware pass ran for its %dx%d at %d,%d of %ux%u input (a blit could sample beside it): the network runs",
@@ -3927,7 +3943,7 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
           static uint32_t lw, lh, lo; if (a->w != lw || a->h != lh || b->w != lo) { lw = a->w; lh = a->h; lo = b->w; noted = 0; }   // logged again at every size change
           { static uint64_t seen[16]; int k = 0; for (; k < 16 && seen[k] && seen[k] != sh[5]->key; k++) {} if (k < 16 && !seen[k]) { seen[k] = sh[5]->key; VLOG("NDSR network %016llx replaced by a linear blit (%dx%d at %d,%d of %ux%u -> %dx%d at %d,%d of %ux%u)", (unsigned long long)sh[5]->key, rc[2], rc[3], rc[0], rc[1], a->w, a->h, rc[6], rc[7], rc[4], rc[5], b->w, b->h); } }
           if (noted++ < 1) VLOG("NDSR upscaler replaced by a linear blit: texture %d (%dx%d at %d,%d of %ux%u) -> image %d (%dx%d at %d,%d of %ux%u), layouts %d -> %d (DM_VK_NDSR=0: the network)", tin, rc[2], rc[3], rc[0], rc[1], a->w, a->h, tout, rc[6], rc[7], rc[4], rc[5], b->w, b->h, la, lb);
-          g_dispatches++;
+          g_dispatches++; g_disp.elided++;
           return;
         }
       } }
@@ -3964,8 +3980,9 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
     first_store_record(writes, first_count);
     vka_crumb(g_cb, CR_DISPATCH, sh[5]->key);   // DM_VK_CRUMBS=2
     vk.vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_COMPUTE, p);
-    if (dp->ind) vk.vkCmdDispatchIndirect(g_cb, ib, io);
+    if (dp->ind) { vk.vkCmdDispatchIndirect(g_cb, ib, io); g_disp.indirect++; }
     else if (dp->x > 0 && dp->y > 0 && dp->z > 0) {
+        g_disp.direct++;   // one guest dispatch, however many Vulkan ones a spill records
         if (sb && (uint64_t)dp->x * dp->y * dp->z > ns) spill_dispatch((uint32_t)dp->x, (uint32_t)dp->y, (uint32_t)dp->z, ns);
         else vk.vkCmdDispatch(g_cb, (uint32_t)dp->x, (uint32_t)dp->y, (uint32_t)dp->z);
     }
@@ -3983,6 +4000,7 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
     }
     g_dispatches++;
 }
+void vka_dispatch_stats(vka_dispatch_counts *out) { *out = g_disp; }
 void vka_draw_stats(uint64_t *draws, uint64_t *skipped, uint64_t *dispatches, uint64_t *pipelines) {
     if (draws) *draws = g_draws; if (skipped) *skipped = g_skipped; if (dispatches) *dispatches = g_dispatches; if (pipelines) *pipelines = 0;
 }

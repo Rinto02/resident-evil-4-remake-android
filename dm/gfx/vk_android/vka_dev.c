@@ -164,7 +164,7 @@ static int init_once(void) {
 
     uint32_t nde = 0; vk.vkEnumerateDeviceExtensionProperties(V.pd, NULL, &nde, NULL);
     VkExtensionProperties *de = calloc(nde ? nde : 1, sizeof *de); vk.vkEnumerateDeviceExtensionProperties(V.pd, NULL, &nde, de);
-    const char *dext[32]; uint32_t ndext = 0;
+    const char *dext[40]; uint32_t ndext = 0;
     { char q[700]; size_t qn = 0; q[0] = 0;   // the vendor's own extensions (tile properties, render pass transforms ...): what a tiler-specific path could use
       for (uint32_t i = 0; i < nde && qn < sizeof q; i++) if (strstr(de[i].extensionName, "_QCOM_")) qn += (size_t)snprintf(q + qn, sizeof q - qn, " %s", de[i].extensionName + 3);
       if (qn) VLOG("device extensions of the vendor:%s", q); }
@@ -232,9 +232,13 @@ static int init_once(void) {
     int x_xfb = has_ext(de, nde, VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME) && !(xfb_env && !strcmp(xfb_env, "0"));
     if (x_xfb) dext[ndext++] = VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME;
     // VK_KHR_fragment_shader_barycentric for pixel shaders with PerVertexKHR inputs (LDTRAM) or the barycentric built-ins (DMSH_VK_F_BARYCENTRIC); without the
-    // extension or its feature those shaders are refused by name (vka_shader.c refusal), never run on constants
+    // extension or its feature those shaders are refused by name (vka_shader.c refusal), unless DM_VK_BARY_FLAT=1 asks for its diagnostic Flat approximation
     int x_bary = has_ext(de, nde, VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
     if (x_bary) dext[ndext++] = VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME;
+    // VK_EXT_shader_image_atomic_int64 for 64-bit image atomics (VKA_BF_ATOMIC64, an R64ui storage image); the feature, shaderInt64 and the format's own storage
+    // atomics are each asked and logged below, and a shader that needs them is refused by name without every one (vka_shader.c refusal), never bound as RG32
+    int x_a64 = has_ext(de, nde, VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME);
+    if (x_a64) dext[ndext++] = VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME;
     free(de);
 
     // Every feature the device has, but robustness and capture-replay (they cost and nothing needs them); the shader side takes what it needs from the same device
@@ -250,10 +254,11 @@ static int init_once(void) {
     VkPhysicalDeviceTransformFeedbackFeaturesEXT fxfb = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT};   // transform feedback (vka_tf.c)
     VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR fpexec = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
     VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR fbary = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR};
+    VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT fa64 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT};
     void *chain = placed ? &fmp : NULL;
 #define LINK(on, st) if (on) { (st).pNext = chain; chain = &(st); }
     struct { VkStructureType sType; void *pNext; VkBool32 queuePerfHint; } fph = {(VkStructureType)1000302001};   // VkPhysicalDeviceQueuePerfHintFeaturesQCOM (not in the NDK's headers yet)
-    LINK(x_vin, fvin) LINK(x_rob, frob) LINK(x_i8, fi8) LINK(x_div, fdiv) LINK(x_ph, fph) LINK(x_gpl, fgpl) LINK(x_mesh, fmesh) LINK(x_fault, ffault) LINK(x_vrs, fvrs) LINK(x_pexec, fpexec) LINK(x_xfb, fxfb) LINK(x_bary, fbary)
+    LINK(x_vin, fvin) LINK(x_rob, frob) LINK(x_i8, fi8) LINK(x_div, fdiv) LINK(x_ph, fph) LINK(x_gpl, fgpl) LINK(x_mesh, fmesh) LINK(x_fault, ffault) LINK(x_vrs, fvrs) LINK(x_pexec, fpexec) LINK(x_xfb, fxfb) LINK(x_bary, fbary) LINK(x_a64, fa64)
 #undef LINK
     VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .pNext = chain};
     VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &f13};
@@ -283,7 +288,21 @@ static int init_once(void) {
     V.int64 = f2.features.shaderInt64;   // (enabled with the rest of f2)
     V.barycentric = x_bary && fbary.fragmentShaderBarycentric;
     VLOG("fragment shader barycentric (VK_KHR_fragment_shader_barycentric): extension %d, fragmentShaderBarycentric %d; PerVertexKHR / barycentric pixel shaders %s",
-         x_bary, (int)fbary.fragmentShaderBarycentric, V.barycentric ? "run" : "are refused");
+         x_bary, (int)fbary.fragmentShaderBarycentric, V.barycentric ? "run" : "are refused (DM_VK_BARY_FLAT=1: a diagnostic Flat approximation, not fixed)");
+    {   // 64-bit image atomics, each fact apart: a driver may have the extension without the feature, or both without R64_UINT storage atomics, and the refusal names the whole set
+        VkFormatProperties fp; vk.vkGetPhysicalDeviceFormatProperties(V.pd, VK_FORMAT_R64_UINT, &fp);
+        int storage = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
+        int atomic = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT) != 0;
+        VkImageFormatProperties ip; uint32_t nsp = 0;
+        VkResult sr = vk.vkGetPhysicalDeviceImageFormatProperties(V.pd, VK_FORMAT_R64_UINT, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_STORAGE_BIT,
+                                                                    VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT, &ip);
+        if (!sr) vk.vkGetPhysicalDeviceSparseImageFormatProperties(V.pd, VK_FORMAT_R64_UINT, VK_IMAGE_TYPE_2D, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_TILING_OPTIMAL, &nsp, NULL);
+        V.image_atomic64 = x_a64 && fa64.shaderImageInt64Atomics && V.int64 && storage && atomic;
+        V.image_atomic64_sparse = V.sparse_res && !sr && nsp > 0;   // a sparse image takes an R64 view only then (vka_tex.c); the dense path does not need it
+        VLOG("64-bit image atomics (VK_EXT_shader_image_atomic_int64): extension %d, shaderImageInt64Atomics %d, shaderInt64 %d, R64_UINT optimal storage %d, storage atomic %d, sparse residency %d (R64_UINT sparse 2D storage query %d, %u sparse format properties); R64ui shaders %s%s",
+             x_a64, (int)fa64.shaderImageInt64Atomics, V.int64, storage, atomic, V.sparse_res, (int)sr, nsp,
+             V.image_atomic64 ? "run through an R64_UINT view" : "are refused by name", V.image_atomic64 && !V.image_atomic64_sparse ? ", a sparse image refused" : "");
+    }
     V.bda = f12.bufferDeviceAddress; V.uab = f12.descriptorBindingSampledImageUpdateAfterBind && f12.descriptorBindingPartiallyBound && f12.runtimeDescriptorArray;
     V.sampled_nonuniform = f12.shaderSampledImageArrayNonUniformIndexing;
     V.placed = placed && fmp.memoryMapPlaced; V.placed_range = placed && fmp.memoryMapRangePlaced; V.unmap_reserve = placed && fmp.memoryUnmapReserve;

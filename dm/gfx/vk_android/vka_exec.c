@@ -98,6 +98,22 @@ static void oq_stats(char *b, size_t n, double frames);   // (Occlusion queries)
 // Replay statistics every 300 frames (DM_VK_STATS=0: none): what a frame costs the GPU in passes and barriers (each pass loads and stores its attachments on a tiler), and the
 // CPU per draw (recording: mtl_sub_begin to vkEndCommandBuffer)
 extern uint64_t vka_n_rp, vka_n_bar, vka_n_sbar; static uint64_t g_n_ub, g_n_sub, g_rec_ns, g_n_pclear, g_n_chunks;
+static uint64_t g_n_bcopy, g_n_bfill, g_n_tcopy, g_n_reports, g_n_gbar, g_n_pushrec;   // records replayed, for the hang record (exec: buffer copy / fill, texture copies, counter reports, the game's own barriers, push constants; g_n_ub is the inline updates). g_stat_ops counts clears and copies together and g_stat_skipped only DrawTexture, so neither could say what a stuck submission held
+// The [re4-push-v1] proof (push_blocks.h): pushes accepted by kind and block and the invalid ones dropped (hle_nvn.c), and the storage buffer addresses read back out of
+// c[24] at a walk (vka_bind.c reg 21). Counts only, no addresses; every 300 frames while anything was pushed, and with a GPU hang, so a run says whether the further
+// blocks landed and were read without a line a push
+static void push_proof_log(const char *when) {
+    dm_push_stats a; dm_push_reg21_stats r; dm_push_stats_get(&a); dm_push_reg21_stats_get(&r);
+    uint64_t any = a.invalid[0] + a.invalid[1] + r.seen[0] + r.seen[1];
+    for (int k = 0; k < 2; k++) for (int b = 0; b < DM_PUSH_BLOCKS_GFX; b++) any += a.accepted[k][b];
+    if (!any) return;
+    VLOG("[re4-push-v1] %s: graphics blocks %llu/%llu/%llu/%llu/%llu/%llu invalid %llu, compute blocks %llu/%llu invalid %llu; reg21 graphics seen %llu nonzero %llu zero %llu oob %llu, compute seen %llu nonzero %llu zero %llu oob %llu",
+         when, (unsigned long long)a.accepted[0][0], (unsigned long long)a.accepted[0][1], (unsigned long long)a.accepted[0][2], (unsigned long long)a.accepted[0][3],
+         (unsigned long long)a.accepted[0][4], (unsigned long long)a.accepted[0][5], (unsigned long long)a.invalid[0],
+         (unsigned long long)a.accepted[1][0], (unsigned long long)a.accepted[1][1], (unsigned long long)a.invalid[1],
+         (unsigned long long)r.seen[0], (unsigned long long)r.nonzero[0], (unsigned long long)r.zero[0], (unsigned long long)r.oob[0],
+         (unsigned long long)r.seen[1], (unsigned long long)r.nonzero[1], (unsigned long long)r.zero[1], (unsigned long long)r.oob[1]);
+}
 static _Atomic uint64_t g_fstart[64], g_fstart_f[64];   // when the replay began recording each frame's first submission (its number mod 64): the adaptive floor's spans
 static uint64_t g_job_frame; static int g_job_frame_set;   // the frame of the submission the worker replays (vka_exec_sub_frame)
 void vka_exec_sub_frame(uint64_t f) { g_job_frame = f; g_job_frame_set = 1; }
@@ -132,6 +148,7 @@ void mtl_set_frame(uint64_t f) {
     { if (atomic_load_explicit(&vka_synclog_n, memory_order_relaxed) > 0) VLOG("sync frame %llu begins at %.2f ms", (unsigned long long)f, (now_ns() % 1000000000000ull) / 1e6); }
     skipwarn_frame(f);
     { static int last; int v = VKA_ENV("DM_VK_QS_TRACE_DUMP", 0); if (v && v != last) vka_qtrace_dump(0); last = v; }   // diagnostic: the GPU-wait trace now, once per new value
+    { static uint64_t pf; if (f >= pf + 300) { pf = f; push_proof_log("every 300 frames"); } }   // (not an exact frame: frames can skip; the first at frame 300)
     static uint64_t f0, d0, rp0, b0, sb0, ub0, s0, r0, o0, pc0, ch0;
     int on = VKA_ENV("DM_VK_STATS", 1) != 0;
     if (on && f - f0 >= 300) {
@@ -649,8 +666,20 @@ void vka_exec_hang_parts(void) {
 // What each recent submission held, by fence, for the [RED] lines of a GPU hang (vka_dev.c hang_declare): every submission from the first one not done (fence) on, with
 // how long before the hang it was handed to the queue (a device loss leaves the timeline unreadable: fence is then the first after the last one published done)
 enum { NHREC = 2 * VKA_NSLOT };   // (every submission in flight, plus room for submissions split across GPU waits)
-static struct { uint64_t fence, frame, queue, draws, ops, skipped, t_ns, sub_ns; } g_hrec[NHREC];
-static uint64_t g_sub_draws0, g_sub_ops0, g_sub_skip0, g_sub_t0;
+// One submission's work, as the difference of the cumulative counters at its begin and its commit. draws / ops / tex_skipped are the replay's own record counts
+// (tex_skipped is DrawTexture alone, g_stat_skipped: it was printed as "skipped" and read as every skip); real_draws / real_skipped are vka_draw_stats' (the draws a
+// Vulkan command was recorded for, and every draw and dispatch the draw path skipped); disp is each dispatch's outcome (vka.h); pso_ns is the frame path's pipeline
+// creation inside the submission (mtl_create_ns: a submission that compiled for a second is not one the GPU ran for a second). No GPU readback: counters the replay
+// already keeps, plus the record counts in exec
+typedef struct { uint64_t real_draws, real_skipped, bcopy, bfill, ub, tcopy, reports, gbar, pushrec, pso_ns; vka_dispatch_counts disp; } sub_counts;
+static sub_counts sub_counts_now(void) {
+    sub_counts c = {0, 0, g_n_bcopy, g_n_bfill, g_n_ub, g_n_tcopy, g_n_reports, g_n_gbar, g_n_pushrec, 0, {0, 0, 0, 0}};
+    void mtl_create_ns(uint64_t *lib_ns, uint64_t *pso_ns);
+    vka_draw_stats(&c.real_draws, &c.real_skipped, NULL, NULL); vka_dispatch_stats(&c.disp); mtl_create_ns(NULL, &c.pso_ns);
+    return c;
+}
+static struct { uint64_t fence, frame, job_frame, queue, draws, ops, tex_skipped, t_ns, sub_ns; sub_counts c; } g_hrec[NHREC];
+static uint64_t g_sub_draws0, g_sub_ops0, g_sub_skip0, g_sub_t0; static sub_counts g_sub_c0;
 void vka_exec_hang_report(uint64_t fence) {
     uint64_t t = now_ns();
     for (uint64_t f = fence; f < fence + NHREC; f++) {
@@ -660,15 +689,31 @@ void vka_exec_hang_report(uint64_t fence) {
         char when[96];
         if (g_hrec[i].sub_ns) snprintf(when, sizeof when, "its latest commit handed to the queue %.2f s before", (t - g_hrec[i].sub_ns) / 1e9);
         else snprintf(when, sizeof when, "its latest commit is the submit that failed (not handed to the queue)");
-        VRED("GPU hang: submission %llu (frame %llu, queue serial %llu): %llu draws, %llu clears / copies, %llu skipped, recorded in %.2f ms, %s",
-             (unsigned long long)g_hrec[i].fence, (unsigned long long)g_hrec[i].frame, (unsigned long long)g_hrec[i].queue, (unsigned long long)g_hrec[i].draws,
-             (unsigned long long)g_hrec[i].ops, (unsigned long long)g_hrec[i].skipped, g_hrec[i].t_ns / 1e6, when); }
+        const sub_counts *c = &g_hrec[i].c;
+        uint64_t dran = c->disp.direct + c->disp.indirect, dskip = c->disp.attempts > dran + c->disp.elided ? c->disp.attempts - dran - c->disp.elided : 0;
+        VRED("GPU hang: submission %llu (frame %llu, job frame %llu, queue serial %llu): %llu draw records (%llu drawn, %llu draws / dispatches skipped, %llu DrawTexture), %llu clears / copies, recorded in %.2f ms (pipeline creation %.2f ms of it), %s",
+             (unsigned long long)g_hrec[i].fence, (unsigned long long)g_hrec[i].frame, (unsigned long long)g_hrec[i].job_frame, (unsigned long long)g_hrec[i].queue,
+             (unsigned long long)g_hrec[i].draws, (unsigned long long)c->real_draws, (unsigned long long)c->real_skipped, (unsigned long long)g_hrec[i].tex_skipped,
+             (unsigned long long)g_hrec[i].ops, g_hrec[i].t_ns / 1e6, c->pso_ns / 1e6, when);
+        VRED("GPU hang: submission %llu work: dispatches %llu attempted, %llu ran (%llu direct, %llu indirect), %llu elided / replaced, %llu skipped; buffer copies %llu, fills %llu, inline updates %llu, texture copies %llu, game barriers %llu, counter reports %llu, push records %llu",
+             (unsigned long long)g_hrec[i].fence, (unsigned long long)c->disp.attempts, (unsigned long long)dran, (unsigned long long)c->disp.direct,
+             (unsigned long long)c->disp.indirect, (unsigned long long)c->disp.elided, (unsigned long long)dskip, (unsigned long long)c->bcopy,
+             (unsigned long long)c->bfill, (unsigned long long)c->ub, (unsigned long long)c->tcopy, (unsigned long long)c->gbar,
+             (unsigned long long)c->reports, (unsigned long long)c->pushrec); }
     unsigned k = g_slot_k;
     if (g_slot_ts[k]) VRED("GPU hang: the submission being recorded (frame %llu) had handed %u parts to the queue, %u of them seen finished", (unsigned long long)g_slot_frame[k],
                            g_slot_parts[k] - 1, g_part_seen);
     { int mc[6]; void vka_missing_counts(int out[6]); vka_missing_counts(mc);
-      VRED("[re4-diag-v2] GPU hang context: missing shader lookups by program stage %d/%d/%d/%d/%d/%d, barycentric %d, draws %llu skipped %llu this run (missing shaders are not proof of the hang)",
-           mc[0], mc[1], mc[2], mc[3], mc[4], mc[5], V.barycentric, (unsigned long long)g_stat_draws, (unsigned long long)g_stat_skipped); }
+      uint64_t rd = 0, rs = 0, dev[VKS_N], work = 0, other = 0; vka_dispatch_counts dp;
+      vka_draw_stats(&rd, &rs, NULL, NULL); vka_dispatch_stats(&dp); vka_draw_skips(dev, &work, &other);
+      uint64_t dran = dp.direct + dp.indirect, dskip = dp.attempts > dran + dp.elided ? dp.attempts - dran - dp.elided : 0;
+      VRED("[re4-diag-v2] GPU hang context: missing shader lookups by program stage %d/%d/%d/%d/%d/%d, barycentric_feature=%d, %llu draw records, %llu drawn, %llu draws / dispatches skipped (%llu DrawTexture) this run (missing shaders are not proof of the hang)",
+           mc[0], mc[1], mc[2], mc[3], mc[4], mc[5], V.barycentric, (unsigned long long)g_stat_draws, (unsigned long long)rd, (unsigned long long)rs, (unsigned long long)g_stat_skipped);
+      VRED("GPU hang context: dispatches %llu attempted, %llu ran (%llu direct, %llu indirect), %llu elided / replaced, %llu skipped; skips by cause mesh %llu, shaders refused %llu, pipelines %llu, features %llu, missing %llu, guest memory %llu, other %llu (work that ran %llu)",
+           (unsigned long long)dp.attempts, (unsigned long long)dran, (unsigned long long)dp.direct, (unsigned long long)dp.indirect, (unsigned long long)dp.elided,
+           (unsigned long long)dskip, (unsigned long long)dev[VKS_MESH], (unsigned long long)dev[VKS_SHADER], (unsigned long long)dev[VKS_PIPELINE],
+           (unsigned long long)dev[VKS_FEATURE], (unsigned long long)dev[VKS_MISSING], (unsigned long long)dev[VKS_GUESTMEM], (unsigned long long)other, (unsigned long long)work); }
+    push_proof_log("at the GPU hang");
     vka_qtrace_dump(1);   // the scheduler's and the submissions' last events (vka_worker.c, DM_VK_QS_TRACE)
     void vka_crumbs_dump(void); vka_crumbs_dump();   // how far the GPU got (DM_VK_CRUMBS)
 }
@@ -775,7 +820,7 @@ void vka_rp_sub_begin(void) {
     if (vka_hung()) { VRED_ONCE("GPU hang: submissions from now on run their effects without the GPU"); return; }   // no command buffer: mtl_sub_commit takes the CPU path
     if (vka_cap_dry()) return;   // a dry capture (vka_capture.c DM_NVN_CAPTURE_DRY): the same CPU path
     { uint64_t tj0 = now_ns(); vka_mem_join_due(); g_t_join += now_ns() - tj0; }   // parts of a pool placed by parts that a range given to the GPU lies across, joined into one (vka_mem.c "Joining parts"): before anything is recorded
-    g_sub_draws0 = g_stat_draws; g_sub_ops0 = g_stat_ops; g_sub_skip0 = g_stat_skipped; g_sub_t0 = now_ns(); g_n_sub++; g_rc_rec = 1;
+    g_sub_draws0 = g_stat_draws; g_sub_ops0 = g_stat_ops; g_sub_skip0 = g_stat_skipped; g_sub_c0 = sub_counts_now(); g_sub_t0 = now_ns(); g_n_sub++; g_rc_rec = 1;
     // The slot: the lowest free one in use, else the oldest one's submission is waited for; the slots in use grow and shrink with the frame's waits (vka_subslot.h)
     uint64_t fr = g_job_frame_set ? g_job_frame : g_frame, now = now_ns(), done = vka_done(), avail = 0, pf = g_ss.frame;
     if (!g_ss_init) { g_ss_init = 1; vkss_init(&g_ss, VKA_ENV("DM_VK_SUB_SLOTS", VKA_NSLOT));
@@ -1118,7 +1163,12 @@ static uint64_t sub_commit(uint64_t reserved, int has_sig, uint64_t signal) {
     vka_gp_commit(g_cb, fence);
     VkResult r = vk.vkEndCommandBuffer(g_cb);
     g_rec_ns += now_ns() - g_sub_t0;
-    g_hrec[fence % NHREC] = (typeof(g_hrec[0])){fence, g_frame, S.serial, g_stat_draws - g_sub_draws0, g_stat_ops - g_sub_ops0, g_stat_skipped - g_sub_skip0, now_ns() - g_sub_t0, 0};
+    { sub_counts c = sub_counts_now(), d = {c.real_draws - g_sub_c0.real_draws, c.real_skipped - g_sub_c0.real_skipped, c.bcopy - g_sub_c0.bcopy, c.bfill - g_sub_c0.bfill,
+                                             c.ub - g_sub_c0.ub, c.tcopy - g_sub_c0.tcopy, c.reports - g_sub_c0.reports, c.gbar - g_sub_c0.gbar,
+                                             c.pushrec - g_sub_c0.pushrec, c.pso_ns - g_sub_c0.pso_ns,
+                                             {c.disp.attempts - g_sub_c0.disp.attempts, c.disp.direct - g_sub_c0.disp.direct, c.disp.indirect - g_sub_c0.disp.indirect, c.disp.elided - g_sub_c0.disp.elided}};
+      g_hrec[fence % NHREC] = (typeof(g_hrec[0])){fence, g_frame, g_job_frame_set ? g_job_frame : g_frame, S.serial, g_stat_draws - g_sub_draws0, g_stat_ops - g_sub_ops0,
+                                                  g_stat_skipped - g_sub_skip0, now_ns() - g_sub_t0, 0, d}; }
     vka_tex_gw_commit(fence);
     vka_floor_commit(tail);
     tc0 = now_ns();
@@ -2125,6 +2175,15 @@ static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk ho
         op_hdr h; memcpy(&h, p, sizeof h);
         const void *a = p + 8;
         if ((h.op == OP_DRAW || h.op == OP_DRAW_IDX) && h.size >= 8 && mdi_rest(h.op, a, h.size)) { p += h.size; continue; }
+        switch (h.op) {   // the hang record's counts (g_n_bcopy above), once a record replayed here: a state record the look-aheads also walk (vka_state_op) is counted only here
+        case OP_COPY_B2B: g_n_bcopy++; break;
+        case OP_CLEAR_BUF: g_n_bfill++; break;
+        case OP_COPY_B2T: case OP_COPY_T2B: case OP_COPY_T2T: g_n_tcopy++; break;
+        case OP_REPORT_COUNTER: g_n_reports++; break;
+        case OP_BARRIER: g_n_gbar++; break;
+        case OP_PUSH_CONST: g_n_pushrec++; break;
+        default: break;
+        }
         if (g_memu_cover && !memu_allowed(h.op) && !(h.op == OP_BARRIER && memu_cross())) g_memu_cover = 0;   // (mesh draws through compute: the look-ahead stopped here)
         switch (h.op) {
         case OP_DRAW: case OP_DRAW_IDX: case OP_DRAW_TEX: case OP_CLEAR_COLOR: case OP_CLEAR_DS: case OP_CLEAR_TEX:

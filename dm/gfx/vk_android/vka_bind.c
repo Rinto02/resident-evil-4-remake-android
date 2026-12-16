@@ -1,6 +1,7 @@
 // The binding walker (vka_bind.h): nvn_mtl.m encode_args' sources for each binding kind, written once for the Vulkan replay and its Mac test
 #include "vka_bind.h"
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -58,6 +59,16 @@ static int samp_of(const vka_bstate *s, int st, const dmsh_vk_bind *b, unsigned 
     }
 }
 
+// The [re4-push-v1] bind counters (push_blocks.h): a storage buffer address the game pushed, by kind. Any walking thread, counts only
+static _Atomic uint64_t g_reg21_seen[2], g_reg21_nonzero[2], g_reg21_zero[2], g_reg21_oob[2];
+void dm_push_reg21_stats_get(dm_push_reg21_stats *out) {
+    for (int k = 0; k < 2; k++) {
+        out->seen[k] = atomic_load_explicit(&g_reg21_seen[k], memory_order_relaxed);
+        out->nonzero[k] = atomic_load_explicit(&g_reg21_nonzero[k], memory_order_relaxed);
+        out->zero[k] = atomic_load_explicit(&g_reg21_zero[k], memory_order_relaxed);
+        out->oob[k] = atomic_load_explicit(&g_reg21_oob[k], memory_order_relaxed);
+    }
+}
 static int refuse(char *why, size_t n, const char *fmt, ...) {
     if (why && n) { va_list ap; va_start(ap, fmt); vsnprintf(why, n, fmt, ap); va_end(ap); }
     return VKA_WALK_REFUSE;
@@ -89,8 +100,20 @@ int vka_walk(const vka_bstate *s, int st, const dmsh_vk_entry *e, const dmsh_vk_
                 if (u && u->addr) { r.what = VKA_R_BUF; r.addr = u->addr; r.size = u->size; }
                 break; }
             case DMSH_VK_KIND_SBUF_UBO: {
-                uint64_t a = noslot ? 0 : ubo_word(s, st, reg, b->off, 8, rd, ctx);
-                if (a) { r.what = VKA_R_BUF; r.addr = a; r.size = 0; }   // the size is not known: to the end of the chunk
+                uint64_t a = 0;
+                if (!noslot && reg == DM_PUSH_SBUF_UBO_REG) {
+                    // The address was pushed (c[24], push_blocks.h): the record's offset is the whole c[24] space's, its block included, and the word there
+                    // is a plain 8-byte address. Bounded by the kind's logical size, so a compute record never reads a graphics-only block; outside it
+                    // binds nothing and is counted, never a read past the state
+                    int cs = st == 5;
+                    atomic_fetch_add_explicit(&g_reg21_seen[cs], 1, memory_order_relaxed);
+                    if ((uint32_t)b->off + 8 > dm_push_logical_size(cs)) atomic_fetch_add_explicit(&g_reg21_oob[cs], 1, memory_order_relaxed);
+                    else {
+                        memcpy(&a, s->push[cs] + b->off, 8);
+                        atomic_fetch_add_explicit(a ? &g_reg21_nonzero[cs] : &g_reg21_zero[cs], 1, memory_order_relaxed);
+                    }
+                } else if (!noslot) a = ubo_word(s, st, reg, b->off, 8, rd, ctx);
+                if (a) { r.what = VKA_R_BUF; r.addr = a; r.size = 0; }   // the size is not known: to the end of the chunk (the storage alignment below is the ordinary one)
                 break; }
             case DMSH_VK_KIND_TEX: case DMSH_VK_KIND_TEX_UBO: case DMSH_VK_KIND_TEX_C2A: {
                 int tid = b->kind == DMSH_VK_KIND_TEX_UBO ? (noslot ? 0 : ubo_tex_id(s, (uint32_t)ubo_word(s, st, reg, b->off + ubo_elem(b, k), 4, rd, ctx)))
@@ -166,9 +189,9 @@ static void c0_sample_rows(uint8_t *d, uint32_t samples) {
     memcpy(d + DMSH_C0_SAMPLE_TABLE, pos[l], DMSH_C0_SAMPLE_BYTES); memcpy(d + DMSH_C0_SAMPLE_INFO, info, sizeof info);
 }
 
-size_t vka_drv_size(int bank) { return bank == DMSH_PUSH_BANK ? DMSH_PUSH_SIZE : DMSH_DRV_SIZE; }
+size_t vka_drv_size(int bank) { return bank == DMSH_PUSH_BANK ? DM_PUSH_SIZE_GFX : DMSH_DRV_SIZE; }   // no stage here: a compute push segment is the graphics size with zeros past DM_PUSH_SIZE_CS
 void vka_drv_fill(const vka_bstate *s, int st, int bank, int pool, uint8_t *d) {
-    if (bank == DMSH_PUSH_BANK) { memcpy(d, s->push[st == 5], DMSH_PUSH_SIZE); return; }
+    if (bank == DMSH_PUSH_BANK) { memcpy(d, s->push[st == 5], DM_PUSH_SIZE_GFX); return; }
     memset(d, 0, DMSH_DRV_SIZE);
     if (bank == 0) {
         int base = c0_ssbo_base(st);

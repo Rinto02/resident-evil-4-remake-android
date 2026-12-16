@@ -1072,6 +1072,101 @@ int main(void) {
         spv[11] = 0; // Vertex execution model
         CHECK(!vka_spv_compute_empty(spv, nw), "the entry must be compute");
     }
+    {   // DM_VK_BARY_FLAT's diagnostic approximation (vka_spv_bary_flat): a PerVertexKHR vec4[3] at location 2 read whole by vertex and by component, both
+        // barycentric built-ins (whole and by component), written to location 0. The rewrite is Flat and constant thirds, not barycentric interpolation
+        uint32_t spv[] = {
+            0x07230203, 0x00010000, 0, 34, 0,
+            2u << 16 | 17, 1,                    // OpCapability Shader
+            2u << 16 | 17, 5284,                 // OpCapability FragmentBarycentricKHR
+            10u << 16 | 10, 0x5f565053, 0x5f52484b, 0x67617266, 0x746e656d, 0x6168735f, 0x5f726564, 0x79726162, 0x746e6563, 0x00636972,   // OpExtension "SPV_KHR_fragment_shader_barycentric"
+            3u << 16 | 14, 0, 1,                 // OpMemoryModel Logical GLSL450
+            9u << 16 | 15, 4, 3, 0x6e69616d, 0, 16, 17, 18, 19,   // OpEntryPoint Fragment %3 "main" %16 %17 %18 %19
+            3u << 16 | 16, 3, 7,                 // OpExecutionMode %3 OriginUpperLeft
+            4u << 16 | 71, 16, 30, 2,            // OpDecorate %16 Location 2
+            3u << 16 | 71, 16, 5285,             // OpDecorate %16 PerVertexKHR
+            4u << 16 | 71, 17, 11, 5286,         // OpDecorate %17 BuiltIn BaryCoordKHR
+            4u << 16 | 71, 18, 11, 5287,         // OpDecorate %18 BuiltIn BaryCoordNoPerspKHR
+            4u << 16 | 71, 19, 30, 0,            // OpDecorate %19 Location 0
+            2u << 16 | 19, 1,                    // %1 = OpTypeVoid
+            3u << 16 | 33, 2, 1,                 // %2 = OpTypeFunction %1
+            3u << 16 | 22, 5, 32,                // %5 = OpTypeFloat 32
+            4u << 16 | 23, 6, 5, 4,              // %6 = OpTypeVector %5 4
+            4u << 16 | 23, 7, 5, 3,              // %7 = OpTypeVector %5 3
+            4u << 16 | 21, 8, 32, 0,             // %8 = OpTypeInt 32 0
+            4u << 16 | 43, 8, 9, 3,              // %9 = OpConstant %8 3
+            4u << 16 | 28, 10, 6, 9,              // %10 = OpTypeArray %6 %9
+            4u << 16 | 32, 11, 1, 10,            // %11 = OpTypePointer Input %10
+            4u << 16 | 32, 12, 1, 6,             // %12 = OpTypePointer Input %6
+            4u << 16 | 32, 13, 1, 5,             // %13 = OpTypePointer Input %5
+            4u << 16 | 32, 14, 1, 7,             // %14 = OpTypePointer Input %7
+            4u << 16 | 32, 15, 3, 6,             // %15 = OpTypePointer Output %6
+            4u << 16 | 43, 8, 20, 0, 4u << 16 | 43, 8, 21, 1, 4u << 16 | 43, 8, 22, 2,
+            4u << 16 | 59, 11, 16, 1,            // %16 = OpVariable %11 Input
+            4u << 16 | 59, 14, 17, 1,            // %17 = OpVariable %14 Input
+            4u << 16 | 59, 14, 18, 1,            // %18 = OpVariable %14 Input
+            4u << 16 | 59, 15, 19, 3,            // %19 = OpVariable %15 Output
+            5u << 16 | 54, 1, 3, 0, 2,           // %3 = OpFunction %1 None %2
+            2u << 16 | 248, 4,                   // %4 = OpLabel
+            5u << 16 | 65, 12, 23, 16, 21,       // %23 = OpAccessChain %12 %16 %21 (vertex 1)
+            4u << 16 | 61, 6, 24, 23,            // %24 = OpLoad %6 %23
+            6u << 16 | 65, 13, 25, 16, 22, 20,   // %25 = OpAccessChain %13 %16 %22 %20 (vertex 2, component 0)
+            4u << 16 | 61, 5, 26, 25,            // %26 = OpLoad %5 %25
+            4u << 16 | 61, 7, 27, 17,            // %27 = OpLoad %7 %17
+            5u << 16 | 81, 5, 28, 27, 0,         // %28 = OpCompositeExtract %5 %27 0
+            5u << 16 | 65, 13, 29, 18, 21,       // %29 = OpAccessChain %13 %18 %21
+            4u << 16 | 61, 5, 30, 29,            // %30 = OpLoad %5 %29
+            5u << 16 | 129, 5, 31, 26, 28,       // %31 = OpFAdd %5 %26 %28
+            5u << 16 | 129, 5, 32, 31, 30,       // %32 = OpFAdd %5 %31 %30
+            6u << 16 | 82, 6, 33, 32, 24, 0,     // %33 = OpCompositeInsert %6 %32 %24 0
+            3u << 16 | 62, 19, 33,               // OpStore %19 %33
+            1u << 16 | 253,                      // OpReturn
+            1u << 16 | 56,                       // OpFunctionEnd
+        };
+        size_t nw = sizeof spv / sizeof *spv, on = 0; int npv = 0, nba = 0; char err[256] = "";
+        uint32_t *o = vka_spv_bary_flat(spv, nw, &on, &npv, &nba, err, sizeof err);
+        CHECK(o && npv == 1 && nba == 2, "barycentric Flat approximation: %s (%d inputs, %d built-ins)", err, npv, nba);
+        if (o) {
+            int cap = 0, ext = 0, perv = 0, builtins = 0, flat = 0, loc = 0, var = 0, third = 0, thirds = 0, iface = 0, load24 = 0, chain25 = 0, copy27 = 0, copy30 = 0, gone = 1;
+            for (size_t i = 5; i < on; i += o[i] >> 16) {
+                uint32_t op = o[i] & 0xffff, len = o[i] >> 16;
+                if (op == 17 && o[i + 1] == 5284) cap = 1;
+                if (op == 10) ext = 1;
+                if (op == 71 && o[i + 2] == 5285) perv = 1;
+                if (op == 71 && o[i + 2] == 11 && (o[i + 3] == 5286 || o[i + 3] == 5287)) builtins = 1;
+                if (op == 71 && o[i + 1] == 16 && o[i + 2] == 14) flat = 1;
+                if (op == 71 && o[i + 1] == 16 && o[i + 2] == 30 && o[i + 3] == 2) loc = 1;
+                if (op == 59 && o[i + 2] == 16 && o[i + 1] == 12 && o[i + 3] == 1) var = 1;
+                if (op == 59 && (o[i + 2] == 17 || o[i + 2] == 18)) gone = 0;
+                if (op == 43 && o[i + 1] == 5 && o[i + 3] == 0x3eaaaaabu) third = (int)o[i + 2];
+                if (op == 44 && o[i + 1] == 7 && len == 6 && third && o[i + 3] == (uint32_t)third && o[i + 4] == (uint32_t)third && o[i + 5] == (uint32_t)third) thirds = 1;
+                if (op == 15) { int has16 = 0, has19 = 0, has_bary = 0; for (uint32_t k = 5; k < len; k++) { has16 |= o[i + k] == 16; has19 |= o[i + k] == 19; has_bary |= o[i + k] == 17 || o[i + k] == 18; } iface = has16 && has19 && !has_bary; }
+                if (op == 61 && o[i + 2] == 24 && o[i + 3] == 16) load24 = 1;
+                if (op == 65 && o[i + 2] == 25 && len == 5 && o[i + 3] == 16 && o[i + 4] == 20) chain25 = 1;
+                if (op == 65 && (o[i + 2] == 23 || o[i + 2] == 29)) gone = 0;
+                if (op == 83 && o[i + 2] == 27 && o[i + 1] == 7) copy27 = 1;
+                if (op == 83 && o[i + 2] == 30 && o[i + 1] == 5) copy30 = 1;
+            }
+            CHECK(!cap && !ext && !perv && !builtins && gone, "the capability, extension, PerVertexKHR, built-ins and their chains are gone");
+            CHECK(flat && loc && var && iface, "the input is an ordinary Flat vec4 at location 2, still in the interface");
+            CHECK(third && thirds && load24 && chain25 && copy27 && copy30, "vertex indexes dropped, barycentric loads constant thirds");
+            if (val) CHECK(validate(o, on, "barycentric Flat approximation"), "the approximation is valid SPIR-V");
+            size_t rn = 0; char rerr[256] = "";
+            CHECK(!vka_spv_bary_flat(o, on, &rn, NULL, NULL, rerr, sizeof rerr) && strstr(rerr, "no PerVertexKHR"), "a module without them is refused, not passed through: %s", rerr);
+            free(o);
+        }
+        uint32_t bad[sizeof spv / sizeof *spv]; memcpy(bad, spv, sizeof spv);
+        for (size_t i = 5; i < nw; i += bad[i] >> 16) if ((bad[i] & 0xffff) == 65 && bad[i + 2] == 23) bad[i + 4] = 9;   // vertex 3, of an array of three
+        size_t bn = 0; char berr[256] = "";
+        CHECK(!vka_spv_bary_flat(bad, nw, &bn, NULL, NULL, berr, sizeof berr) && strstr(berr, "constant 0..2"), "a vertex index past the array is refused: %s", berr);
+        memcpy(bad, spv, sizeof spv);
+        for (size_t i = 5; i < nw; i += bad[i] >> 16) if ((bad[i] & 0xffff) == 61 && bad[i + 2] == 24) bad[i + 3] = 16;   // the whole array
+        berr[0] = 0;
+        CHECK(!vka_spv_bary_flat(bad, nw, &bn, NULL, NULL, berr, sizeof berr) && strstr(berr, "whole PerVertexKHR"), "a whole-array load is refused: %s", berr);
+        memcpy(bad, spv, sizeof spv);
+        for (size_t i = 5; i < nw; i += bad[i] >> 16) if ((bad[i] & 0xffff) == 62) bad[i + 1] = 23;   // a store through the vertex pointer
+        berr[0] = 0;
+        CHECK(!vka_spv_bary_flat(bad, nw, &bn, NULL, NULL, berr, sizeof berr) && strstr(berr, "opcode 62"), "a pointer that escapes a load is refused: %s", berr);
+    }
     printf("t_android_spvpatch: %s%s\n", g_fail ? "FAILED" : "ok", val ? "" : " (no spirv-val: structure only)");
     return g_fail != 0;
 }

@@ -377,7 +377,7 @@ static void test_walk(void) {
     memcpy(&w, d + DMSH_C2_IMG + 16, 4); CHECK(w == 13, "c2 image slot 2");
     memcpy(&w, d + DMSH_C2_SAMP + 40, 4); CHECK(w == 11u << 20, "c2 sampler slot 5");
     vka_drv_fill(&s, 1, 2, 1, d); memcpy(&w, d + DMSH_C2_TEX + 8, 4); CHECK(w == (7 | 3u << 20), "c2 of a pool reader holds the game's own IDs: %#x", w);
-    s.push[0][4] = 0x5a; vka_drv_fill(&s, 0, DMSH_PUSH_BANK, 0, d); CHECK(d[4] == 0x5a && vka_drv_size(DMSH_PUSH_BANK) == DMSH_PUSH_SIZE, "push block");
+    s.push[0][4] = 0x5a; vka_drv_fill(&s, 0, DMSH_PUSH_BANK, 0, d); CHECK(d[4] == 0x5a && vka_drv_size(DMSH_PUSH_BANK) == DM_PUSH_SIZE_GFX, "push blocks");
     static uint8_t sup[65536]; vka_support_fill(sup, sizeof sup); float one; memcpy(&one, sup + 192 + 16 * 72, 4); CHECK(one == 1.0f && sup[0] == 0, "support buffer");
     CHECK(vka_vk_stage(1) == DMSH_VK_STAGE_FS && vka_vk_stage(2) == DMSH_VK_STAGE_GS && vka_nvn_stage(DMSH_VK_STAGE_TCS) == 3 && vka_nvn_stage(vka_vk_stage(4)) == 4, "stage maps");
     CHECK(vka_vk_stage(6) == DMSH_VK_STAGE_TS && vka_vk_stage(7) == DMSH_VK_STAGE_MS && vka_nvn_stage(DMSH_VK_STAGE_TS) == 6 && vka_nvn_stage(DMSH_VK_STAGE_MS) == 7
@@ -394,6 +394,78 @@ static void test_walk(void) {
     CHECK(DMSH_C0_SSBO_TS + 16 * DMSH_C0_SSBO_SLOTS <= DMSH_C0_SSBO_MS && DMSH_C0_SSBO_MS + 16 * DMSH_C0_SSBO_SLOTS <= DMSH_DRV_SIZE, "task / mesh tables inside the segment");
     CHECK(vka_walk(&s, 7, &e1, &un, DMSH_VK_SSBO_ALIGN, 64, rd, NULL, r, 32, NULL, why, sizeof why) == 1, "walk of a mesh-stage shader");
     CHECK(vka_walk(&s, 8, &e1, &un, DMSH_VK_SSBO_ALIGN, 64, rd, NULL, r, 32, NULL, why, sizeof why) == VKA_WALK_REFUSE, "NVN stage 8 refused");
+}
+
+// ---------- Push constants, all their blocks (dm/gfx/push_blocks.h) ----------
+// The API word is the block index: graphics blocks 0..5 and compute 0..1 of DMSH_PUSH_SIZE, a record's offset the whole c[24] space's, the driver segment
+// the whole space, and a storage buffer address the game pushed read back at SBUF_UBO reg 21 (its offset already holds the block)
+static void test_push(void) {
+    uint32_t t = 0;
+    CHECK(DM_PUSH_SIZE_GFX == 0x600 && DM_PUSH_SIZE_CS == 0x200 && DM_PUSH_SBUF_UBO_REG == 21, "push sizes and reg: %#x %#x %d", DM_PUSH_SIZE_GFX, DM_PUSH_SIZE_CS, DM_PUSH_SBUF_UBO_REG);
+    CHECK(dm_push_decode(0, 0, 0x10, 0x20, &t) && t == 0x10, "graphics block 0: %#x", t);
+    CHECK(dm_push_decode(0, 1, 0, 0x100, &t) && t == 0x100, "graphics block 1 whole: %#x", t);
+    CHECK(dm_push_decode(0, 5, 0xf8, 8, &t) && t == 0x5f8, "graphics block 5 to its end: %#x", t);
+    CHECK(dm_push_decode(1, 1, 0x40, 0x40, &t) && t == 0x140, "compute block 1: %#x", t);
+    CHECK(!dm_push_decode(0, 6, 0, 8, &t) && !dm_push_decode(1, 2, 0, 8, &t), "a word past the kind's blocks");
+    CHECK(!dm_push_decode(0, 0, 0x100, 0, &t) && !dm_push_decode(0, 1, 0xf8, 16, &t) && !dm_push_decode(1, 0, 0, 0x101, &t), "an offset outside a block, a straddle, more than a block");
+    CHECK(!dm_push_decode(0, ~0ull, 0, 8, &t) && !dm_push_decode(0, 0, ~0ull, 8, &t) && !dm_push_decode(0, 0, 0, ~0ull, &t), "words, offsets and sizes that would wrap");
+    CHECK(dm_push_replay_ok(0, 0x5f8, 8) && !dm_push_replay_ok(0, 0x5f8, 9) && !dm_push_replay_ok(0, 0x600, 1), "graphics replay bounds");
+    CHECK(dm_push_replay_ok(1, 0x1f8, 8) && !dm_push_replay_ok(1, 0x200, 8) && !dm_push_replay_ok(1, 0xfffffff8u, 16), "compute replay bounds, without wrapping");
+
+    static vka_bstate s; memset(&s, 0, sizeof s);
+    for (int b = 0; b < DM_PUSH_BLOCKS_GFX; b++) s.push[0][b * DMSH_PUSH_SIZE] = (uint8_t)(0xa0 + b);
+    s.push[1][0] = 0xc0; s.push[1][DMSH_PUSH_SIZE] = 0xc1;
+    static uint8_t d[DMSH_DRV_SIZE];
+    memset(d, 0xee, sizeof d); vka_drv_fill(&s, 1, DMSH_PUSH_BANK, 0, d);
+    int blocks = 1; for (int b = 0; b < DM_PUSH_BLOCKS_GFX; b++) blocks &= d[b * DMSH_PUSH_SIZE] == 0xa0 + b;
+    CHECK(blocks && vka_drv_size(DMSH_PUSH_BANK) == DM_PUSH_SIZE_GFX, "the graphics push segment holds every block, not block 0 written over");
+    memset(d, 0xee, sizeof d); vka_drv_fill(&s, 5, DMSH_PUSH_BANK, 0, d);
+    int tail = 1; for (int i = DM_PUSH_SIZE_CS; i < DM_PUSH_SIZE_GFX; i++) tail &= d[i] == 0;
+    CHECK(d[0] == 0xc0 && d[DMSH_PUSH_SIZE] == 0xc1 && tail, "the compute push segment: its two blocks, zeros past them");
+
+    // Addresses the game pushed, by block; one off the storage alignment (rounded down as an ordinary SBUF_UBO is), a zero, and offsets outside each kind
+    uint64_t a;
+    a = 0x40000; memcpy(s.push[0] + 0x510, &a, 8);
+    a = 0x41030; memcpy(s.push[0] + 0x100, &a, 8);
+    a = 0x42000; memcpy(s.push[0] + 0x5f8, &a, 8);
+    a = 0x43000; memcpy(s.push[1] + 0x108, &a, 8);
+    a = 0x44000; memcpy(s.push[1] + 0x1f8, &a, 8);
+    a = 0x45000; memcpy(s.push[0] + 0x200, &a, 8);   // a graphics block a compute record must never read
+    dm_push_reg21_stats before, after; dm_push_reg21_stats_get(&before);
+    dmsh_vk_bind gb[] = {
+        {.kind = DMSH_VK_KIND_SBUF_UBO, .desc = 7, .binding = 256, .count = 1, .reg = DM_PUSH_SBUF_UBO_REG, .off = 0x510},
+        {.kind = DMSH_VK_KIND_SBUF_UBO, .desc = 7, .binding = 257, .count = 1, .reg = DM_PUSH_SBUF_UBO_REG, .off = 0x100},
+        {.kind = DMSH_VK_KIND_SBUF_UBO, .desc = 7, .binding = 258, .count = 1, .reg = DM_PUSH_SBUF_UBO_REG, .off = 0x20},
+        {.kind = DMSH_VK_KIND_SBUF_UBO, .desc = 7, .binding = 259, .count = 1, .reg = DM_PUSH_SBUF_UBO_REG, .off = 0x5fc},
+        {.kind = DMSH_VK_KIND_SBUF_UBO, .desc = 7, .binding = 260, .count = 1, .reg = DM_PUSH_SBUF_UBO_REG, .off = 0x5f8},
+        {.kind = DMSH_VK_KIND_SBUF_UBO, .desc = 7, .binding = 261, .count = 1, .reg = DM_PUSH_SBUF_UBO_REG, .off = 0x510, .flags = DMSH_VK_BF_NOSLOT},
+    };
+    dmsh_vk_entry ge = {.stage = DMSH_VK_STAGE_FS, .bind_count = sizeof gb / sizeof *gb};
+    vka_res r[16]; char why[200] = "";
+    int n = vka_walk(&s, 1, &ge, gb, DMSH_VK_SSBO_ALIGN, 64, rd, NULL, r, 16, NULL, why, sizeof why);
+    CHECK(n == 6, "reg21 graphics walk: %d (%s)", n, why);
+    if (n == 6) {
+        CHECK(r[0].what == VKA_R_BUF && r[0].addr == 0x40000 && r[0].size == 0, "a pushed address in graphics block 5: %#llx +%llu", (unsigned long long)r[0].addr, (unsigned long long)r[0].size);
+        CHECK(r[1].what == VKA_R_BUF && r[1].addr == 0x41000 && r[1].size == 0, "a pushed address off the alignment, rounded down as an ordinary one: %#llx", (unsigned long long)r[1].addr);
+        CHECK(r[2].what == VKA_R_NULL && r[3].what == VKA_R_NULL, "a zero pushed word and an offset past the graphics space bind nothing");
+        CHECK(r[4].what == VKA_R_BUF && r[4].addr == 0x42000, "the graphics space's last word");
+        CHECK(r[5].what == VKA_R_NULL, "reg 21 with no slot decoded binds nothing");
+    }
+    dmsh_vk_bind cb[] = {
+        {.kind = DMSH_VK_KIND_SBUF_UBO, .desc = 7, .binding = 0, .count = 1, .reg = DM_PUSH_SBUF_UBO_REG, .off = 0x108},
+        {.kind = DMSH_VK_KIND_SBUF_UBO, .desc = 7, .binding = 1, .count = 1, .reg = DM_PUSH_SBUF_UBO_REG, .off = 0x200},
+        {.kind = DMSH_VK_KIND_SBUF_UBO, .desc = 7, .binding = 2, .count = 1, .reg = DM_PUSH_SBUF_UBO_REG, .off = 0x1f8},
+    };
+    dmsh_vk_entry ce = {.stage = DMSH_VK_STAGE_CS, .bind_count = sizeof cb / sizeof *cb};
+    n = vka_walk(&s, 5, &ce, cb, DMSH_VK_SSBO_ALIGN, 64, rd, NULL, r, 16, NULL, why, sizeof why);
+    CHECK(n == 3 && r[0].what == VKA_R_BUF && r[0].addr == 0x43000 && r[1].what == VKA_R_NULL && r[2].what == VKA_R_BUF && r[2].addr == 0x44000,
+          "reg21 compute: block 1, a graphics-only block refused, the last word: %d %#llx %d %#llx (%s)", n, (unsigned long long)r[0].addr, r[1].what, (unsigned long long)r[2].addr, why);
+    dm_push_reg21_stats_get(&after);
+    CHECK(after.seen[0] - before.seen[0] == 5 && after.nonzero[0] - before.nonzero[0] == 3 && after.zero[0] - before.zero[0] == 1 && after.oob[0] - before.oob[0] == 1
+          && after.seen[1] - before.seen[1] == 3 && after.nonzero[1] - before.nonzero[1] == 2 && after.zero[1] - before.zero[1] == 0 && after.oob[1] - before.oob[1] == 1,
+          "the reg21 proof counters by kind");
+    CHECK(VKA_BF_ATOMIC64 == 32 && !(VKA_BF_ATOMIC64 & (DMSH_VK_BF_RW | DMSH_VK_BF_ATOMIC | DMSH_VK_BF_FETCH1D | DMSH_VK_BF_NOSLOT | DMSH_VK_BF_SAMP_RAW | VKA_IMAGE_UNIFORM_INDEX)),
+          "the atomic64 binding bit is 32 and free");
 }
 
 // ---------- The real library ----------
@@ -579,6 +651,7 @@ int main(void) {
     test_compat();
     test_gml();
     test_walk();
+    test_push();
     test_later_pool();
     test_real();
     if (g_fail) { printf("t_android_shlib: %d failures\n", g_fail); return 1; }
