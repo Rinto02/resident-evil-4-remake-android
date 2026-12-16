@@ -11,7 +11,7 @@ import java.util.Map;
 
 /**
  * The clean generated profile [re4-clean-v1] on the JVM, synthetic files only: the appended NX_PROFILES field, version-only dump acceptance and
- * refusals, NPDM facts, the private profile's byte identity, atomic table install, manifest, stale-chain refusal and diagnostic shader counts.
+ * refusals, NPDM facts, the private profile's byte identity, atomic table install, format 2 manifest, format 1 migration, split-version staleness with the tables kept, prev/ tables and diagnostic shader counts.
  * Run by dm/tools/tests/test_android_generated_profile.py. No game files, keys or shipped shader tables.
  */
 public final class GeneratedProfileJvmTest {
@@ -111,8 +111,9 @@ public final class GeneratedProfileJvmTest {
         check(hash.equals(GeneratedProfile.mainHash(found.buildIds.get("main").substring(0, 32))), "dump and pack main IDs key one profile");
         File files = new File(scratch, "files");
         File root = GeneratedProfile.root(files, TITLE, 131072, hash);
-        String chain = "tools=synthetic;dmsh=a;vk=b;xlate=c";
-        check(!GeneratedProfile.ensurePublic(root, TITLE, 131072, hash, chain, publicTsv), "fresh public profile is not stale");
+        String chain = GeneratedProfile.chain("a", "b", "c");
+        check(chain.equals("dmsh=a;vk=b;xlate=c"), "chain information only, no tools digest");
+        check(!GeneratedProfile.ensurePublic(root, TITLE, 131072, hash, publicTsv), "fresh public profile is not stale");
         check(Arrays.equals(Files.readAllBytes(new File(GeneratedProfile.dir(root, TITLE), "game.tsv").toPath()), publicBytes), "public game.tsv byte-for-byte");
         Map<String, String> ids = new LinkedHashMap<>(found.buildIds);
         GeneratedProfile.recordIdentity(root, ids);
@@ -123,16 +124,44 @@ public final class GeneratedProfileJvmTest {
         File log = new File(scratch, "split.log");
         Files.writeString(log.toPath(), "== synthetic split\nok\n", StandardCharsets.UTF_8);
         check(GeneratedProfile.install(root, TITLE, 131072, hash, chain, publicTsv, split, log) == 2, "measured shader count");
-        check(GeneratedProfile.current(root, TITLE, 131072, hash, chain, publicTsv), "manifest current");
+        check(GeneratedProfile.current(root, TITLE, 131072, hash, publicTsv), "manifest current");
         check(GeneratedProfile.shaderCount(root) == 2, "manifest count");
-        check(root.equals(GeneratedProfile.findCurrent(files, TITLE, chain, publicTsv)), "one current layer profile");
+        check(root.equals(GeneratedProfile.findCurrent(files, TITLE, publicTsv)), "one current layer profile");
+        String manifest = Files.readString(new File(root, "manifest.tsv").toPath(), StandardCharsets.UTF_8);
+        check(manifest.contains("format\t2\n") && manifest.contains("split_version\t" + GeneratedProfile.SPLIT_VERSION + "\n")
+                && manifest.contains("chain_info\tdmsh=a;vk=b;xlate=c\n") && !manifest.contains("tools="), "format 2 identity, chain information only");
+        check(!GeneratedProfile.ensurePublic(root, TITLE, 131072, hash, publicTsv), "a tools change alone is not stale: no chain in the identity");
 
         Files.writeString(new File(GeneratedProfile.dir(root, TITLE), "shader_facts.tsv").toPath(), "tampered\n", StandardCharsets.UTF_8);
-        check(!GeneratedProfile.current(root, TITLE, 131072, hash, chain, publicTsv), "table tamper refused");
+        check(!GeneratedProfile.current(root, TITLE, 131072, hash, publicTsv), "table tamper refused");
+        check(GeneratedProfile.ensurePublic(root, TITLE, 131072, hash, publicTsv)
+                && new File(GeneratedProfile.dir(root, TITLE), "shader_map.tsv").isFile(), "damaged tables kept, not dropped, a split owed");
         GeneratedProfile.install(root, TITLE, 131072, hash, chain, publicTsv, split, log);
-        check(GeneratedProfile.ensurePublic(root, TITLE, 131072, hash, chain + ";changed", publicTsv), "stale chain dropped");
-        check(!GeneratedProfile.current(root, TITLE, 131072, hash, chain, publicTsv)
-                && !new File(GeneratedProfile.dir(root, TITLE), "shader_map.tsv").exists(), "stale tables not reused");
+
+        // A format 1 manifest as the first diagnostic wrote it (the tools digest was identity): migrated in place when its hashes verify,
+        // stamped split version 1, tables kept and refused as stale until the split runs again
+        String v2 = Files.readString(new File(root, "manifest.tsv").toPath(), StandardCharsets.UTF_8);
+        String v1 = v2.replace("format\t2\n", "format\t1\n").replaceAll("split_version\t\\d+\n", "")
+                .replace("chain_info\tdmsh=a;vk=b;xlate=c\n", "chain\ttools=synthetic-digest;dmsh=a;vk=b;xlate=c\n");
+        Files.writeString(new File(root, "manifest.tsv").toPath(), v1, StandardCharsets.UTF_8);
+        check(GeneratedProfile.ensurePublic(root, TITLE, 131072, hash, publicTsv), "format 1 tables are stale, a split is owed");
+        String migrated = Files.readString(new File(root, "manifest.tsv").toPath(), StandardCharsets.UTF_8);
+        check(migrated.contains("format\t2\n") && migrated.contains("split_version\t1\n")
+                && migrated.contains("chain_info\tdmsh=a;vk=b;xlate=c\n") && !migrated.contains("tools="), "format 1 migrated, tools digest gone");
+        check(!GeneratedProfile.current(root, TITLE, 131072, hash, publicTsv)
+                && new File(GeneratedProfile.dir(root, TITLE), "shader_map.tsv").isFile()
+                && GeneratedProfile.findCurrent(files, TITLE, publicTsv) == null, "stale split refused by the layer, tables kept");
+
+        Files.writeString(new File(split, "shader_facts.tsv").toPath(), "# synthetic changed facts\n", StandardCharsets.UTF_8);
+        GeneratedProfile.install(root, TITLE, 131072, hash, GeneratedProfile.chain("d", "e", "f"), publicTsv, split, log);
+        check(GeneratedProfile.current(root, TITLE, 131072, hash, publicTsv), "the new split is current under another chain");
+        File prev = GeneratedProfile.prevTables(root);
+        check(prev != null && Files.readString(new File(prev, "shader_facts.tsv").toPath(), StandardCharsets.UTF_8).equals("# synthetic shader_facts.tsv\n")
+                && new File(prev, "shader_pairs.tsv").isFile() && new File(prev, "pso_pairs.tsv").isFile(), "previous facts and pairs kept under prev/");
+        Files.writeString(new File(split, "shader_facts.tsv").toPath(), "# synthetic third facts\n", StandardCharsets.UTF_8);
+        GeneratedProfile.install(root, TITLE, 131072, hash, chain, publicTsv, split, log);
+        check(Files.readString(new File(prev, "shader_facts.tsv").toPath(), StandardCharsets.UTF_8).equals("# synthetic shader_facts.tsv\n"),
+                "a second split of the current version keeps the older prev/");
 
         Files.writeString(log.toPath(), "== synthetic split\nunreadable: synthetic.bin: synthetic reason\n", StandardCharsets.UTF_8);
         check(throwsIo(() -> GeneratedProfile.install(root, TITLE, 131072, hash, chain, publicTsv, split, log)), "unreadable split refused");

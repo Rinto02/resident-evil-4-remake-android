@@ -694,7 +694,7 @@ public final class PackService extends Service {
     /** The open descriptors of the .nup files used where they are, by stand-in path: opened once per process, kept for its life (the tools duplicate them) */
     private static final java.util.Map<String, android.os.ParcelFileDescriptor> nupFds = new java.util.HashMap<>();
 
-    /** One generated profile in hand [re4-clean-v1]: its private root, the APK's public game.tsv, the tool chain and whether stale tables were dropped */
+    /** One generated profile in hand [re4-clean-v1]: its private root, the APK's public game.tsv, the tool chain and whether its tables are stale */
     private static final class Generated {
         final File root, publicTsv;
         final String chain, mainHash;
@@ -702,14 +702,14 @@ public final class PackService extends Service {
         Generated(File root, File publicTsv, String chain, String mainHash, boolean stale) {
             this.root = root; this.publicTsv = publicTsv; this.chain = chain; this.mainHash = mainHash; this.stale = stale;
         }
-        boolean current(Job j) { return GeneratedProfile.current(root, j.titleId(), j.version(), mainHash, chain, publicTsv); }
+        boolean current(Job j) { return GeneratedProfile.current(root, j.titleId(), j.version(), mainHash, publicTsv); }
     }
 
     private static String hexOrUnknown(long v) { return v < 0 ? "unknown" : "0x" + Long.toHexString(v); }
 
     /**
      * The job's private generated profile, made ready for a tool run, null for an ordinary job or the simulated engine (which has no repository).
-     * The public game.tsv goes in byte for byte; tables of another chain or public profile are dropped, never reused silently
+     * The public game.tsv goes in byte for byte; tables of an older split version or another public profile stay in place, refused by current() until the split runs again
      */
     private Generated generated(Job j) throws IOException {
         if (!j.generated() || engine.simulated()) return null;
@@ -725,9 +725,9 @@ public final class PackService extends Service {
         }
         File repo = PackNative.repo(), pub = new File(repo, "dm/games/" + j.titleId() + "/game.tsv");
         if (!pub.isFile()) throw new IOException(GeneratedProfile.MARKER + " the app's tools have no public profile " + pub);
-        String chain = GeneratedProfile.chain(repo, BuildConfig.NX_DMSH_CHAIN, BuildConfig.NX_DMSH_VK_CHAIN, BuildConfig.NX_XLATE_SOURCE);
+        String chain = GeneratedProfile.chain(BuildConfig.NX_DMSH_CHAIN, BuildConfig.NX_DMSH_VK_CHAIN, BuildConfig.NX_XLATE_SOURCE);   // information only, never table identity
         File root = GeneratedProfile.root(getFilesDir(), j.titleId(), j.version(), j.generatedMainHash());
-        boolean stale = GeneratedProfile.ensurePublic(root, j.titleId(), j.version(), j.generatedMainHash(), chain, pub);
+        boolean stale = GeneratedProfile.ensurePublic(root, j.titleId(), j.version(), j.generatedMainHash(), pub);
         if (recovered != null) GeneratedProfile.recordIdentity(root, recovered.buildIds);
         if (j.diagnosticShaders()[1] <= 0) {
             long[] d = GeneratedProfile.diagnostic(root);
@@ -777,7 +777,7 @@ public final class PackService extends Service {
         } catch (IOException e) {
             return e.getMessage();
         }
-        if (gen != null && gen.stale) stepLog(j, GeneratedProfile.MARKER + " stale generated shader tables dropped (the tool chain or public profile changed): a full split is owed");
+        if (gen != null && gen.stale) stepLog(j, GeneratedProfile.MARKER + " generated shader tables are not current (an older split version, another public profile, or damaged) and are kept, not dropped: a split is owed, then the shader repair");
         File od = j.dir(), dump = j.dump(), pack = j.pack();
         String v = String.valueOf(j.version());
         // The update's RomFS and main: folders of the dump, or (a .nup) <file>.nup:update/<version>/romfs and …/exefs/main (base/… for version 0), which the
@@ -871,8 +871,8 @@ public final class PackService extends Service {
             case "pack": {
                 // the code and the library it takes may have gone since their steps were recorded done (the pack folder went with an uninstalled app, BananaNative
                 // issue #3): those steps run again first, instead of pack_android.py --keep-code stopping at a missing module
-                if (gen != null && !gen.current(j)) {   // never pack against the table-less public profile, or tables of another chain
-                    stepLog(j, GeneratedProfile.MARKER + " the private generated profile is not current: splitting and building the shaders again before the pack");
+                if (gen != null && !gen.current(j)) {   // never pack against the table-less public profile, or tables of an older split version
+                    stepLog(j, GeneratedProfile.MARKER + " the private generated profile is not current: splitting and repairing the shaders again before the pack");
                     Outputs.delete(split);
                     j.stepState("split", "pending");
                     j.stepState("shaders", "pending");
@@ -974,6 +974,29 @@ public final class PackService extends Service {
             if (eq > 0 && !l.startsWith("#")) { PackEngine.setenv(l.substring(0, eq).trim(), l.substring(eq + 1).trim()); Files.write(log.toPath(), ("[env.txt] " + l.trim() + "\n").getBytes(StandardCharsets.UTF_8), java.nio.file.StandardOpenOption.APPEND); }
         }
         generatedEnv(gen);   // env.txt may tune workers, never move a generated job off its private profile or turn its diagnostic into a silent whole-library claim
+        // The shader repair [re4-repair-v1] (vk_android_build.py DMSH_VK_REPAIR_LIB): a generated job whose pack already holds a whole library of
+        // this ABI reuses its entries and translates only the failed, changed and paired shaders, never the whole set again. Only a fresh
+        // install (no library in the pack) builds the full set; a library of another ABI is refused here rather than silently rebuilt whole.
+        // Both variables are set or cleared for every step, after generatedEnv and env.txt, so no other step or job inherits them
+        PackEngine.setenv("DMSH_VK_REPAIR_LIB", "");
+        PackEngine.setenv("DMSH_VK_PREV_TABLES", "");
+        if (gen != null && s.equals("shaders")) {
+            j.generatedShaderCount(GeneratedProfile.shaderCount(gen.root));
+            File base = ShaderLibs.hostLibrary(pack, j.titleId(), BuildConfig.NX_DMSH_VK_CHAIN, BuildConfig.NX_DMSH_VK_ABI, BuildConfig.NX_DMSH_VK_ABI_COMPAT);
+            ShaderLibs.Header head = base == null ? null : ShaderLibs.header(base);
+            if (base == null || head == null) {
+                stepLog(j, "[re4-repair-v1] full shader build: the pack holds no whole shader library (a fresh install)");
+            } else if (!BuildConfig.NX_DMSH_VK_ABI.equals(head.abi)) {
+                return "[re4-repair-v1] the pack's shader library is of ABI " + (head.abi.isEmpty() ? "none" : head.abi) + ", this app's is "
+                        + BuildConfig.NX_DMSH_VK_ABI + ": refusing a silent full retranslation";
+            } else {
+                File prev = GeneratedProfile.prevTables(gen.root);
+                PackEngine.setenv("DMSH_VK_REPAIR_LIB", base.getPath());
+                PackEngine.setenv("DMSH_VK_PREV_TABLES", prev == null ? "" : prev.getPath());
+                stepLog(j, "[re4-repair-v1] repair, not a full build: base=" + base + " entries=" + head.entryCount + " abi=" + head.abi
+                        + " prev_tables=" + (prev == null ? "none" : prev.getPath()));
+            }
+        }
         if (gen != null) stepLog(j, GeneratedProfile.MARKER + " step=" + s + " DM_GAMES_DIR=" + gen.root + " DM_GAMES_FIRST=1 profile_tables="
                 + (gen.current(j) ? "current shader_count=" + GeneratedProfile.shaderCount(gen.root) : "none-yet") + " inputs=unknown");
         if (s.equals("shaders")) j.shadersMissing(0, 0);   // the step's own count (Tail), not an earlier run's

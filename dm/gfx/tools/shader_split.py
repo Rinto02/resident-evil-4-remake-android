@@ -4911,11 +4911,11 @@ def ue_shaders(d, label, decode=None):
 
 
 def mesh_prim_rejected(h):
-    """The per-primitive header output-map bytes mesh_facts does not know, as [[offset, value], ...] for the nonzero ones: the system values at 0x30..0x34, the low
-    nibble of 0x35 (its high nibble is position; the recorded value is that nibble alone), and 0x46..0x4f (the colours, the clip distances and what follows).
-    Empty when the header holds only position and the generic vectors (0x36..0x45). A refused program keeps this in its facts row ("mesh_prim_rejected"), so the
+    """The per-primitive header output-map bytes mesh_facts does not know, as [[offset, value], ...] for the nonzero ones: the system values at 0x30..0x34, bits 1..3
+    of 0x35 (bit 0 is the primitive id and its high nibble position; the recorded value is those bits alone), and 0x46..0x4f (the colours, the clip distances and what follows).
+    Empty when the header holds only the primitive id, position and the generic vectors (0x36..0x45). A refused program keeps this in its facts row ("mesh_prim_rejected"), so the
     shader build's census (vk_android_build.py diag_census_lines) can name the bits in aggregate instead of one warning a program that does not say which"""
-    vals = [(o, h[o] & 0xf if o == 0x35 else h[o]) for o in (*range(0x30, 0x36), *range(0x46, 0x50))]
+    vals = [(o, h[o] & 0xe if o == 0x35 else h[o]) for o in (*range(0x30, 0x36), *range(0x46, 0x50))]
     return [[o, v] for o, v in vals if v]
 
 def mesh_facts(key, st, ctl, code, keys, mesh_pairs):
@@ -4960,9 +4960,11 @@ def mesh_facts(key, st, ctl, code, keys, mesh_pairs):
     if second and len(code) < second + 0x50: return warn(f'control +0x64 {second:#x} is past its code area ({len(code):#x} bytes)')
     h = code[second:second + 0x50] if second else bytes(0x50)
     rejected = mesh_prim_rejected(h)
-    if rejected: return warn('its per-primitive header has outputs besides position and the generic vectors', {'mesh_prim_rejected': rejected})
-    prim = tuple(c for c in range(4) if h[0x35] >> (4 + c) & 1) + tuple(4 + i for i in range(128) if h[0x36 + i // 8] >> (i % 8) & 1)
-    if flats and next(iter(flats)) != prim: print(f'[RED] mesh program {key}: per-primitive values {list(prim)} (second header) are not the flat inputs {list(next(iter(flats)))} of its pixel shaders {pairs}', flush=True)
+    if rejected: return warn('its per-primitive header has outputs besides the primitive id, position and the generic vectors', {'mesh_prim_rejected': rejected})
+    # code 141 the primitive id (byte 0x35 bit 0, the system value before position in attribute order, so its plane is first; after the clip
+    # distances' 133..140, MeshShaderInfo.cs PrimitiveIdPlane). The flat check is of the generic vectors alone: no pixel input map holds it
+    prim = (141,) * (h[0x35] & 1) + tuple(c for c in range(4) if h[0x35] >> (4 + c) & 1) + tuple(4 + i for i in range(128) if h[0x36 + i // 8] >> (i % 8) & 1)
+    if flats and next(iter(flats)) != tuple(c for c in prim if 4 <= c < 132): print(f'[RED] mesh program {key}: per-primitive values {list(prim)} (second header) are not the flat inputs {list(next(iter(flats)))} of its pixel shaders {pairs}', flush=True)
     if prim: layout += [-1, *prim]
     # -2: generic vectors the pixel shaders read that the mesh writes neither per vertex nor per primitive, given as (0, 0, 0, 1) like a vertex shader's padded outputs
     have = {(c - 4) // 4 for c in planes + list(prim) if 4 <= c < 132}

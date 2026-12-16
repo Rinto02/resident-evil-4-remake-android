@@ -734,7 +734,9 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             // atomics ("MSL currently does not support 64-bit atomics"), so it is written as two 32-bit atomics of the same operation on the same texel pointer, low word
             // first; dmsh_atomic.wide_atomics turns that pair into one texture2d<ulong>::atomic_max / atomic_min on the RG32Uint texture and fails the shader on any other
             // access of the image. The pair is only ever a marker: it never runs as two 32-bit atomics. After uncraftablexd's PR #1801
-            bool wide = bounded && texOp.Format == TextureFormat.R32G32Uint;
+            bool wideMetal = bounded && texOp.Format == TextureFormat.R32G32Uint;
+            bool wideVulkan = bounded && texOp.Format == TextureFormat.R64Uint && context.HostCapabilities.VulkanImageAtomicInt64;   // one native u64 atomic below, no marker
+            bool wide = wideMetal || wideVulkan;
             if (wide && (!texOp.Flags.HasFlag(TextureFlags.AtomicDiscardResult) ||
                 ((texOp.Flags & TextureFlags.AtomicMask) != TextureFlags.Minimum && (texOp.Flags & TextureFlags.AtomicMask) != TextureFlags.Maximum) ||
                 texOp.Type == SamplerType.TextureBuffer))
@@ -749,8 +751,9 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 throw new NotSupportedException("Metal image atomics support non-indexed 32-bit buffer/2D/2D-array/3D images only.");
             }
 
-            SpvInstruction resultType = context.GetType(componentType);
-            SpvInstruction imagePointerType = context.TypePointer(StorageClass.Image, resultType);
+            SpvInstruction resultType = context.GetType(componentType);   // the IR's word, U32 for the wide form too (its result is discarded)
+            SpvInstruction u64Type = wideVulkan ? context.TypeInt(64, 0) : null;
+            SpvInstruction imagePointerType = context.TypePointer(StorageClass.Image, wideVulkan ? u64Type : resultType);
 
             if (declaration.IsIndexed)
             {
@@ -821,7 +824,13 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             SpvInstruction one = context.Constant(context.TypeU32(), 1);
             SpvInstruction zero = context.Constant(context.TypeU32(), 0);
 
-            SpvInstruction result = (texOp.Flags & TextureFlags.AtomicMask) switch
+            SpvInstruction result = wideVulkan
+                ? (texOp.Flags & TextureFlags.AtomicMask) == TextureFlags.Minimum
+                    ? context.AtomicUMin(u64Type, pointer, one, zero, context.BitwiseOr(u64Type, context.UConvert(u64Type, value),
+                        context.ShiftLeftLogical(u64Type, context.UConvert(u64Type, valueHigh), context.Constant(context.TypeU32(), 32))))
+                    : context.AtomicUMax(u64Type, pointer, one, zero, context.BitwiseOr(u64Type, context.UConvert(u64Type, value),
+                        context.ShiftLeftLogical(u64Type, context.UConvert(u64Type, valueHigh), context.Constant(context.TypeU32(), 32))))
+                : (texOp.Flags & TextureFlags.AtomicMask) switch
             {
                 TextureFlags.Add => context.AtomicIAdd(resultType, pointer, one, zero, value),
                 TextureFlags.Minimum => componentType == AggregateType.S32
@@ -840,7 +849,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 _ => context.AtomicIAdd(resultType, pointer, one, zero, value),
             };
 
-            if (wide)
+            if (wideMetal)   // the marker pair; the Vulkan form above is the one u64 atomic, its result discarded for the U32 zero below
             {
                 result = (texOp.Flags & TextureFlags.AtomicMask) == TextureFlags.Minimum
                     ? context.AtomicUMin(resultType, pointer, one, zero, valueHigh)

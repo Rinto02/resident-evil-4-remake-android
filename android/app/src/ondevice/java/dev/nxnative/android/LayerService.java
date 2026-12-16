@@ -185,6 +185,8 @@ public final class LayerService extends Service {
     private static void profileEnv(File generatedRoot) {
         PackEngine.setenv("DM_GAMES_DIR", generatedRoot == null ? "" : generatedRoot.getPath());
         PackEngine.setenv("DM_GAMES_FIRST", generatedRoot == null ? "" : "1");
+        PackEngine.setenv("DMSH_VK_REPAIR_LIB", "");   // the repair is Prepare's shaders step alone (PackService); a layer build never inherits it
+        PackEngine.setenv("DMSH_VK_PREV_TABLES", "");
     }
 
     /**
@@ -196,7 +198,6 @@ public final class LayerService extends Service {
         Profile prof = Profile.of(game);
         if (prof == null || !prof.generated()) return null;
         File repo = PackNative.repo(), pub = new File(repo, "dm/games/" + game + "/game.tsv");
-        String chain = GeneratedProfile.chain(repo, BuildConfig.NX_DMSH_CHAIN, BuildConfig.NX_DMSH_VK_CHAIN, BuildConfig.NX_XLATE_SOURCE);
         File root = null;
         File shaders = layerRoot == null ? null : layerRoot.getParentFile();
         if (shaders != null && "layer".equals(layerRoot.getName()) && "shaders".equals(shaders.getName()) && shaders.getParentFile() != null) {
@@ -207,14 +208,14 @@ public final class LayerService extends Service {
                 if (game.equals(pack.titleId) && prof.generatedVersion(version) && main != null) {
                     String hash = GeneratedProfile.mainHash(main);
                     File candidate = GeneratedProfile.root(getFilesDir(), game, version, hash);
-                    GeneratedProfile.ensurePublic(candidate, game, version, hash, chain, pub);
-                    if (GeneratedProfile.current(candidate, game, version, hash, chain, pub)) root = candidate;
+                    GeneratedProfile.ensurePublic(candidate, game, version, hash, pub);   // stale split tables stay in place; current() below refuses them
+                    if (GeneratedProfile.current(candidate, game, version, hash, pub)) root = candidate;
                 }
             } catch (java.io.IOException | RuntimeException e) {
                 Log.w(TAG, GeneratedProfile.MARKER + " " + what + ": the pack does not name a current generated profile: " + e.getMessage());
             }
         }
-        if (root == null && pub.isFile()) root = GeneratedProfile.findCurrent(getFilesDir(), game, chain, pub);
+        if (root == null && pub.isFile()) root = GeneratedProfile.findCurrent(getFilesDir(), game, pub);
         if (root == null) throw new java.io.IOException(GeneratedProfile.MARKER + " " + what + " refused: no current private generated profile for " + game + " (Prepare the game again)");
         Log.i(TAG, GeneratedProfile.MARKER + " " + what + ": DM_GAMES_DIR=" + root + " DM_GAMES_FIRST=1 shader_count=" + GeneratedProfile.shaderCount(root));
         return root;

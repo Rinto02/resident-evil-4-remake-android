@@ -61,15 +61,21 @@ class MeshMask(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             return self.ns['mesh_facts']('0' * 16, 'ms', bytes(ctl), bytes(code) + bytes(second), {}, set())
 
-    def test_rejected_bytes_and_low_nibble(self):
+    def test_rejected_bytes_and_bits_1_to_3(self):
         h = bytearray(0x50); h[0x30], h[0x35], h[0x36], h[0x46], h[0x4f] = 1, 0xf5, 0xff, 3, 0x80
-        self.assertEqual(self.ns['mesh_prim_rejected'](bytes(h)), [[0x30, 1], [0x35, 5], [0x46, 3], [0x4f, 0x80]])
+        self.assertEqual(self.ns['mesh_prim_rejected'](bytes(h)), [[0x30, 1], [0x35, 4], [0x46, 3], [0x4f, 0x80]])   # bit 0 is the primitive id, known
 
     def test_refused_program_keeps_the_mask_and_no_layout(self):
         h = bytearray(0x50); h[0x35], h[0x46], h[0x48] = 0xf5, 3, 1
         f = self.facts(h)
         self.assertNotIn('mesh', f)
-        self.assertEqual(f['mesh_prim_rejected'], [[0x35, 5], [0x46, 3], [0x48, 1]])
+        self.assertEqual(f['mesh_prim_rejected'], [[0x35, 4], [0x46, 3], [0x48, 1]])
+
+    def test_primitive_id_plane_is_first(self):
+        h = bytearray(0x50); h[0x35], h[0x36] = 1, 0x0f   # the primitive id, then one generic vector
+        self.assertEqual(self.facts(h)['mesh'], [64, 32, 0, 0, 1, 2, 3, -1, 141, 4, 5, 6, 7])
+        h = bytearray(0x50); h[0x35] = 1   # the primitive id alone: no generic location
+        self.assertEqual(self.facts(h)['mesh'], [64, 32, 0, 0, 1, 2, 3, -1, 141])
 
     def test_clean_program_is_unchanged(self):
         h = bytearray(0x50); h[0x36] = 0x0f   # one generic vector per primitive
@@ -111,7 +117,7 @@ class Census(unittest.TestCase):
         ] + [(f'{i:016x}', 'translation failed', f'synthetic reason {i}', None) for i in range(3, 15)]   # past any top ten
         self.stage_of = {'a' * 16: 'ps', 'b' * 16: 'ps', 'c' * 16: 'ps', 'd' * 16: 'vs', 'e' * 16: 'ps', 'f' * 16: 'cs',
                          '1' * 16: 'cs', '2' * 16: 'ms', **{f'{i:016x}': 'vs' for i in range(3, 15)}}
-        self.facts = {'2' * 16: {'mesh_prim_rejected': [[0x35, 5], [0x46, 3]]},
+        self.facts = {'2' * 16: {'mesh_prim_rejected': [[0x35, 4], [0x46, 3]]},
                       '9' * 16: {'mesh_prim_rejected': [[0x30, 1]]}}   # not built here: not counted
         self.lines = self.ns['diag_census_lines'](self.results, self.stage_of, self.facts, 1, 2, 8)
         self.text = '\n'.join(self.lines)
@@ -145,9 +151,9 @@ class Census(unittest.TestCase):
         self.assertIn('OpImageTexelPointer validation failures (declared format/scalar): cs Rg32ui/32bit pointers=2 shaders=1', self.text)
         self.assertIn('without a declared format in the error: cs=1', self.text)
         self.assertIn('mesh per-primitive rejected bits: 1 programs, 1 distinct masks', self.text)
-        self.assertIn('mesh rejected bytes: 0x35=0x05 in 1, 0x46=0x03 in 1', self.text)
-        self.assertIn('0x35.b0 in 1', self.text)
-        self.assertIn('mesh rejected mask x1: 0x35=0x05 0x46=0x03', self.text)
+        self.assertIn('mesh rejected bytes: 0x35=0x04 in 1, 0x46=0x03 in 1', self.text)
+        self.assertIn('0x35.b2 in 1', self.text)
+        self.assertIn('mesh rejected mask x1: 0x35=0x04 0x46=0x03', self.text)
         self.assertNotIn('0x30', self.text)
 
 
@@ -165,6 +171,36 @@ class TexelFacts(unittest.TestCase):
         words += ins(spv.OP_IMAGE_TEXEL_POINTER, 6, 12, 10, 8, 9)
         self.assertEqual(census_ns()['image_texel_facts'](struct.pack(f'<{len(words)}I', *words)), ' [texel Rg32ui/32 x2]')
         self.assertEqual(census_ns()['image_texel_facts'](b'not spir-v'), '')
+
+
+class BindingDiagnosis(unittest.TestCase):
+    def test_aggregate_only(self):
+        ns = take('vk_android_build.py', ('binding_diagnosis',),
+                  {'collections': collections, 'abi': abi, 'spv': spv,
+                   'KIND': {abi.KIND_CBUF: 'CBUF', abi.KIND_TEX_UBO: 'TEX_UBO', abi.KIND_TEX_POOL: 'TEX_POOL'}})
+        binds = [{'name': 'synthetic-secret-name', 'kind': abi.KIND_CBUF, 'desc': spv.VK_UNIFORM_BUFFER, 'count': 1, 'dim': None, 'reg': 3, 'off': 0x1234}]
+        binds += [{'name': f'synthetic-{i}', 'kind': abi.KIND_TEX_UBO, 'desc': spv.VK_COMBINED, 'count': 1,
+                   'dim': {'dim': 1, 'array': i == 0, 'ms': False, 'depth': False}, 'reg': i, 'off': 0x40 * i} for i in range(65)]
+        binds.append({'name': 'pool', 'kind': abi.KIND_TEX_POOL, 'desc': spv.VK_SAMPLED_IMAGE, 'count': 8192, 'dim': {'dim': 1}})
+        text = ns['binding_diagnosis'](binds, {'candidates': 65, 'tried': 4, 'moved': 1, 'refused': collections.Counter({'used-otherwise': 3})}, 64)
+        self.assertIn('total=66 overage=2 pool=1', text)
+        self.assertIn('kind=CBUF:1,TEX_UBO:65', text)
+        self.assertIn('desc=combined:65,uniform-buffer:1', text)
+        self.assertIn('dim=1:64,1+array:1,none:1', text)
+        self.assertIn('tex_ubo candidates=65 tried=4 moved=1 refused=used-otherwise:3', text)
+        self.assertNotIn('synthetic', text); self.assertNotIn('4660', text)
+
+    def test_reflection_keeps_the_image_format(self):
+        def ins(op, *words): return [(1 + len(words)) << 16 | op, *words]
+        words = [spv.MAGIC, 0x10300, 0, 16, 0]
+        words += ins(spv.OP_DECORATE, 5, spv.DEC_BINDING, 0)
+        words += ins(spv.OP_TYPE_INT, 2, 64, 0)
+        words += ins(spv.OP_TYPE_IMAGE, 3, 2, 1, 0, 0, 0, 2, 40)   # storage image, R64ui
+        words += ins(spv.OP_TYPE_POINTER, 4, 0, 3)
+        words += ins(spv.OP_VARIABLE, 4, 5, 0)
+        r = spv.Module(struct.pack(f'<{len(words)}I', *words)).resources()[0]
+        self.assertEqual(r['dim']['format'], 40)
+        self.assertEqual(spv.CAPS[5016], 'Int64ImageEXT')
 
 
 if __name__ == '__main__':

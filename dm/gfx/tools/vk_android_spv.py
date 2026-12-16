@@ -31,7 +31,7 @@ CAPS = {1: 'Shader', 2: 'Geometry', 3: 'Tessellation', 25: 'ImageGatherExtended'
         68: 'GroupNonUniformQuad', 4423: 'SubgroupBallotKHR', 4431: 'SubgroupVoteKHR', 5251: 'GeometryShaderPassthroughNV', 5254: 'ShaderViewportIndexLayerEXT',
         5255: 'ShaderViewportMaskNV', 5347: 'PhysicalStorageBufferAddresses', 5363: 'FragmentShaderSampleInterlockEXT', 5372: 'FragmentShaderShadingRateInterlockEXT',
         5378: 'FragmentShaderPixelInterlockEXT', 5379: 'DemoteToHelperInvocation', 6022: 'CooperativeMatrixKHR', 6033: 'AtomicFloat32AddEXT',
-        5013: 'ImageGatherBiasLodAMD', 5568: 'IntegerFunctions2INTEL', 5283: 'MeshShadingEXT', 5284: 'FragmentBarycentricKHR'}
+        5013: 'ImageGatherBiasLodAMD', 5568: 'IntegerFunctions2INTEL', 5283: 'MeshShadingEXT', 5284: 'FragmentBarycentricKHR', 5016: 'Int64ImageEXT'}
 
 
 def string_at(words, i):
@@ -155,7 +155,8 @@ class Module:
                     img = self.types[elem][2] if eop == OP_TYPE_SAMPLED_IMAGE else elem
                     if self.op(img) != OP_TYPE_IMAGE: raise ValueError(f'resource {e["name"]}: type {eop} is not an image, sampler or block')
                     _, _, sampled_t, dim, depth, arrayed, ms, sampled = self.types[img][:8]
-                    e['dim'] = {'dim': dim, 'depth': depth == 1, 'array': bool(arrayed), 'ms': bool(ms), 'type': self.int_type(sampled_t)}
+                    e['dim'] = {'dim': dim, 'depth': depth == 1, 'array': bool(arrayed), 'ms': bool(ms), 'type': self.int_type(sampled_t),
+                                'format': self.types[img][8] if len(self.types[img]) > 8 else 0}   # the ImageFormat operand (40 R64ui: vk_android_build.py's 64-bit atomic flag); dim_byte leaves it out
                     if eop == OP_TYPE_SAMPLED_IMAGE: e['desc'] = VK_COMBINED
                     elif sampled == 2: e['desc'] = VK_STORAGE_TEXEL if dim == DIM_BUFFER else VK_STORAGE_IMAGE
                     else: e['desc'] = VK_UNIFORM_TEXEL if dim == DIM_BUFFER else VK_SAMPLED_IMAGE
@@ -839,7 +840,7 @@ def _id_words(x):
     return [v for k, v in enumerate(x) if k and not _literal_word(op, k)]
 
 
-def ubo_handle_tables(m, specs):
+def ubo_handle_tables(m, specs, refused=None):
     """A texture array the shader indexes with a handle's position in the game's own uniform buffer (Ryujinx's BindlessToArray over a uniform slot: element k is the handle at
     byte off + 8 k of c[3 + slot]). The translator sizes it to every handle a 64 KiB buffer holds, 8,192 (Program.cs QueryTextureArrayLengthFromBuffer), which the replay
     cannot bind as descriptors (one per element, every draw). So the shader reads the table itself, as the Metal build's pool_arrays has it: each access chain into the array
@@ -852,7 +853,8 @@ def ubo_handle_tables(m, specs):
     bindings than its range (VK STAGE_BINDINGS) to fit.
     specs: {array variable: {'prefix': stage prefix, 'slot': uniform slot, 'off': byte offset of element 0, 'samp': None (the sampler ID is the same word's high 12 bits),
     ('id', sampler ID) or (slot, byte offset) of one sampler word ORed into every element's handle}}. An array used other than through one-index access chains that are
-    loaded and the loads used by image instructions is left as it is. → the number of arrays rewritten"""
+    loaded and the loads used by image instructions is left as it is. refused, a Counter when given, takes one aggregate reason per spec left
+    as it is (vk_android_build.py's binding diagnosis: no name or offset). → the number of arrays rewritten"""
     if not specs: return 0
     OP_IADD, OP_SHR, OP_SHL, OP_OR, OP_AND, OP_PHI, OP_CALL, OP_COMPOSITE_CONSTRUCT = 128, 194, 196, 197, 199, 245, 57, 80
     DEC_ARRAY_STRIDE, DEC_OFFSET = 6, 35
@@ -874,13 +876,15 @@ def ubo_handle_tables(m, specs):
             out.append(j)
         return out
     for var, sp in specs.items():
-        if var not in m.vars: continue
+        def no(why):
+            if refused is not None: refused[why] += 1
+        if var not in m.vars: no('no-variable'); continue
         ptr, sc = m.vars[var]; arr = m.pointee(ptr)[1]
         single = m.op(arr) in (OP_TYPE_SAMPLED_IMAGE, OP_TYPE_IMAGE)   # one texture, its handle at byte off (pool_textures)
-        if sc != SC_UNIFORM_CONSTANT or not (single or m.op(arr) == OP_TYPE_ARRAY): continue
+        if sc != SC_UNIFORM_CONSTANT or not (single or m.op(arr) == OP_TYPE_ARRAY): no('wrong-class-or-type'); continue
         elem = arr if single else m.types[arr][2]
         img = m.types[elem][2] if m.op(elem) == OP_TYPE_SAMPLED_IMAGE else elem if m.op(elem) == OP_TYPE_IMAGE else None
-        if img is None or m.types[img][3] == DIM_BUFFER or m.types[img][7] != 1: continue
+        if img is None or m.types[img][3] == DIM_BUFFER or m.types[img][7] != 1: no('not-a-sampled-image'); continue
         ok = True
         if single: ok = plain_loads(var, None) is not None
         else:
@@ -888,6 +892,7 @@ def ubo_handle_tables(m, specs):
                 ac = m.ins[k]
                 if ac[0] & 0xffff not in (OP_ACCESS_CHAIN, OP_IN_BOUNDS_ACCESS_CHAIN) or len(ac) != 5 or ac[3] != var or plain_loads(ac[2], k) is None: ok = False; break
         if ok: plans[var] = (sp, elem, img, single)
+        else: no('used-otherwise')   # a pointer or load taken by a phi, store, call, select or another shape than the plain image uses
     if not plans: return 0
     # declarations first: they move the function bodies
     u32 = m.add_type(OP_TYPE_INT, 32, 0)

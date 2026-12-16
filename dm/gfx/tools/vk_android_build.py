@@ -443,7 +443,7 @@ def diag_census_lines(results, stage_of, facts, bf_rw=1, bf_atomic=2, bf_noslot=
     else:
         byte_counts = collections.Counter(p for r in rejected for p in r)
         bit_counts = collections.Counter((o, b) for r in rejected for o, v in r for b in range(8) if v >> b & 1)
-        line(f'mesh per-primitive rejected bits: {len(rejected)} programs, {len(set(rejected))} distinct masks (0x35 is its low nibble alone)')
+        line(f'mesh per-primitive rejected bits: {len(rejected)} programs, {len(set(rejected))} distinct masks (0x35 is its bits 1-3 alone: bit 0, the primitive id, is known)')
         line('mesh rejected bytes: ' + ', '.join(f'{o:#04x}={v:#04x} in {n}' for (o, v), n in sorted(byte_counts.items())))
         line('mesh rejected bits: ' + ', '.join(f'{o:#04x}.b{b} in {n}' for (o, b), n in sorted(bit_counts.items())))
         for mask, n in sorted(collections.Counter(rejected).items(), key=lambda kv: (-kv[1], kv[0])):
@@ -547,7 +547,7 @@ for _k, _f in FACTS.items():
     _s = set()
     if -1 in _l[3:]:
         _e = _l.index(-2, _l.index(-1, 3)) if -2 in _l[_l.index(-1, 3):] else len(_l)
-        _s = {(c - 4) // 4 for c in _l[_l.index(-1, 3) + 1:_e] if c >= 4}
+        _s = {(c - 4) // 4 for c in _l[_l.index(-1, 3) + 1:_e] if 4 <= c < 132}   # generic locations alone: 141 is the primitive id built-in, no pixel input to decorate
     for _p in _f.get('pair', ()): MESH_PRIM[_p] |= _s; _prim_of[_p][_k] = _s
 for _p, _m in _prim_of.items():   # every mesh program drawn with one pixel shader must write the same inputs per primitive, or one of them mismatches its decorations
     if len({frozenset(s) for s in _m.values()}) > 1: print(f'[RED] pixel shader {_p}: its mesh programs write different inputs per primitive ' + ', '.join(f'{k} {sorted(s)}' for k, s in sorted(_m.items())), flush=True)
@@ -563,6 +563,9 @@ KIND = {abi.KIND_CBUF: 'CBUF', abi.KIND_C1: 'C1', abi.KIND_DRVCB: 'DRVCB', abi.K
 KIND_TBUF_UBO = getattr(abi, 'KIND_TBUF_UBO', 'tbuf_ubo')
 KIND[KIND_TBUF_UBO] = 'TBUF_UBO'
 KIND_NUM = {k: VK['KIND_' + v] for k, v in KIND.items()}
+BF_ATOMIC64 = 32   # a native r64ui image atomic's binding (SPV_EXT_shader_image_int64), beside BF_ATOMIC | BF_RW. Local to this tool on purpose: the ABI headers
+# are untouched, so the ABI digest and every older library stand (no older entry sets it; a runtime that does not know it must refuse by name, never bind a 32-bit view)
+SPV_R64UI = 40   # the SPIR-V ImageFormat operand vk_android_spv.py resources keeps in dim['format']
 SLOT_KINDS = {abi.KIND_CBUF, abi.KIND_SAMP, abi.KIND_SAMP_TEX, abi.KIND_TEX, abi.KIND_IMG, abi.KIND_TBUF, abi.KIND_SBUF, abi.KIND_UBO_PTR, abi.KIND_SBUF_UBO, abi.KIND_TEX_UBO, abi.KIND_SAMP_UBO, abi.KIND_SAMP_ID,
               abi.KIND_IMG_UBO, KIND_TBUF_UBO}
 
@@ -657,23 +660,45 @@ def pool_textures(stage, binds, res, m):
     last: vk_android_spv.py ubo_handle_tables loads the handle word from the uniform block and indexes
     the texture and sampler pools with its IDs, as for the 8,192-element arrays. Nintendo Switch 2 Welcome Tour's bezel_pbr pixel shaders bind up to 55 such textures beside 8
     uniform buffers, 2 storage buffers and the driver's, 66 to 69 in all (docs/reference/shaders.md, More set-0 bindings than a stage's range). A shader that fits is left as it is.
-    → (the binding records, classified again when textures moved, the number moved)"""
-    moved, tried = 0, set()
+    → (the binding records, classified again when textures moved, the number moved, the aggregate counts binding_diagnosis names on a refusal)"""
+    moved, tried, eligible, refused = 0, set(), set(), collections.Counter()
+    stats = lambda: {'candidates': len(eligible), 'tried': len(tried), 'moved': moved, 'refused': refused}
     while True:
         over = sum(1 for e in binds if e['kind'] not in (abi.KIND_TEX_POOL, abi.KIND_SAMP_POOL)) - VK['STAGE_BINDINGS']
-        if over <= 0: return binds, moved
+        if over <= 0: return binds, moved, stats()
         blocks = {e['reg'] for e in binds if e['kind'] == abi.KIND_CBUF}
         def new_blocks(e):   # the uniform blocks reading its handle would add (a texture's slot need not be a block the shader reads)
             sp = ubo_tex_spec(e['name']); s = sp['samp']
             return len(({sp['slot']} | ({s[0]} if isinstance(s, tuple) and s[0] != 'id' else set())) - blocks)
-        cand = sorted((e for e in binds if e['kind'] == abi.KIND_TEX_UBO and e['count'] <= 1 and e['desc'] in (spv.VK_COMBINED, spv.VK_SAMPLED_IMAGE)
-                       and e['dim'] and e['dim']['dim'] != spv.DIM_BUFFER and e['id'] not in tried and ubo_tex_spec(e['name'])),
-                      key=lambda e: (new_blocks(e), -e['tbind']))[:over]   # those whose blocks the shader has first, then those placed last
-        if not cand: return binds, moved   # (place then refuses the shader)
+        pool = [e for e in binds if e['kind'] == abi.KIND_TEX_UBO and e['count'] <= 1 and e['desc'] in (spv.VK_COMBINED, spv.VK_SAMPLED_IMAGE)
+                and e['dim'] and e['dim']['dim'] != spv.DIM_BUFFER and e['id'] not in tried and ubo_tex_spec(e['name'])]
+        eligible |= {e['id'] for e in pool}
+        cand = sorted(pool, key=lambda e: (new_blocks(e), -e['tbind']))[:over]   # those whose blocks the shader has first, then those placed last
+        if not cand: return binds, moved, stats()   # (place then refuses the shader)
         tried |= {e['id'] for e in cand}   # (one ubo_handle_tables leaves as it is, used other than by image instructions, is not tried again)
-        moved += spv.ubo_handle_tables(m, {e['id']: ubo_tex_spec(e['name']) for e in cand})
+        moved += spv.ubo_handle_tables(m, {e['id']: ubo_tex_spec(e['name']) for e in cand}, refused)
         binds = [classify(stage, r, res, m) for r in m.resources()]
         storage_slots(stage, binds, res)
+
+
+def binding_diagnosis(binds, stats, limit):
+    """A stage past its binding range, in aggregate alone (no name, key, register or offset): the set-0 total and overage, the pool bindings
+    beside them, kind / descriptor / element-count / dimension counts, and what pool_textures could and could not move, its rewrite refusals
+    by reason. The evidence a safe pool extension would be chosen from; the range itself is not raised (the replay keeps a stage's bindings
+    in 64-bit masks) and no extension is claimed without a device"""
+    def counts(values):
+        return ','.join(f'{k}:{n}' for k, n in sorted(collections.Counter(values).items(), key=lambda kv: str(kv[0]))) or 'none'
+    def dim(e):
+        d = e.get('dim')
+        return 'none' if not d else str(d['dim']) + ''.join('+' + w for w in ('array', 'ms', 'depth') if d.get(w))
+    desc = {spv.VK_SAMPLER: 'sampler', spv.VK_COMBINED: 'combined', spv.VK_SAMPLED_IMAGE: 'sampled', spv.VK_STORAGE_IMAGE: 'storage-image',
+            spv.VK_UNIFORM_TEXEL: 'uniform-texel', spv.VK_STORAGE_TEXEL: 'storage-texel', spv.VK_UNIFORM_BUFFER: 'uniform-buffer', spv.VK_STORAGE_BUFFER: 'storage-buffer'}
+    own = [e for e in binds if e['kind'] not in (abi.KIND_TEX_POOL, abi.KIND_SAMP_POOL)]
+    return (f" [bindings total={len(own)} overage={len(own) - limit} pool={len(binds) - len(own)}"
+            f" kind={counts(KIND.get(e['kind'], str(e['kind']).upper()) for e in own)}"
+            f" desc={counts(desc.get(e['desc'], e['desc']) for e in own)} count={counts(e['count'] for e in own)} dim={counts(dim(e) for e in own)}"
+            f" tex_ubo candidates={stats['candidates']} tried={stats['tried']} moved={stats['moved']}"
+            f" refused={','.join(f'{k}:{n}' for k, n in sorted(stats['refused'].items())) or 'none'}]")
 
 
 def classify(stage, r, res, m):
@@ -764,7 +789,9 @@ def place(stage, binds, m):
             e['set'], e['binding'] = VK['SET_DRAW'], base + n; n += 1
         m.set_binding(e['id'], e['set'], e['binding'])
         if e['kind'] in SLOT_KINDS and e.get('reg') is None: e['flags'] |= VK['BF_NOSLOT']
-        if e['kind'] in (abi.KIND_IMG, abi.KIND_IMG_UBO) and m_atomic(m, e['id']): e['flags'] |= VK['BF_ATOMIC']
+        if e['kind'] in (abi.KIND_IMG, abi.KIND_IMG_UBO) and m_atomic(m, e['id']):
+            e['flags'] |= VK['BF_ATOMIC']
+            if (e.get('dim') or {}).get('format') == SPV_R64UI: e['flags'] |= BF_ATOMIC64 | VK['BF_RW']   # only the r64ui atomic view; a load/store view of the surface keeps its own record
         if e['kind'] in (abi.KIND_IMG, abi.KIND_IMG_UBO) and m_writes(m, e['id']): e['flags'] |= VK['BF_RW']
 
 
@@ -894,9 +921,11 @@ def finish(key, w, job, c1):
     ubo_tables = spv.ubo_handle_tables(m, ubo_table_specs(m))   # texture arrays of 8,192 uniform-buffer handles read through the pools (vk_android_spv.py ubo_handle_tables)
     binds = [classify(stage, r, res, m) for r in m.resources()]
     storage_slots(stage, binds, res)
-    binds, tex_pool = pool_textures(stage, binds, res, m)   # past the stage's binding range: single uniform-buffer textures read through the pools
+    binds, tex_pool, pool_stats = pool_textures(stage, binds, res, m)   # past the stage's binding range: single uniform-buffer textures read through the pools
     try: place(stage, binds, m)
-    except ValueError as e: return 'reflection failed', str(e)[:160], None
+    except ValueError as e:
+        if str(e).startswith('more than '): return 'reflection failed', str(e) + binding_diagnosis(binds, pool_stats, VK['STAGE_BINDINGS']), None   # whole, never cut to 160
+        return 'reflection failed', str(e)[:160], None
     if not hmma: spv.cache_raw_loads(m, {e['id'] for e in binds if e['kind'] == abi.KIND_GMEM_MAP})   # the raw load helpers' runs read at once from the pool entry kept last (vk_android_spv.py cache_raw_loads)
     pad, per_vertex = [], []
     if stage == 'ps':   # LDTRAM's dm_pv inputs as PerVertexKHR arrays at their own locations (vk_android_spv.py per_vertex_inputs), before the inputs its vertex shaders are padded for are read and before a mesh program's per-primitive inputs: a location that is both is no module this build knows
@@ -1481,14 +1510,69 @@ for k in ORDER:
     if h: heads[k] = h
     elif c: _cut.append(k)
 if _cut: print(f'[RED] {len(_cut)} result files are cut short (from {_cut[0]}, a stop that storage did not keep whole): translated again', flush=True)
-MANIFEST, _why = (None, 'DMSH_VK_RAW') if RAW else load_manifest()
+_repair_lib = os.environ.get('DMSH_VK_REPAIR_LIB') or None   # [re4-repair-v1] below: an older same-ABI library repaired, never a manifest delta
+MANIFEST, _why = (None, 'repair') if _repair_lib else (None, 'DMSH_VK_RAW') if RAW else load_manifest()
+REPAIR = None
 REUSED = {k for k, h in heads.items() if h.get('reused')}
 _in_m, _out_m = delta.coverage(MANIFEST, keys)
 if MANIFEST and _out_m:   # a manifest of another key set: only the keys it has are kept and checked
     print(f'delta: {len(_out_m)} of the {len(keys)} shaders of this build are not in the manifest (another selection): translated, not checked, from {_out_m[0]}', flush=True)
 if MANIFEST and want and len(_in_m) < len(MANIFEST['hashes']):
     print(f'delta: the manifest has {len(MANIFEST["hashes"]) - len(_in_m)} shaders this key list does not build', flush=True)
-if MANIFEST:
+if _repair_lib:
+    # The repair [re4-repair-v1]: a generated profile has no shipped delta manifest, and its phone keeps only the older library (the per-shader
+    # results are deleted), so the changed set is read from that library itself: what its index lacks (the shaders that did not build), the
+    # rows and pair sets the previous split's tables (DMSH_VK_PREV_TABLES, GeneratedProfile prev/) differ in, and their interface partners
+    # (delta.repair_keys). Every other entry is reused byte for byte by the delta's own path and the merged library is stamped this version.
+    # Anything unusable is a [RED] stop, never a silent full retranslation: only a fresh install (no library, PackService) builds the whole set
+    def _repair_stop(why):
+        sys.exit(f'[RED] [re4-repair-v1] {why}: no full retranslation')
+    try: _L = delta.Library(_repair_lib)
+    except (OSError, ValueError, struct.error) as _e: _repair_stop(f'the base library cannot be read ({_e})')
+    try:
+        if _L.game != GAME.id: _repair_stop(f'the base library is of {_L.game}, not {GAME.id}')
+        if _L.abi != ABI: _repair_stop(f"the base library's ABI is {_L.abi or 'none'}, this build's is {ABI}")
+        if _L.ne <= 0: _repair_stop('the base library holds no entries')
+        _prev_facts = _prev_pairs = None
+        if _prev := os.environ.get('DMSH_VK_PREV_TABLES'):
+            try:
+                with open(os.path.join(_prev, 'shader_facts.tsv')) as _f:
+                    _prev_facts = {k: json.loads(v) for k, v in (l.rstrip('\n').split('\t', 1) for l in _f if l.strip() and not l.startswith('#'))}
+                _prev_pairs = collections.defaultdict(set)
+                for _t in ('shader_pairs.tsv', 'pso_pairs.tsv'):
+                    with open(os.path.join(_prev, _t)) as _f:
+                        for _ln in _f:
+                            _ln = _ln.removeprefix('# cover: ')
+                            if _ln.strip() and not _ln.startswith('#'): _v, _p = _ln.split(); _prev_pairs[_v].add(_p)
+            except (OSError, ValueError) as _e: _repair_stop(f'the previous tables cannot be read ({_e})')
+        REPAIR = delta.repair_keys(keys, _L.index, STAGE_OF, FACTS, _prev_facts, PAIRS, _prev_pairs, VS_OF)
+        if len(REPAIR['failed']) * 4 > len(keys):
+            _repair_stop(f"{len(REPAIR['failed'])} of {len(keys)} shaders are not in the base library, past the quarter a repair may hold")
+        if len(REPAIR['closure']) >= len(keys):
+            _repair_stop(f"the changed set is {len(REPAIR['closure'])} of {len(keys)} shaders, the whole set")
+        _kc = [k for k in ORDER if k in _L.index and k not in REPAIR['closure'] and k not in heads]
+        if _kc: stage('keeping the shaders the older library already has')
+        def _reuse(k):
+            try: refl, mods = delta.reused_result(_L, STAGE_OF[k], _L.entry(_L.index[k]))
+            except (OSError, ValueError, struct.error) as e: return k, None, str(e), None
+            return k, _L.version, None, write_result(k, 'ok', '', (refl, [(v, size, bytes(st), codec, None) for v, size, st, codec in mods]), None, sync=False)
+        _tmps, _errs, _shown, _n = [], [], time.monotonic(), 0
+        with cf.ThreadPoolExecutor(NJ) as ex:
+            for k, v, err, tmp in ex.map(_reuse, _kc):
+                _n += 1
+                if time.monotonic() - _shown >= 0.5 or _n == len(_kc): print(f'progress {_n} {len(_kc)} keep', flush=True); _shown = time.monotonic()
+                if err: _errs.append(err)
+                if v:
+                    REUSED.add(k); _tmps.append((tmp, k))
+                    heads[k] = {'reused': v, 'ps_inputs': None}
+        if _errs: _repair_stop(f'{len(_errs)} base entries cannot be read (first: {_errs[0]})')
+        if _tmps: stage(f'saving the {len(_tmps):,} kept shaders to storage')
+        sync_results(_tmps)
+        print(f"[re4-repair-v1] base={_repair_lib} entries={_L.ne} keys={len(keys)} failed={len(REPAIR['failed'])} changed={len(REPAIR['changed'])} "
+              f"closure={len(REPAIR['closure'])} translate={sum(1 for k in REPAIR['closure'] if k not in heads)} reuse={len(REUSED)} full:no", flush=True)
+    finally:
+        _L.close()
+elif MANIFEST:
     _cand = [k for k in delta.reuse_candidates(MANIFEST, ORDER, heads)
              if STAGE_OF[k] != 'vs' or all(p in PADDING_KEYS and p in MANIFEST['hashes']
                                            for p in PAIRS.get(k, ()) if p in loc)]
@@ -1497,8 +1581,7 @@ if MANIFEST:
     def _reuse(k):
         L, ent, errs = delta.find_entry(MANIFEST, k, _libs, zstd)
         if L is None: return k, None, '; '.join(errs) or None, None
-        _, e, b, c1, mods = ent
-        refl = {'stage': STAGE_OF[k], 'reused': L.version, 'lib': {'entry': delta.zeroed(e).hex(), 'binds': b.hex(), 'c1': c1.hex()}}
+        refl, mods = delta.reused_result(L, STAGE_OF[k], ent)
         return k, L.version, None, write_result(k, 'ok', '', (refl, [(v, size, bytes(st), codec, None) for v, size, st, codec in mods]), None, sync=False)
     _from, _kc, _tmps = collections.Counter(), [k for k in _cand if any(k in L.index for L in _libs)], []
     # 'progress <n> <of> keep' at most twice a second: the kept shaders are no part of the translation's total, and without these lines the phone's card stood at
@@ -1711,6 +1794,10 @@ finally:
     close_pool(); close_packs()
 shutil.rmtree(w, ignore_errors=True)
 progress('library')
+if REPAIR is not None:
+    _st = {r[0]: r[1] for r in results}
+    print(f"[re4-repair-v1] result reused={len(REUSED)} translated_ok={sum(1 for k in REPAIR['closure'] if _st.get(k) == 'ok')} "
+          f"still_failed={sum(1 for k in REPAIR['closure'] if _st.get(k) != 'ok')} full:no", flush=True)
 _bad = [r for r in results if r[1] != 'ok']
 if _bad and os.environ.get('DMSH_VK_REQUIRE_ALL') == '1':   # the phone's job: a library without every shader the Mac's build of this version holds must not pass as finished
     # a key list (a profile's selected set, shader_seen.tsv) too: the card said Ready with 3,384 of Pokopia's 8,157 failed (docs/reference/shaders.md, A library with failed

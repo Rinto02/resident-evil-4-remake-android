@@ -321,6 +321,17 @@ final class Job {
         }
     }
 
+    /** The generated tables' measured shader count (GeneratedProfile), so a repair build's card can say how many are reused; 0 before a split */
+    synchronized long generatedShaderCount() { return o.optLong("generated_shader_count", 0); }
+
+    synchronized void generatedShaderCount(long n) {
+        try {
+            o.put("generated_shader_count", n);
+        } catch (JSONException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
     synchronized long npdmSysResource() { return o.optLong("npdm_sys_resource", -1); }
     synchronized long npdmCoreMask() { return o.optLong("npdm_core_mask", -1); }
 
@@ -586,10 +597,12 @@ final class Job {
 
     /** Shaders a delta update keeps unchanged from the older library (the profile's count less the tool's total), 0 for a full build or before the tool reports */
     synchronized long shadersKept() {
-        if (generated() || keeping()) return 0;   // no shipped total or delta manifest: nothing is kept from an older library
-        Profile p = Profile.of(titleId());
+        if (keeping() || step(STEPS[SHADERS]).optString("stage").isEmpty()) return 0;
         long t = stepTotal(SHADERS);
-        return p == null || step(STEPS[SHADERS]).optString("stage").isEmpty() ? 0 : Math.max(0, p.shaderTotal - t);
+        if (t <= 0) return 0;
+        if (generated()) return Math.max(0, generatedShaderCount() - t);   // a repair build translates only its closure (the tool's total); a fresh full build keeps none
+        Profile p = Profile.of(titleId());
+        return p == null ? 0 : Math.max(0, p.shaderTotal - t);
     }
 
     /** Seconds left for the shaders step, -1 while unknown */

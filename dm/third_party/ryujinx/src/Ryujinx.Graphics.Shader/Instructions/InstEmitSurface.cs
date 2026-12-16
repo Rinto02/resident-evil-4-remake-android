@@ -296,6 +296,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             // TODO: FP and 64-bit formats.
             TextureFormat format = size is SuatomSize.Sd32 or SuatomSize.Sd64
                 ? (isBindless ? TextureFormat.Unknown : (cbufSlot != TextureOperation.DefaultCbufSlot ? UniformHandleAtomicFormat(size) : ShaderProperties.GetTextureFormatAtomic(context.TranslatorContext.GpuAccessor, imm, strict: metalAtomics)))
+                : wide && context.TranslatorContext.Options.Flags.HasFlag(TranslationFlags.VulkanImageAtomicInt64) ? TextureFormat.R64Uint   // its own view of the surface; loads and stores keep theirs
                 : GetTextureFormat(size);
 
             if (compareAndSwap)

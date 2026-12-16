@@ -362,3 +362,36 @@ def entry_as_manifest(want, got):
     """Whether a library entry's hash (got; None when the library has no entry for the key) is what the manifest has (want: a hash, "-" for a shader that did not build
     in the Mac's build, None when the manifest does not have the key)"""
     return want == got or got is None and want in (None, '-')
+
+
+def repair_keys(keys, index, stage_of, facts, prev_facts, pairs, prev_pairs, vs_of):
+    """A repair build's changed set [re4-repair-v1], pure: the shaders an older library of the same ABI does not already hold as they now are.
+    keys this build's keys, index the older Library's index, stage_of key -> stage, facts / prev_facts the current and previous split's facts
+    rows (prev_facts None when no previous tables were kept), pairs / prev_pairs their vertex -> pixel pair sets, vs_of pixel -> vertex.
+    failed is what the older library lacks (its per-shader results are gone; the index is the record), changed the keys whose facts row
+    differs and the vertex shaders whose paired pixel set differs, and the closure adds only the partners a translated shader's interface
+    can move: a mesh seed's facts pair pixel shaders (their per-primitive inputs are decorated from the mesh outputs) and a failed pixel
+    shader's vertex shaders (their outputs are padded from its inputs). One step, never iterated, all within keys.
+    -> {'failed': set, 'changed': set, 'closure': set}"""
+    keys = set(keys)
+    failed = keys - set(index)
+    changed = set()
+    if prev_facts is not None:
+        changed |= {k for k in keys if facts.get(k) != prev_facts.get(k)}
+    if prev_pairs is not None:
+        changed |= {k for k in keys if stage_of.get(k) == 'vs' and set(pairs.get(k, ())) != set(prev_pairs.get(k, ()))}
+    closure = failed | changed
+    for k in list(closure):
+        if stage_of.get(k) == 'ms':
+            closure |= {p for p in (facts.get(k) or {}).get('pair', ()) if p in keys}
+    for k in failed:
+        if stage_of.get(k) == 'ps':
+            closure |= {v for v in vs_of.get(k, ()) if v in keys}
+    return {'failed': failed, 'changed': changed, 'closure': closure}
+
+
+def reused_result(library, stage, entry):
+    """One older library entry (Library.entry) as a build result's (reflection, modules): the entry with its file positions zeroed, its
+    binding records and c1 bytes, and its modules as stored, so write_library lays it out again byte for byte (the delta and the repair)"""
+    _key, e, b, c1, mods = entry
+    return {'stage': stage, 'reused': library.version, 'lib': {'entry': zeroed(e).hex(), 'binds': b.hex(), 'c1': c1.hex()}}, mods
