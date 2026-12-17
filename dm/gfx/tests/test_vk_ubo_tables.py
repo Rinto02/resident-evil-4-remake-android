@@ -273,7 +273,7 @@ class UboHandleTables(unittest.TestCase):
             self.assertEqual(spec, {'prefix': 'fp', 'slot': -1, 'off': abi.C2_TEX + 40, 'samp': None})
             self.assertEqual(spv.ubo_handle_tables(m, {tex['id']: spec}), 1)
             validate(self, d, m)
-            self.assertEqual([n for n in by_name(m) if n.startswith('fp_c')], ['fp_c2'])
+            self.assertEqual(sorted(n for n in by_name(m) if n.startswith('fp_c')), ['fp_c12', 'fp_c2'])   # the fixture's own c[12], plus c2
             word = (abi.C2_TEX + 40) // 4
             self.assertEqual(run_handle(m, {('fp_c2', word): 0x7b << 20 | 0x12345}), {'t': 0x12345, 's': 0x7b})
 
