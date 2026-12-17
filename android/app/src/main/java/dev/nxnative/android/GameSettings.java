@@ -446,6 +446,11 @@ final class GameSettings {
         speed.add(track(recRows, Recommend.KEEP_GPU, new Ui.Setting(a, "🌡️", Tx.s(R.string.game_keep_gpu_clock_up), null).toggle(a, Prefs.keepGpuUp(a, id), (b, on) -> { Prefs.keepGpuUp(a, id, on); refresh[0].run(); })
                 .says(Tx.s(R.string.game_keep_gpu_clock_up_on), Tx.s(R.string.game_keep_gpu_clock_up_off))));
         speed.add(track(recRows, Recommend.DRIVER, new Ui.Setting(a, "🎮", Tx.s(R.string.common_gpu_driver), v -> driver(a, g, again)).value(driverShort(a, id)).chevron(a)));
+        if ("0400569027BF4000".equals(id)) {   // Resident Evil 4 Low ([re4-low-v1]): experimental, off by default, the next start only
+            Ui.Setting low = new Ui.Setting(a, "🐢", Tx.s(R.string.game_re4_low), null).toggle(a, Prefs.re4Low(a, id), (b, on) -> { Prefs.re4Low(a, id, on); refresh[0].run(); });
+            low.badge(Tx.s(R.string.game_experimental)).says(Tx.s(R.string.game_re4_low_on), Tx.s(R.string.game_re4_low_off));
+            speed.add(low);
+        }
 
         // ---- Game options: the profile's own switches ----
         if (prof != null && prof.vegetationDetail) {

@@ -287,8 +287,10 @@ static int init_once(void) {
     V.minmax = f12.samplerFilterMinmax;   // (enabled with the rest of f12)
     V.int64 = f2.features.shaderInt64;   // (enabled with the rest of f2)
     V.barycentric = x_bary && fbary.fragmentShaderBarycentric;
-    VLOG("fragment shader barycentric (VK_KHR_fragment_shader_barycentric): extension %d, fragmentShaderBarycentric %d; PerVertexKHR / barycentric pixel shaders %s",
-         x_bary, (int)fbary.fragmentShaderBarycentric, V.barycentric ? "run" : "are refused (DM_VK_BARY_FLAT=1: a diagnostic Flat approximation, not fixed)");
+    VLOG("fragment shader barycentric (VK_KHR_fragment_shader_barycentric): extension %d, fragmentShaderBarycentric %d; PerVertexKHR / barycentric pixel shaders %s (components: pixel in %u, geometry in %u, out %u, total %u)",
+         x_bary, (int)fbary.fragmentShaderBarycentric,
+         V.barycentric ? "run" : V.geom ? "run behind a synthetic geometry shader (DM_VK_BARY_GS; DM_VK_BARY_FLAT=1: a diagnostic Flat approximation, not fixed)" : "are refused (no geometry shaders either)",
+         V.props.limits.maxFragmentInputComponents, V.props.limits.maxGeometryInputComponents, V.props.limits.maxGeometryOutputComponents, V.props.limits.maxGeometryTotalOutputComponents);
     {   // 64-bit image atomics, each fact apart: a driver may have the extension without the feature, or both without R64_UINT storage atomics, and the refusal names the whole set
         VkFormatProperties fp; vk.vkGetPhysicalDeviceFormatProperties(V.pd, VK_FORMAT_R64_UINT, &fp);
         int storage = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;

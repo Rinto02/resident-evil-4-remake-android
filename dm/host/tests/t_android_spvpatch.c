@@ -677,6 +677,96 @@ int main(void) {
         if (d) closedir(d);
         printf("t_android_spvpatch: %d modules rewritten, %d refused in %s\n", done, refused, dir);
     }
+    {   // The correct geometry-shader form (vka_spv_bary_plan_of / _fs / _gs): a smooth input, a Flat input the vertex shader does not write,
+        // a PerVertexKHR vec4[3], BaryCoordKHR and PrimitiveId, behind a vertex shader with the full gl_PerVertex block and an unread output
+        uint32_t fs[] = {
+            0x07230203, 0x00010000, 0, 34, 0,
+            2u << 16 | 17, 1, 2u << 16 | 17, 2, 2u << 16 | 17, 5284,
+            10u << 16 | 10, 0x5f565053, 0x5f52484b, 0x67617266, 0x746e656d, 0x6168735f, 0x5f726564, 0x79726162, 0x746e6563, 0x00636972,
+            3u << 16 | 14, 0, 1,
+            11u << 16 | 15, 4, 3, 0x6e69616d, 0, 16, 17, 19, 20, 21, 22,
+            3u << 16 | 16, 3, 7,
+            4u << 16 | 71, 16, 30, 2, 3u << 16 | 71, 16, 5285,
+            4u << 16 | 71, 17, 11, 5286, 4u << 16 | 71, 19, 30, 0,
+            4u << 16 | 71, 20, 30, 0, 4u << 16 | 71, 21, 30, 1, 3u << 16 | 71, 21, 14,
+            4u << 16 | 71, 22, 11, 7,
+            2u << 16 | 19, 1, 3u << 16 | 33, 2, 1, 3u << 16 | 22, 5, 32,
+            4u << 16 | 23, 6, 5, 4, 4u << 16 | 23, 7, 5, 3, 4u << 16 | 21, 8, 32, 0, 4u << 16 | 21, 23, 32, 1,
+            4u << 16 | 43, 8, 9, 3, 4u << 16 | 28, 10, 6, 9,
+            4u << 16 | 32, 11, 1, 10, 4u << 16 | 32, 12, 1, 6, 4u << 16 | 32, 14, 1, 7, 4u << 16 | 32, 15, 3, 6, 4u << 16 | 32, 24, 1, 23,
+            4u << 16 | 43, 8, 26, 1,
+            4u << 16 | 59, 11, 16, 1, 4u << 16 | 59, 14, 17, 1, 4u << 16 | 59, 15, 19, 3,
+            4u << 16 | 59, 12, 20, 1, 4u << 16 | 59, 12, 21, 1, 4u << 16 | 59, 24, 22, 1,
+            5u << 16 | 54, 1, 3, 0, 2, 2u << 16 | 248, 4,
+            5u << 16 | 65, 12, 28, 16, 26,   // vertex 1
+            4u << 16 | 61, 6, 29, 28,
+            3u << 16 | 62, 19, 29, 1u << 16 | 253, 1u << 16 | 56,
+        };
+        uint32_t vs[] = {
+            0x07230203, 0x00010000, 0, 20, 0,
+            2u << 16 | 17, 1, 2u << 16 | 17, 32, 2u << 16 | 17, 33,
+            3u << 16 | 14, 0, 1,
+            9u << 16 | 15, 0, 3, 0x6e69616d, 0, 15, 16, 17, 18,
+            3u << 16 | 71, 12, 2,   // Block
+            5u << 16 | 72, 12, 0, 11, 0, 5u << 16 | 72, 12, 1, 11, 1, 5u << 16 | 72, 12, 2, 11, 3, 5u << 16 | 72, 12, 3, 11, 4,
+            4u << 16 | 71, 16, 30, 0, 4u << 16 | 71, 17, 30, 2, 4u << 16 | 71, 18, 30, 6,
+            2u << 16 | 19, 1, 3u << 16 | 33, 2, 1, 3u << 16 | 22, 5, 32, 4u << 16 | 23, 6, 5, 4, 4u << 16 | 21, 7, 32, 0,
+            4u << 16 | 43, 7, 8, 8, 4u << 16 | 28, 9, 5, 8, 4u << 16 | 43, 7, 10, 1, 4u << 16 | 28, 11, 5, 10,
+            6u << 16 | 30, 12, 6, 5, 9, 11,
+            4u << 16 | 32, 13, 3, 12, 4u << 16 | 32, 14, 3, 6,
+            4u << 16 | 59, 13, 15, 3, 4u << 16 | 59, 14, 16, 3, 4u << 16 | 59, 14, 17, 3, 4u << 16 | 59, 14, 18, 3,
+            5u << 16 | 54, 1, 3, 0, 2, 2u << 16 | 248, 4, 1u << 16 | 253, 1u << 16 | 56,
+        };
+        size_t fn_ = sizeof fs / sizeof *fs, vn = sizeof vs / sizeof *vs;
+        vka_bary_limits lim = {128, 128, 128, 1024}; vka_bary_plan plan; char err[256] = "";
+        CHECK(vka_spv_bary_plan_of(fs, fn_, &lim, &plan, err, sizeof err), "barycentric plan: %s", err);
+        CHECK(plan.npv == 1 && plan.pv[0].src == 2 && plan.pv[0].loc[0] == 2 && plan.pv[0].loc[1] == 3 && plan.pv[0].loc[2] == 4
+              && plan.bary == 5 && plan.bary_np == -1 && plan.components == 23, "vertex 0 keeps its location, the rest take the lowest free ones");
+        size_t on = 0; uint32_t *o = vka_spv_bary_fs(fs, fn_, &plan, &on, err, sizeof err);
+        CHECK(o, "barycentric pixel rewrite: %s", err);
+        if (o) {
+            int bad = 0, flats = 0, bary_loc = 0, v1 = 0;
+            for (size_t i = 5; i < on; i += o[i] >> 16) {
+                uint32_t op = o[i] & 0xffff;
+                if ((op == 17 && o[i + 1] == 5284) || op == 10 || (op == 71 && o[i + 2] == 5285) || (op == 71 && o[i + 2] == 11 && o[i + 3] == 5286)) bad = 1;
+                if (op == 71 && o[i + 2] == 14) flats++;
+                if (op == 71 && o[i + 1] == 17 && o[i + 2] == 30 && o[i + 3] == 5) bary_loc = 1;
+                if (op == 61 && o[i + 2] == 29 && o[i + 3] != 16) v1 = 1;   // vertex 1's own input, not vertex 0's
+            }
+            CHECK(!bad && flats == 4 && bary_loc && v1, "no extension left, three Flat triples plus the Flat input, corners at 5, vertex 1 apart");
+            if (val) CHECK(validate(o, on, "barycentric pixel"), "the pixel rewrite is valid SPIR-V");
+            free(o);
+        }
+        uint32_t copied = 0, nulled = 0; size_t gn = 0;
+        uint32_t *g = vka_spv_bary_gs(vs, vn, fs, fn_, &plan, &lim, &copied, &nulled, &gn, err, sizeof err);
+        CHECK(g && copied == 1 && nulled == 2, "synthetic geometry shader: %s (copied %#x, nulled %#x)", err, copied, nulled);
+        if (g) {
+            int modes = 0, emits = 0, corners = 0, prim = 0; uint32_t out_locs = 0;
+            for (size_t i = 5; i < gn; i += g[i] >> 16) {
+                uint32_t op = g[i] & 0xffff, len = g[i] >> 16;
+                if (op == 16 && (g[i + 2] == 22 || g[i + 2] == 29 || (g[i + 2] == 26 && len >= 4 && g[i + 3] == 3))) modes++;
+                if (op == 218) emits++;
+                if (op == 44 && len == 6) corners++;
+                if (op == 71 && g[i + 2] == 11 && g[i + 3] == 7) prim++;
+                if (op == 71 && g[i + 2] == 30) out_locs |= 1u << g[i + 3];
+            }
+            CHECK(modes == 3 && emits == 3 && corners == 3 && prim == 2, "Triangles in, a strip of three out, three corners, PrimitiveId forwarded");
+            CHECK((out_locs & 0x3f) == 0x3f, "locations 0-5 all on the geometry interface (%#x)", out_locs);
+            if (val) CHECK(validate(g, gn, "synthetic geometry"), "the geometry shader is valid SPIR-V");
+            free(g);
+        }
+        vka_bary_limits small = {20, 128, 128, 1024}; err[0] = 0;
+        CHECK(!vka_spv_bary_plan_of(fs, fn_, &small, &plan, err, sizeof err) && err[0], "a device with no room is refused by name: %s", err);
+        CHECK(vka_spv_bary_plan_of(fs, fn_, &lim, &plan, err, sizeof err), "the plan again");
+        uint32_t badvs[sizeof vs / sizeof *vs]; memcpy(badvs, vs, sizeof vs);
+        for (size_t i = 5; i < vn; i += badvs[i] >> 16) if ((badvs[i] & 0xffff) == 71 && badvs[i + 1] == 17) badvs[i + 3] = 7;   // the per-vertex source gone
+        err[0] = 0;
+        CHECK(!vka_spv_bary_gs(badvs, vn, fs, fn_, &plan, &lim, &copied, &nulled, &gn, err, sizeof err) && strstr(err, "does not write PerVertexKHR"),
+              "a missing per-vertex source is refused, never constant-filled: %s", err);
+        // Corner interpolation is the barycentric definition: perspective sum a_i e_i/w_i / sum a_i/w_i, linear sum a_i e_i
+        { double a[3] = {0.2, 0.3, 0.5}, w[3] = {1.0, 2.0, 4.0}, d = a[0] / w[0] + a[1] / w[1] + a[2] / w[2];
+          CHECK(a[1] / w[1] / d > 0.31 && a[1] / w[1] / d < 0.32 && a[0] + a[1] + a[2] == 1.0, "corner weights interpolate to the barycentrics"); }
+    }
     {   // quad shuffles: each shuffle reads through the four quad broadcasts, the shuffle kept for an index out of the quad; a module without the lane input untouched
         size_t qn = 0; int ch = 0; uint32_t *q = vka_spv_quad_shuffle(SPV_QUAD_FRAG, sizeof SPV_QUAD_FRAG / 4, &qn, &ch, err, sizeof err);
         CHECK(q && ch, "quad shuffle rewrite made (%s)", err);

@@ -2243,12 +2243,16 @@ static int bf_id_operand(uint32_t op, uint32_t len, uint32_t k) {   // operand k
     default: return op >= 227 && op <= 242 && k == 3 && len >= 4;       // the other atomics: the pointer
     }
 }
-uint32_t *vka_spv_bary_flat(const uint32_t *w, size_t nw, size_t *out_nw, int *per_vertex, int *bary, char *err, size_t errn) {
+// plan NULL: the Flat diagnostic above. A plan: the correct geometry-shader form (vka_spv_bary_fs) -- three Flat vec4s a PerVertexKHR
+// location, the constant vertex index choosing the variable, and the barycentric built-ins kept in place as ordinary vec3 inputs at the
+// plan's locations (NoPerspective on the no-perspective one), so their loads, chains and interpolation operations stay as written
+static uint32_t *bary_rewrite(const uint32_t *w, size_t nw, const vka_bary_plan *plan, size_t *out_nw, int *per_vertex, int *bary, char *err, size_t errn) {
 #define FAIL(...) do { snprintf(err, errn, __VA_ARGS__); goto fail; } while (0)
     enum { BF_OpExtension = 10, BF_OpCapability = 17, BF_OpTypeArray = 28, BF_CapBary = 5284, BF_DecPerVertex = 5285, BF_BaryCoord = 5286, BF_BaryCoordNoPersp = 5287,
            K_PV = 1, K_BARY, K_PV_ALIAS, K_BARY_ALIAS, K_BARY_COMP, K_PV_COMP };
     uint32_t *t_op = NULL, *t_a = NULL, *t_b = NULL, *loc = NULL, *builtin = NULL, *var_ty = NULL, *var_sc = NULL, *const_ty = NULL, *const_val = NULL, *alias_of = NULL, *pv = NULL;
     uint8_t *is_var = NULL, *has_init = NULL, *is_const = NULL, *perv = NULL, *flat = NULL, *baddec = NULL, *kind = NULL;
+    uint32_t *decs = NULL;   // decoration bits by number (13 NoPerspective, 15 Patch, 16 Centroid, 17 Sample, 31 Component, 32 Index)
     vec_t o = {0};
     if (per_vertex) *per_vertex = 0;
     if (bary) *bary = 0;
@@ -2257,8 +2261,8 @@ uint32_t *vka_spv_bary_flat(const uint32_t *w, size_t nw, size_t *out_nw, int *p
     if (!bound) { snprintf(err, errn, "an id bound of 0"); return NULL; }
     t_op = calloc(bound, 4); t_a = calloc(bound, 4); t_b = calloc(bound, 4); loc = calloc(bound, 4); builtin = calloc(bound, 4); var_ty = calloc(bound, 4);
     var_sc = calloc(bound, 4); const_ty = calloc(bound, 4); const_val = calloc(bound, 4); alias_of = calloc(bound, 4); pv = calloc(bound, 4);
-    is_var = calloc(bound, 1); has_init = calloc(bound, 1); is_const = calloc(bound, 1); perv = calloc(bound, 1); flat = calloc(bound, 1); baddec = calloc(bound, 1); kind = calloc(bound, 1);
-    if (!t_op || !t_a || !t_b || !loc || !builtin || !var_ty || !var_sc || !const_ty || !const_val || !alias_of || !pv || !is_var || !has_init || !is_const || !perv || !flat || !baddec || !kind) FAIL("out of memory");
+    is_var = calloc(bound, 1); has_init = calloc(bound, 1); is_const = calloc(bound, 1); perv = calloc(bound, 1); flat = calloc(bound, 1); baddec = calloc(bound, 1); kind = calloc(bound, 1); decs = calloc(bound, 4);
+    if (!t_op || !t_a || !t_b || !loc || !builtin || !var_ty || !var_sc || !const_ty || !const_val || !alias_of || !pv || !is_var || !has_init || !is_const || !perv || !flat || !baddec || !kind || !decs) FAIL("out of memory");
     for (uint32_t i = 0; i < bound; i++) loc[i] = builtin[i] = var_sc[i] = ~0u;
     size_t first_fn = nw;
     for (size_t i = 5; i < nw;) {
@@ -2270,7 +2274,7 @@ uint32_t *vka_spv_bary_flat(const uint32_t *w, size_t nw, size_t *out_nw, int *p
             else if (d == DecBuiltIn && len >= 4) builtin[id] = w[i + 3];
             else if (d == BF_DecPerVertex) perv[id] = 1;
             else if (d == DecFlat) flat[id] = 1;
-            else if (d == 13 || d == 15 || d == 16 || d == 17 || d == 31 || d == 32) baddec[id] = 1;   // NoPerspective, Patch, Centroid, Sample, Component, Index
+            else if (d == 13 || d == 15 || d == 16 || d == 17 || d == 31 || d == 32) { baddec[id] = 1; decs[id] |= 1u << (d - 13); }   // NoPerspective, Patch, Centroid, Sample, Component, Index
         } else if ((op == OpTypeFloat || op == OpTypeInt || op == OpTypeVector || op == BF_OpTypeArray || op == OpTypePointer) && len >= 3 && w[i + 1] < bound) {
             uint32_t id = w[i + 1]; t_op[id] = op; t_a[id] = w[i + 2]; t_b[id] = len >= 4 ? w[i + 3] : 0;
         } else if (op == OpConstant && len == 4 && w[i + 2] < bound) { is_const[w[i + 2]] = 1; const_ty[w[i + 2]] = w[i + 1]; const_val[w[i + 2]] = w[i + 3]; }
@@ -2306,23 +2310,38 @@ uint32_t *vka_spv_bary_flat(const uint32_t *w, size_t nw, size_t *out_nw, int *p
         if (!BF_VEC(to, 3)) FAIL("barycentric built-in id %u is not vec3 float", id);
         if (t_v3 && t_v3 != to) FAIL("more than one vec3 float type");
         if (t_f32 && t_f32 != t_a[to]) FAIL("more than one 32-bit float type");
-        t_v3 = to; t_f32 = t_a[to]; kind[id] = K_BARY; nbary++;
+        if (plan) {   // an ordinary input cannot carry Flat/Patch/Component/Index here; Centroid/Sample keep the built-in's evaluation position
+            if (flat[id] || (decs[id] & ((1u << 2) | (1u << 18) | (1u << 19)))) FAIL("barycentric built-in id %u has a Flat, Patch, Component or Index decoration", id);
+            if (builtin[id] == BF_BaryCoord && (decs[id] & 1u)) FAIL("BaryCoordKHR id %u is NoPerspective", id);
+            if ((builtin[id] == BF_BaryCoord ? plan->bary : plan->bary_np) < 0) FAIL("the plan has no location for barycentric built-in id %u", id);
+        }
+        t_v3 = to; t_f32 = t_a[to]; if (!plan) kind[id] = K_BARY; nbary++;
     }
     if (!npv && !nbary) FAIL("no PerVertexKHR input or barycentric built-in");
     for (uint32_t id = 0; id < bound; id++) if (is_var[id] && var_sc[id] == SCInput && kind[id] != K_PV && loc[id] != ~0u)
         for (int k = 0; k < npv; k++) if (loc[pv[k]] == loc[id]) FAIL("an ordinary input shares PerVertexKHR location %u", loc[id]);
+    uint32_t pv_new[VKA_BARY_MAX_PV][2] = {{0}}, pv_loc[VKA_BARY_MAX_PV][3] = {{0}};   // by pv[] index: vertices 1/2 ids, and the plan's locations
+    if (plan) {
+        if (npv != plan->npv) FAIL("%d PerVertexKHR inputs, the plan has %d", npv, plan->npv);
+        for (int k = 0; k < npv; k++) {
+            int j = -1; for (int q = 0; q < plan->npv; q++) if (plan->pv[q].src == loc[pv[k]]) j = q;
+            if (j < 0) FAIL("PerVertexKHR location %u is not in the plan", loc[pv[k]]);
+            memcpy(pv_loc[k], plan->pv[j].loc, sizeof pv_loc[k]); pv_new[k][0] = nb++; pv_new[k][1] = nb++;
+        }
+    }
     uint32_t p_in_v4 = 0;
     if (npv) for (uint32_t id = 0; id < bound; id++) if (t_op[id] == OpTypePointer && t_a[id] == SCInput && t_b[id] == t_v4) p_in_v4 = id;
     uint32_t mk_ptr = npv && !p_in_v4 ? nb++ : 0; if (mk_ptr) p_in_v4 = mk_ptr;
-    uint32_t c_third = nbary ? nb++ : 0, c_vec3 = nbary ? nb++ : 0;
+    uint32_t c_third = nbary && !plan ? nb++ : 0, c_vec3 = nbary && !plan ? nb++ : 0;
     if (!put_n(&o, w, 5)) FAIL("out of memory");
     for (size_t i = 5; i < nw;) {
         uint32_t op = w[i] & 0xffff, len = w[i] >> 16; const uint32_t *in = w + i;
         if (i == first_fn) {
             if (mk_ptr) { uint32_t x[4] = {4u << 16 | OpTypePointer, mk_ptr, SCInput, t_v4}; if (!put_n(&o, x, 4)) FAIL("out of memory"); }
-            if (nbary) { uint32_t x[] = {4u << 16 | OpConstant, t_f32, c_third, 0x3eaaaaabu, 6u << 16 | OpConstantComposite, t_v3, c_vec3, c_third, c_third, c_third};
+            if (nbary && !plan) { uint32_t x[] = {4u << 16 | OpConstant, t_f32, c_third, 0x3eaaaaabu, 6u << 16 | OpConstantComposite, t_v3, c_vec3, c_third, c_third, c_third};
                          if (!put_n(&o, x, sizeof x / 4)) FAIL("out of memory"); }   // 1/3, and (1/3, 1/3, 1/3)
-            for (int k = 0; k < npv; k++) { uint32_t x[4] = {4u << 16 | OpVariable, p_in_v4, pv[k], SCInput}; if (!put_n(&o, x, 4)) FAIL("out of memory"); }
+            for (int k = 0; k < npv; k++) { uint32_t x[4] = {4u << 16 | OpVariable, p_in_v4, pv[k], SCInput}; if (!put_n(&o, x, 4)) FAIL("out of memory");
+                for (int q = 0; q < 2 && plan; q++) { uint32_t y[4] = {4u << 16 | OpVariable, p_in_v4, pv_new[k][q], SCInput}; if (!put_n(&o, y, 4)) FAIL("out of memory"); } }
         }
         if (op == BF_OpCapability && len >= 2 && w[i + 1] == BF_CapBary) { i += len; continue; }
         if (op == BF_OpExtension) {
@@ -2337,6 +2356,11 @@ uint32_t *vka_spv_bary_flat(const uint32_t *w, size_t nw, size_t *out_nw, int *p
             uint32_t kept = 0; for (uint32_t k = start; k < len; k++) kept += !(w[i + k] < bound && kind[w[i + k]] == K_BARY);
             if (!put(&o, (start + kept) << 16 | op) || !put_n(&o, in + 1, start - 1)) FAIL("out of memory");
             for (uint32_t k = start; k < len; k++) if (!(w[i + k] < bound && kind[w[i + k]] == K_BARY) && !put(&o, w[i + k])) FAIL("out of memory");
+            if (plan) {   // vertices 1/2 join the interface (the length word, fixed where it was written)
+                size_t at = o.n - (start + kept);
+                for (int k = 0; k < npv; k++) for (int q = 0; q < 2; q++) if (!put(&o, pv_new[k][q])) FAIL("out of memory");
+                o.w[at] = (uint32_t)(o.n - at) << 16 | op;
+            }
             i += len; continue;
         }
         if ((op == OpName || op == OpMemberName || op == OpMemberDecorate || op == OpDecorateId || op == OpDecorateString || op == OpMemberDecorateString)
@@ -2345,6 +2369,16 @@ uint32_t *vka_spv_bary_flat(const uint32_t *w, size_t nw, size_t *out_nw, int *p
             if (kind[w[i + 1]] == K_BARY) { i += len; continue; }
             if (kind[w[i + 1]] == K_PV && w[i + 2] == BF_DecPerVertex) {
                 if (!flat[w[i + 1]]) { uint32_t x[3] = {3u << 16 | OpDecorate, w[i + 1], DecFlat}; if (!put_n(&o, x, 3)) FAIL("out of memory"); }
+                if (plan) for (int k = 0; k < npv; k++) if (pv[k] == w[i + 1]) for (int q = 0; q < 2; q++) {
+                    uint32_t x[] = {4u << 16 | OpDecorate, pv_new[k][q], DecLocation, pv_loc[k][q + 1], 3u << 16 | OpDecorate, pv_new[k][q], DecFlat};
+                    if (!put_n(&o, x, sizeof x / 4)) FAIL("out of memory"); }
+                i += len; continue;
+            }
+            if (plan && w[i + 2] == DecBuiltIn && len >= 4 && (w[i + 3] == BF_BaryCoord || w[i + 3] == BF_BaryCoordNoPersp)) {
+                int np_ = w[i + 3] == BF_BaryCoordNoPersp;
+                uint32_t x[4] = {4u << 16 | OpDecorate, w[i + 1], DecLocation, (uint32_t)(np_ ? plan->bary_np : plan->bary)};
+                if (!put_n(&o, x, 4)) FAIL("out of memory");
+                if (np_ && !(decs[w[i + 1]] & 1u)) { uint32_t y[3] = {3u << 16 | OpDecorate, w[i + 1], 13}; if (!put_n(&o, y, 3)) FAIL("out of memory"); }   // NoPerspective
                 i += len; continue;
             }
         }
@@ -2356,12 +2390,14 @@ uint32_t *vka_spv_bary_flat(const uint32_t *w, size_t nw, size_t *out_nw, int *p
             if (kind[base] == K_PV) {
                 if (len < 5) FAIL("an access chain into a PerVertexKHR input with no vertex index");
                 if (!BF_ICONST(w[i + 4]) || const_val[w[i + 4]] > 2) FAIL("a PerVertexKHR vertex index that is not a constant 0..2");
+                uint32_t var = base;   // the diagnostic drops the vertex; the plan's form reads that vertex's own Flat input
+                if (plan && const_val[w[i + 4]]) for (int k = 0; k < npv; k++) if (pv[k] == base) var = pv_new[k][const_val[w[i + 4]] - 1];
                 if (len == 5) {
                     if (t_b[rt] != t_v4) FAIL("a PerVertexKHR vertex chain that is not a vec4 pointer");
-                    kind[r] = K_PV_ALIAS; alias_of[r] = base;   // dropped: its loads and component chains take the Flat input itself
+                    kind[r] = K_PV_ALIAS; alias_of[r] = var;   // dropped: its loads and component chains take the Flat input itself
                 } else if (len == 6) {
                     if (t_b[rt] != t_f32) FAIL("a PerVertexKHR component chain that is not a float pointer");
-                    uint32_t x[5] = {5u << 16 | op, rt, r, base, w[i + 5]}; if (!put_n(&o, x, 5)) FAIL("out of memory");
+                    uint32_t x[5] = {5u << 16 | op, rt, r, var, w[i + 5]}; if (!put_n(&o, x, 5)) FAIL("out of memory");
                     kind[r] = K_PV_COMP;
                 } else FAIL("an access chain of %u indexes into a PerVertexKHR input", len - 4);
             } else if (kind[base] == K_PV_ALIAS) {
@@ -2407,14 +2443,378 @@ uint32_t *vka_spv_bary_flat(const uint32_t *w, size_t nw, size_t *out_nw, int *p
     if (per_vertex) *per_vertex = npv;
     if (bary) *bary = nbary;
     free(t_op); free(t_a); free(t_b); free(loc); free(builtin); free(var_ty); free(var_sc); free(const_ty); free(const_val); free(alias_of); free(pv);
-    free(is_var); free(has_init); free(is_const); free(perv); free(flat); free(baddec); free(kind);
+    free(is_var); free(has_init); free(is_const); free(perv); free(flat); free(baddec); free(kind); free(decs);
     *out_nw = o.n; return o.w;
 fail:
     free(t_op); free(t_a); free(t_b); free(loc); free(builtin); free(var_ty); free(var_sc); free(const_ty); free(const_val); free(alias_of); free(pv);
-    free(is_var); free(has_init); free(is_const); free(perv); free(flat); free(baddec); free(kind); free(o.w);
+    free(is_var); free(has_init); free(is_const); free(perv); free(flat); free(baddec); free(kind); free(decs); free(o.w);
     return NULL;
 #undef BF_ICONST
 #undef BF_VEC
 #undef BF_F32
+#undef FAIL
+}
+
+uint32_t *vka_spv_bary_flat(const uint32_t *w, size_t nw, size_t *out_nw, int *per_vertex, int *bary, char *err, size_t errn) {
+    return bary_rewrite(w, nw, NULL, out_nw, per_vertex, bary, err, errn);
+}
+uint32_t *vka_spv_bary_fs(const uint32_t *w, size_t nw, const vka_bary_plan *plan, size_t *out_nw, char *err, size_t errn) {
+    return bary_rewrite(w, nw, plan, out_nw, NULL, NULL, err, errn);
+}
+
+// The synthetic geometry shader's interface parser, plan and generator (vka_spvpatch.h). Only the translator's shapes are taken: 32-bit
+// float/int/uint scalars and vectors, one array level of them (the indexed attributes), a gl_PerVertex block, no user structs, matrices,
+// Component splits or Patch varyings -- everything else refused by name. Vertex identity: the per-vertex triples and the corner weights are
+// labelled by the same geometry-shader index, so a shader blending sum w_i * decode(v_i) (LDTRAM) is invariant under any rotation the driver
+// presents the triangle in, and winding is preserved; a shader using vertex 0 as the provoking vertex itself, and Flat inputs of a fan
+// (copied from geometry vertex 0), depend on the driver presenting the canonical order, which no log here has proven
+typedef struct { uint8_t kind, comps; uint16_t array; } bg_type;   // kind 1 f32, 2 i32, 3 u32; array 0 = none, else its length
+typedef struct { uint32_t loc; bg_type t; uint8_t flat, pv; } bg_io;
+typedef struct {
+    bg_io io[48]; int nio;
+    struct { uint32_t bi; bg_type t; } blk[6]; int nblk, has_block;
+    int prim, bary, bary_np, layer_vp;   // PrimitiveId / the barycentric built-ins (pixel), Layer or ViewportIndex written (vertex)
+} bg_iface;
+static uint32_t bg_components(bg_type t) { return (uint32_t)t.comps * (t.array ? t.array : 1); }
+static int bg_parse(const uint32_t *w, size_t n, uint32_t sc, bg_iface *out, char *err, size_t errn) {
+#define FAIL(...) do { snprintf(err, errn, __VA_ARGS__); goto fail; } while (0)
+    enum { BG_OpTypeArray = 28, BG_DecBlock = 2, BG_DecPerVertex = 5285, BG_DecPerPrim = 5271 };
+    memset(out, 0, sizeof *out); err[0] = 0;
+    uint32_t *op_ = NULL, *a = NULL, *b = NULL, *c = NULL, *at = NULL, *loc = NULL, *bi = NULL;
+    uint8_t *iface = NULL, *flat = NULL, *perv = NULL, *bad = NULL, *isblock = NULL;
+    if (n < 5 || w[0] != 0x07230203 || !w[3]) { snprintf(err, errn, "not SPIR-V"); return 0; }
+    uint32_t bound = w[3]; int neps = 0;
+    op_ = calloc(bound, 4); a = calloc(bound, 4); b = calloc(bound, 4); c = calloc(bound, 4); at = calloc(bound, 4); loc = calloc(bound, 4); bi = calloc(bound, 4);
+    iface = calloc(bound, 1); flat = calloc(bound, 1); perv = calloc(bound, 1); bad = calloc(bound, 1); isblock = calloc(bound, 1);
+    if (!op_ || !a || !b || !c || !at || !loc || !bi || !iface || !flat || !perv || !bad || !isblock) FAIL("out of memory");
+    for (uint32_t i = 0; i < bound; i++) loc[i] = bi[i] = ~0u;
+    for (size_t i = 5; i < n;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (!len || i + len > n) FAIL("bad instruction at word %zu", i);
+        if (op == OpFunction) break;
+        if (op == OpEntryPoint && len >= 4) {
+            if (++neps > 1) FAIL("more than one entry point");
+            uint32_t start = 0;
+            for (uint32_t k = 3; k < len && !start; k++) { uint32_t x = w[i + k]; if (!(x & 0xff) || !(x & 0xff00) || !(x & 0xff0000) || !(x & 0xff000000u)) start = k + 1; }
+            if (!start) FAIL("an entry point name with no end");
+            for (uint32_t k = start; k < len; k++) if (w[i + k] < bound) iface[w[i + k]] = 1;
+        } else if (op == OpDecorate && len >= 3 && w[i + 1] < bound) {
+            uint32_t id = w[i + 1], d = w[i + 2];
+            if (d == DecLocation && len >= 4) loc[id] = w[i + 3];
+            else if (d == DecBuiltIn && len >= 4) bi[id] = w[i + 3];
+            else if (d == DecFlat) flat[id] = 1;
+            else if (d == BG_DecPerVertex) perv[id] = 1;
+            else if (d == BG_DecBlock) isblock[id] = 1;
+            else if (d == 15 || d == 29 || d == 31 || d == 35 || d == 36 || d == 37 || d == BG_DecPerPrim) bad[id] = 1;   // Patch, Stream, Component, Offset, XfbBuffer/Stride, PerPrimitiveEXT
+        } else if ((op == OpTypeFloat || op == OpTypeInt || op == OpTypeVector || op == OpTypePointer || op == BG_OpTypeArray || op == OpTypeStruct) && len >= 3 && w[i + 1] < bound) {
+            uint32_t id = w[i + 1]; op_[id] = op; a[id] = w[i + 2]; b[id] = len >= 4 ? w[i + 3] : 0; c[id] = len >= 5 ? w[i + 4] : 0; at[id] = (uint32_t)i;
+        } else if ((op == OpVariable || op == OpConstant) && len >= 4 && w[i + 2] < bound) {
+            uint32_t id = w[i + 2]; op_[id] = op; a[id] = w[i + 1]; b[id] = w[i + 3]; at[id] = (uint32_t)i;
+        }
+        i += len;
+    }
+    if (!neps) FAIL("no entry point");
+    // a type's shape: 32-bit scalar/vector, one array level; 0 = not taken
+    #define BG_SCALAR(t, o) ((t) < bound && ((op_[t] == OpTypeFloat && a[t] == 32 && ((o)->kind = 1)) || (op_[t] == OpTypeInt && a[t] == 32 && ((o)->kind = b[t] ? 2 : 3))))
+    for (uint32_t v = 1; v < bound; v++) {
+        if (op_[v] != OpVariable || b[v] != sc || !iface[v]) continue;
+        uint32_t pt = a[v], t = pt < bound && op_[pt] == OpTypePointer ? b[pt] : 0;
+        if (!t || t >= bound) FAIL("interface variable id %u of no pointer type", v);
+        if (op_[t] == OpTypeStruct) {   // the gl_PerVertex block, cloned member for member (Vulkan matches it exactly between stages)
+            if (out->has_block) FAIL("more than one interface block");
+            if (!isblock[t]) FAIL("a user struct varying");
+            uint32_t len = w[at[t]] >> 16;
+            if (len < 3 || len - 2 > 6) FAIL("a gl_PerVertex block of %u members", len >= 2 ? len - 2 : 0);
+            out->has_block = 1; out->nblk = (int)(len - 2);
+            for (int m = 0; m < out->nblk; m++) {
+                uint32_t mbi = ~0u, mt = w[at[t] + 2 + m];
+                for (size_t i = 5; i < n;) { uint32_t op = w[i] & 0xffff, l = w[i] >> 16; if (op == OpFunction) break;
+                    if (op == OpMemberDecorate && l >= 5 && w[i + 1] == t && w[i + 2] == (uint32_t)m && w[i + 3] == DecBuiltIn) mbi = w[i + 4];
+                    i += l; }
+                if (mbi != 0 && mbi != 1 && mbi != 3 && mbi != 4) FAIL("a gl_PerVertex member built-in %u (not Position/PointSize/ClipDistance/CullDistance)", mbi);
+                bg_type bt = {0};
+                if (mt < bound && op_[mt] == BG_OpTypeArray) { if (b[mt] >= bound || op_[b[mt]] != OpConstant || !b[b[mt]] || b[b[mt]] > 8) FAIL("a gl_PerVertex array member of no small length"); bt.array = (uint16_t)b[b[mt]]; mt = a[mt]; }
+                if (mt < bound && op_[mt] == OpTypeVector) { bt.comps = (uint8_t)b[mt]; mt = a[mt]; } else bt.comps = 1;
+                if (bt.comps < 1 || bt.comps > 4 || !BG_SCALAR(mt, &bt) || bt.kind != 1) FAIL("a gl_PerVertex member that is not 32-bit float");
+                if (mbi == 0 && (bt.comps != 4 || bt.array)) FAIL("a Position member that is not vec4");
+                out->blk[m].bi = mbi; out->blk[m].t = bt;
+            }
+            int pos = 0; for (int m = 0; m < out->nblk; m++) pos |= out->blk[m].bi == 0;
+            if (!pos) FAIL("a gl_PerVertex block with no Position");
+            continue;
+        }
+        if (bi[v] != ~0u) {
+            if (bi[v] == 7) out->prim = 1;
+            else if (bi[v] == 5286) out->bary = 1;
+            else if (bi[v] == 5287) out->bary_np = 1;
+            else if ((bi[v] == 9 || bi[v] == 10) && sc == SCOutput) out->layer_vp = 1;
+            else if (sc == SCOutput && (bi[v] == 0 || bi[v] == 1 || bi[v] == 3 || bi[v] == 4)) FAIL("a standalone Position/PointSize/Clip/Cull output (no gl_PerVertex block)");
+            continue;   // the rest (FragCoord, FrontFacing, SampleId, a pixel ClipDistance): the geometry shader neither declares nor changes them
+        }
+        if (bad[v]) FAIL("a varying at location %u with a Patch, Stream, Component, transform-feedback or per-primitive decoration", loc[v]);
+        if (loc[v] == ~0u) FAIL("interface variable id %u with no location or built-in", v);
+        if (out->nio == 48) FAIL("more than 48 varyings");
+        bg_type bt = {0}; uint32_t tt = t;
+        if (op_[tt] == BG_OpTypeArray) {
+            if (b[tt] >= bound || op_[b[tt]] != OpConstant || !b[b[tt]] || b[b[tt]] > 32) FAIL("a varying array of no small length at location %u", loc[v]);
+            bt.array = (uint16_t)b[b[tt]]; tt = a[tt];
+        }
+        if (tt < bound && op_[tt] == OpTypeVector) { bt.comps = (uint8_t)b[tt]; tt = a[tt]; } else bt.comps = 1;
+        if (bt.comps < 1 || bt.comps > 4 || !BG_SCALAR(tt, &bt)) FAIL("a varying at location %u that is not 32-bit scalar/vector/array", loc[v]);
+        if (perv[v]) {   // vec4[3] of floats (bary_rewrite checks the body); the source is one vec4
+            if (bt.array != 3 || bt.comps != 4 || bt.kind != 1) FAIL("a PerVertexKHR input at location %u that is not vec4[3] float", loc[v]);
+            bt.array = 0;
+        }
+        out->io[out->nio++] = (bg_io){loc[v], bt, flat[v], perv[v]};
+    }
+    #undef BG_SCALAR
+    free(op_); free(a); free(b); free(c); free(at); free(loc); free(bi); free(iface); free(flat); free(perv); free(bad); free(isblock);
+    return 1;
+fail:
+    free(op_); free(a); free(b); free(c); free(at); free(loc); free(bi); free(iface); free(flat); free(perv); free(bad); free(isblock);
+    return 0;
+#undef FAIL
+}
+int vka_spv_bary_plan_of(const uint32_t *fs, size_t n, const vka_bary_limits *lim, vka_bary_plan *plan, char *err, size_t errn) {
+    bg_iface f; memset(plan, 0, sizeof *plan); plan->bary = plan->bary_np = -1;
+    if (!bg_parse(fs, n, SCInput, &f, err, errn)) return 0;
+    uint32_t cap = 32;
+    if (lim && lim->fs_in && lim->fs_in / 4 < cap) cap = lim->fs_in / 4;
+    if (lim && lim->gs_out && lim->gs_out / 4 < cap) cap = lim->gs_out / 4;
+    uint8_t used[32] = {0}; uint32_t comps = 0;
+    for (int i = 0; i < f.nio; i++) {
+        uint32_t l = f.io[i].loc, foot = f.io[i].pv ? 1 : f.io[i].t.array ? f.io[i].t.array : 1;
+        if (l >= 32 || l + foot > 32) { snprintf(err, errn, "a varying at location %u past 31", l); return 0; }
+        for (uint32_t k = l; k < l + foot; k++) { if (used[k]) { snprintf(err, errn, "two pixel inputs at location %u", k); return 0; } used[k] = 1; }
+        comps += f.io[i].pv ? 12 : bg_components(f.io[i].t);
+        if (f.io[i].pv) {
+            if (plan->npv == VKA_BARY_MAX_PV) { snprintf(err, errn, "more than %d PerVertexKHR locations", VKA_BARY_MAX_PV); return 0; }
+            plan->pv[plan->npv++].src = l;
+        }
+    }
+    if (!plan->npv && !f.bary && !f.bary_np) { snprintf(err, errn, "no PerVertexKHR input or barycentric built-in"); return 0; }
+    for (int i = 1; i < plan->npv; i++) { uint32_t s = plan->pv[i].src; int j = i - 1; while (j >= 0 && plan->pv[j].src > s) { plan->pv[j + 1].src = plan->pv[j].src; j--; } plan->pv[j + 1].src = s; }
+    // the lowest free location under the device's cap, or -1
+    #define BG_FREE() ({ int _r = -1; for (uint32_t _k = 0; _k < cap && _r < 0; _k++) if (!used[_k]) { used[_k] = 1; _r = (int)_k; } _r; })
+    for (int i = 0; i < plan->npv; i++) {
+        plan->pv[i].loc[0] = plan->pv[i].src;
+        for (int k = 1; k < 3; k++) { int l = BG_FREE(); if (l < 0) { snprintf(err, errn, "no free location under %u for PerVertexKHR location %u vertex %d (%u user components)", cap, plan->pv[i].src, k, comps); return 0; } plan->pv[i].loc[k] = (uint32_t)l; }
+    }
+    if (f.bary) { plan->bary = BG_FREE(); comps += 3; if (plan->bary < 0) { snprintf(err, errn, "no free location under %u for the perspective corner weights", cap); return 0; } }
+    if (f.bary_np) { plan->bary_np = BG_FREE(); comps += 3; if (plan->bary_np < 0) { snprintf(err, errn, "no free location under %u for the no-perspective corner weights", cap); return 0; } }
+    #undef BG_FREE
+    plan->components = comps;
+    if (lim && lim->fs_in && comps > lim->fs_in) { snprintf(err, errn, "%u pixel input components with the per-vertex triples, the device's %u", comps, lim->fs_in); return 0; }
+    return 1;
+}
+
+// The generated module's own types and constants, interned (a second scalar/vector/pointer declaration is invalid SPIR-V)
+typedef struct {
+    vec_t decl, annot; uint32_t nb;
+    uint32_t scal[4], vec[4][5];
+    struct { uint32_t e, l, id; } arr[64]; int narr;
+    struct { uint32_t sc, t, id; } ptr[96]; int nptr;
+    struct { uint32_t v, id; } uc[32]; int nuc;
+    struct { uint32_t t, id; } nul[32]; int nnul;
+    uint32_t f0, f1, corner[3], pad4;
+} bg_gen;
+static uint32_t bg_scalar(bg_gen *g, int kind) {
+    if (g->scal[kind]) return g->scal[kind];
+    uint32_t id = g->nb++;
+    uint32_t x[4] = {(kind == 1 ? 3u : 4u) << 16 | (kind == 1 ? OpTypeFloat : OpTypeInt), id, 32, kind == 2};
+    if (!put_n(&g->decl, x, kind == 1 ? 3 : 4)) return 0;
+    return g->scal[kind] = id;
+}
+static uint32_t bg_uconst(bg_gen *g, uint32_t v) {
+    for (int i = 0; i < g->nuc; i++) if (g->uc[i].v == v) return g->uc[i].id;
+    uint32_t u = bg_scalar(g, 3); if (!u || g->nuc == 32) return 0;
+    uint32_t id = g->nb++, x[4] = {4u << 16 | OpConstant, u, id, v};
+    if (!put_n(&g->decl, x, 4)) return 0;
+    g->uc[g->nuc].v = v; g->uc[g->nuc++].id = id; return id;
+}
+static uint32_t bg_array(bg_gen *g, uint32_t e, uint32_t l) {
+    for (int i = 0; i < g->narr; i++) if (g->arr[i].e == e && g->arr[i].l == l) return g->arr[i].id;
+    uint32_t lc = bg_uconst(g, l); if (!lc || g->narr == 64) return 0;
+    uint32_t id = g->nb++, x[4] = {4u << 16 | 28, id, e, lc};   // OpTypeArray
+    if (!put_n(&g->decl, x, 4)) return 0;
+    g->arr[g->narr].e = e; g->arr[g->narr].l = l; g->arr[g->narr++].id = id; return id;
+}
+static uint32_t bg_type_id(bg_gen *g, bg_type t) {
+    uint32_t s = bg_scalar(g, t.kind); if (!s) return 0;
+    uint32_t e = s;
+    if (t.comps > 1) {
+        if (!g->vec[t.kind][t.comps]) {
+            uint32_t id = g->nb++, x[4] = {4u << 16 | OpTypeVector, id, s, t.comps};
+            if (!put_n(&g->decl, x, 4)) return 0;
+            g->vec[t.kind][t.comps] = id;
+        }
+        e = g->vec[t.kind][t.comps];
+    }
+    return t.array ? bg_array(g, e, t.array) : e;
+}
+static uint32_t bg_ptr(bg_gen *g, uint32_t sc, uint32_t t) {
+    for (int i = 0; i < g->nptr; i++) if (g->ptr[i].sc == sc && g->ptr[i].t == t) return g->ptr[i].id;
+    if (g->nptr == 96) return 0;
+    uint32_t id = g->nb++, x[4] = {4u << 16 | OpTypePointer, id, sc, t};
+    if (!put_n(&g->decl, x, 4)) return 0;
+    g->ptr[g->nptr].sc = sc; g->ptr[g->nptr].t = t; g->ptr[g->nptr++].id = id; return id;
+}
+static uint32_t bg_var(bg_gen *g, uint32_t sc, uint32_t t, int32_t loc, int32_t builtin) {
+    uint32_t p = bg_ptr(g, sc, t); if (!p) return 0;
+    uint32_t id = g->nb++, x[4] = {4u << 16 | OpVariable, p, id, sc};
+    if (!put_n(&g->decl, x, 4)) return 0;
+    if (loc >= 0) { uint32_t d[4] = {4u << 16 | OpDecorate, id, DecLocation, (uint32_t)loc}; if (!put_n(&g->annot, d, 4)) return 0; }
+    if (builtin >= 0) { uint32_t d[4] = {4u << 16 | OpDecorate, id, DecBuiltIn, (uint32_t)builtin}; if (!put_n(&g->annot, d, 4)) return 0; }
+    return id;
+}
+static uint32_t bg_null(bg_gen *g, uint32_t t) {
+    for (int i = 0; i < g->nnul; i++) if (g->nul[i].t == t) return g->nul[i].id;
+    if (g->nnul == 32) return 0;
+    uint32_t id = g->nb++, x[3] = {3u << 16 | 46, t, id};   // OpConstantNull
+    if (!put_n(&g->decl, x, 3)) return 0;
+    g->nul[g->nnul].t = t; g->nul[g->nnul++].id = id; return id;
+}
+static uint32_t bg_consts(bg_gen *g) {   // 0.0, 1.0, the corners, (0,0,0,1); 0 = out of memory
+    if (g->f0) return g->f0;
+    uint32_t f = bg_scalar(g, 1), v3 = bg_type_id(g, (bg_type){1, 3, 0}), v4 = bg_type_id(g, (bg_type){1, 4, 0});
+    if (!f || !v3 || !v4) return 0;
+    g->f0 = g->nb++; g->f1 = g->nb++;
+    uint32_t x[] = {4u << 16 | OpConstant, f, g->f0, 0, 4u << 16 | OpConstant, f, g->f1, 0x3f800000u};
+    if (!put_n(&g->decl, x, sizeof x / 4)) return 0;
+    for (int i = 0; i < 3; i++) {
+        g->corner[i] = g->nb++;
+        uint32_t y[6] = {6u << 16 | OpConstantComposite, v3, g->corner[i], i == 0 ? g->f1 : g->f0, i == 1 ? g->f1 : g->f0, i == 2 ? g->f1 : g->f0};
+        if (!put_n(&g->decl, y, 6)) return 0;
+    }
+    g->pad4 = g->nb++;
+    uint32_t y[7] = {7u << 16 | OpConstantComposite, v4, g->pad4, g->f0, g->f0, g->f0, g->f1};
+    return put_n(&g->decl, y, 7) ? g->f0 : 0;
+}
+uint32_t *vka_spv_bary_gs(const uint32_t *vw, size_t vn, const uint32_t *fw, size_t fn, const vka_bary_plan *plan, const vka_bary_limits *lim,
+                          uint32_t *copied, uint32_t *nulled, size_t *out_nw, char *err, size_t errn) {
+#define FAIL(...) do { snprintf(err, errn, __VA_ARGS__); goto fail; } while (0)
+    bg_iface v, f; bg_gen g; vec_t o = {0}, body = {0};
+    memset(&g, 0, sizeof g); g.nb = 1; *copied = *nulled = 0; err[0] = 0;
+    if (!bg_parse(vw, vn, SCOutput, &v, err, errn)) { char e2[200]; snprintf(e2, sizeof e2, "the vertex shader: %s", err); snprintf(err, errn, "%s", e2); return NULL; }
+    if (!bg_parse(fw, fn, SCInput, &f, err, errn)) { char e2[200]; snprintf(e2, sizeof e2, "the pixel shader: %s", err); snprintf(err, errn, "%s", e2); return NULL; }
+    if (!v.has_block) FAIL("the vertex shader has no gl_PerVertex block");
+    if (v.layer_vp) FAIL("the vertex shader writes Layer or ViewportIndex, which a geometry shader cannot read");
+    // What is copied: each ordinary pixel input (its vertex output, or a constant), each per-vertex source (never constant-filled)
+    typedef struct { bg_io io; int src; uint32_t in, out; } bg_copy;   // src: the vertex output is there
+    bg_copy cp[48]; int ncp = 0;
+    struct { uint32_t in, out[3]; } pv[VKA_BARY_MAX_PV];
+    uint32_t gs_in = 0, gs_out = plan->components + (f.prim ? 1 : 0);
+    for (int m = 0; m < v.nblk; m++) { gs_in += bg_components(v.blk[m].t); gs_out += bg_components(v.blk[m].t); }
+    for (int i = 0; i < f.nio; i++) if (!f.io[i].pv) {
+        bg_io *s = NULL;
+        for (int j = 0; j < v.nio; j++) if (v.io[j].loc == f.io[i].loc) s = &v.io[j];
+        if (s && (s->t.kind != f.io[i].t.kind || s->t.comps != f.io[i].t.comps || s->t.array != f.io[i].t.array))
+            FAIL("location %u: the vertex shader writes another type than the pixel shader reads", f.io[i].loc);
+        cp[ncp].io = f.io[i]; cp[ncp].src = s != NULL; cp[ncp].in = cp[ncp].out = 0; ncp++;
+        if (s) { gs_in += bg_components(f.io[i].t); if (f.io[i].loc < 32) *copied |= 1u << f.io[i].loc; }
+        else if (f.io[i].loc < 32) *nulled |= 1u << f.io[i].loc;
+    }
+    for (int i = 0; i < plan->npv; i++) {
+        bg_io *s = NULL;
+        for (int j = 0; j < v.nio; j++) if (v.io[j].loc == plan->pv[i].src) s = &v.io[j];
+        if (!s) FAIL("the vertex shader does not write PerVertexKHR location %u", plan->pv[i].src);
+        if (s->t.kind != 1 || s->t.comps != 4 || s->t.array) FAIL("PerVertexKHR location %u: the vertex shader does not write a vec4 of floats", plan->pv[i].src);
+        gs_in += 4;
+    }
+    if (f.prim) gs_in += 1;
+    if (lim && lim->gs_in && gs_in > lim->gs_in) FAIL("%u geometry input components, the device's %u", gs_in, lim->gs_in);
+    if (lim && lim->gs_out && gs_out > lim->gs_out) FAIL("%u geometry output components with the per-vertex triples, the device's %u", gs_out, lim->gs_out);
+    if (lim && lim->gs_total && 3 * gs_out > lim->gs_total) FAIL("%u geometry total output components (3 vertices), the device's %u", 3 * gs_out, lim->gs_total);
+    if (!bg_consts(&g)) FAIL("out of memory");
+    // The block, cloned; its array of three in, itself out
+    uint32_t blk = g.nb++, blk_in, blk_out, blk_mt[6];
+    { uint32_t x[8] = {(uint32_t)(2 + v.nblk) << 16 | OpTypeStruct, blk};
+      for (int m = 0; m < v.nblk; m++) { blk_mt[m] = bg_type_id(&g, v.blk[m].t); if (!blk_mt[m]) FAIL("out of memory"); x[2 + m] = blk_mt[m]; }
+      // (the member types were declared into decl after blk's id was taken: ids need not be in declaration order, uses must follow declarations)
+      if (!put_n(&g.decl, x, (size_t)(2 + v.nblk))) FAIL("out of memory");
+      uint32_t d[3] = {3u << 16 | OpDecorate, blk, 2};   // Block
+      if (!put_n(&g.annot, d, 3)) FAIL("out of memory");
+      for (int m = 0; m < v.nblk; m++) { uint32_t y[5] = {5u << 16 | OpMemberDecorate, blk, (uint32_t)m, DecBuiltIn, v.blk[m].bi}; if (!put_n(&g.annot, y, 5)) FAIL("out of memory"); } }
+    blk_in = bg_var(&g, SCInput, bg_array(&g, blk, 3), -1, -1);
+    blk_out = bg_var(&g, SCOutput, blk, -1, -1);
+    if (!blk_in || !blk_out) FAIL("out of memory");
+    uint32_t iface[160]; int niface = 0; iface[niface++] = blk_in; iface[niface++] = blk_out;
+    for (int i = 0; i < ncp; i++) {
+        uint32_t t = bg_type_id(&g, cp[i].io.t); if (!t) FAIL("out of memory");
+        if (cp[i].src) { cp[i].in = bg_var(&g, SCInput, bg_array(&g, t, 3), (int32_t)cp[i].io.loc, -1); if (!cp[i].in) FAIL("out of memory"); iface[niface++] = cp[i].in; }
+        cp[i].out = bg_var(&g, SCOutput, t, (int32_t)cp[i].io.loc, -1); if (!cp[i].out) FAIL("out of memory"); iface[niface++] = cp[i].out;
+    }
+    uint32_t t_v4 = bg_type_id(&g, (bg_type){1, 4, 0}), t_v3 = bg_type_id(&g, (bg_type){1, 3, 0});
+    for (int i = 0; i < plan->npv; i++) {
+        pv[i].in = bg_var(&g, SCInput, bg_array(&g, t_v4, 3), (int32_t)plan->pv[i].src, -1); if (!pv[i].in) FAIL("out of memory"); iface[niface++] = pv[i].in;
+        for (int k = 0; k < 3; k++) { pv[i].out[k] = bg_var(&g, SCOutput, t_v4, (int32_t)plan->pv[i].loc[k], -1); if (!pv[i].out[k]) FAIL("out of memory"); iface[niface++] = pv[i].out[k]; }
+    }
+    uint32_t bary_out = 0, bary_np_out = 0, prim_in = 0, prim_out = 0;
+    if (plan->bary >= 0) { bary_out = bg_var(&g, SCOutput, t_v3, plan->bary, -1); if (!bary_out) FAIL("out of memory"); iface[niface++] = bary_out; }
+    if (plan->bary_np >= 0) { bary_np_out = bg_var(&g, SCOutput, t_v3, plan->bary_np, -1); if (!bary_np_out) FAIL("out of memory"); iface[niface++] = bary_np_out; }
+    if (f.prim) {
+        uint32_t ti = bg_scalar(&g, 2);
+        prim_in = bg_var(&g, SCInput, ti, -1, 7); prim_out = bg_var(&g, SCOutput, ti, -1, 7);
+        if (!prim_in || !prim_out) FAIL("out of memory");
+        iface[niface++] = prim_in; iface[niface++] = prim_out;
+    }
+    uint32_t t_void = g.nb++, t_fn = g.nb++, main_id = g.nb++, label = g.nb++;
+    { uint32_t x[] = {2u << 16 | OpTypeVoid, t_void, 3u << 16 | 33, t_fn, t_void}; if (!put_n(&g.decl, x, sizeof x / 4)) FAIL("out of memory"); }   // OpTypeFunction
+    // The body, unrolled: no control flow, no descriptors, OutputVertices 3
+    for (int i = 0; i < 3; i++) {
+        uint32_t ci = bg_uconst(&g, (uint32_t)i), c0 = bg_uconst(&g, 0);
+        if (!ci || !c0) FAIL("out of memory");
+        for (int m = 0; m < v.nblk; m++) {
+            uint32_t cm = bg_uconst(&g, (uint32_t)m), pin = bg_ptr(&g, SCInput, blk_mt[m]), pout = bg_ptr(&g, SCOutput, blk_mt[m]);
+            if (!cm || !pin || !pout) FAIL("out of memory");
+            uint32_t p1 = g.nb++, val = g.nb++, p2 = g.nb++;
+            uint32_t x[] = {6u << 16 | OpAccessChain, pin, p1, blk_in, ci, cm, 4u << 16 | OpLoad, blk_mt[m], val, p1,
+                            5u << 16 | OpAccessChain, pout, p2, blk_out, cm, 3u << 16 | OpStore, p2, val};
+            if (!put_n(&body, x, sizeof x / 4)) FAIL("out of memory");
+        }
+        for (int k = 0; k < ncp; k++) {
+            uint32_t t = bg_type_id(&g, cp[k].io.t), val;
+            if (cp[k].src) {   // a Flat input from vertex 0 at every emit, so the provoking vertex cannot change it either
+                uint32_t pin = bg_ptr(&g, SCInput, t), p1 = g.nb++; val = g.nb++;
+                uint32_t x[] = {5u << 16 | OpAccessChain, pin, p1, cp[k].in, cp[k].io.flat ? c0 : ci, 4u << 16 | OpLoad, t, val, p1};
+                if (!pin || !put_n(&body, x, sizeof x / 4)) FAIL("out of memory");
+            } else val = cp[k].io.t.kind == 1 && cp[k].io.t.comps == 4 && !cp[k].io.t.array ? g.pad4 : bg_null(&g, t);
+            uint32_t x[3] = {3u << 16 | OpStore, cp[k].out, val};
+            if (!val || !put_n(&body, x, 3)) FAIL("out of memory");
+        }
+        for (int k = 0; k < plan->npv; k++) for (int q = 0; q < 3; q++) {
+            uint32_t cq = bg_uconst(&g, (uint32_t)q), pin = bg_ptr(&g, SCInput, t_v4), p1 = g.nb++, val = g.nb++;
+            uint32_t x[] = {5u << 16 | OpAccessChain, pin, p1, pv[k].in, cq, 4u << 16 | OpLoad, t_v4, val, p1, 3u << 16 | OpStore, pv[k].out[q], val};
+            if (!cq || !pin || !put_n(&body, x, sizeof x / 4)) FAIL("out of memory");
+        }
+        if (bary_out) { uint32_t x[3] = {3u << 16 | OpStore, bary_out, g.corner[i]}; if (!put_n(&body, x, 3)) FAIL("out of memory"); }
+        if (bary_np_out) { uint32_t x[3] = {3u << 16 | OpStore, bary_np_out, g.corner[i]}; if (!put_n(&body, x, 3)) FAIL("out of memory"); }
+        if (prim_in) {
+            uint32_t val = g.nb++, x[] = {4u << 16 | OpLoad, bg_scalar(&g, 2), val, prim_in, 3u << 16 | OpStore, prim_out, val};
+            if (!put_n(&body, x, sizeof x / 4)) FAIL("out of memory");
+        }
+        if (!put(&body, 1u << 16 | 218)) FAIL("out of memory");   // OpEmitVertex
+    }
+    // Assemble: SPIR-V 1.0, Geometry (Clip/Cull distance only when the block has them), Triangles in, a strip of three out
+    int clip = 0, cull = 0; for (int m = 0; m < v.nblk; m++) { clip |= v.blk[m].bi == 3; cull |= v.blk[m].bi == 4; }
+    { uint32_t x[] = {0x07230203u, 0x00010000u, 0, 0, 0, 2u << 16 | 17, 2}; if (!put_n(&o, x, sizeof x / 4)) FAIL("out of memory"); }   // OpCapability Geometry
+    if (clip) { uint32_t x[] = {2u << 16 | 17, 32}; if (!put_n(&o, x, 2)) FAIL("out of memory"); }
+    if (cull) { uint32_t x[] = {2u << 16 | 17, 33}; if (!put_n(&o, x, 2)) FAIL("out of memory"); }
+    { uint32_t x[] = {3u << 16 | 14, 0, 1}; if (!put_n(&o, x, 3)) FAIL("out of memory"); }   // OpMemoryModel Logical GLSL450
+    { uint32_t x[] = {(uint32_t)(5 + niface) << 16 | OpEntryPoint, 3, main_id, 0x6e69616du, 0};   // Geometry, "main"
+      if (!put_n(&o, x, 5)) FAIL("out of memory");
+      for (int i = 0; i < niface; i++) if (!put(&o, iface[i])) FAIL("out of memory"); }
+    { uint32_t x[] = {3u << 16 | OpExecutionMode, main_id, 22, 3u << 16 | OpExecutionMode, main_id, 29, 4u << 16 | OpExecutionMode, main_id, 26, 3};
+      if (!put_n(&o, x, sizeof x / 4)) FAIL("out of memory"); }   // Triangles, OutputTriangleStrip, OutputVertices 3
+    if (!put_n(&o, g.annot.w, g.annot.n) || !put_n(&o, g.decl.w, g.decl.n)) FAIL("out of memory");
+    { uint32_t x[] = {5u << 16 | OpFunction, t_void, main_id, 0, t_fn, 2u << 16 | OpLabel, label}; if (!put_n(&o, x, sizeof x / 4)) FAIL("out of memory"); }
+    if (!put_n(&o, body.w, body.n)) FAIL("out of memory");
+    { uint32_t x[] = {1u << 16 | 219, 1u << 16 | OpReturn, 1u << 16 | OpFunctionEnd}; if (!put_n(&o, x, 3)) FAIL("out of memory"); }   // OpEndPrimitive
+    o.w[3] = g.nb;
+    free(g.decl.w); free(g.annot.w); free(body.w);
+    *out_nw = o.n; return o.w;
+fail:
+    free(g.decl.w); free(g.annot.w); free(body.w); free(o.w); *copied = *nulled = 0;
+    return NULL;
 #undef FAIL
 }

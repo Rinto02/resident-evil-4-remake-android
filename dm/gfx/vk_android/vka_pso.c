@@ -437,6 +437,11 @@ static int pstate_fill(pstate *P, vka_shader *const sh[VKA_NSTAGE], const vka_la
     // nvnCommandBufferDrawMeshTasks): task (optional), mesh, fragment, the GL depth constant on the mesh stage; it has no vertex input or input assembly state
     static const int ovtx[5] = {0, 3, 4, 2, 1}, omesh[5] = {6, 7, 1, -1, -1};
     const int mesh = sh[7] != NULL, *order = mesh ? omesh : ovtx, nord = mesh ? 3 : 5;
+    // The synthetic barycentric geometry shader (DM_VK_BARY_GS): only triangle-class pipelines behind a vertex shader alone. The draw gate
+    // (vka_draw.c) skips and counts the rest by name -- adjacency and points/lines are dynamic topology no pipeline key can see -- and this
+    // refuses the same shapes for a prewarm record, so an ineligible pipeline is never made with a pixel shader nothing feeds
+    const int bary_gs = vka_shader_bary_gs(sh[1]);
+    if (bary_gs && (mesh || !sh[0] || sh[2] || sh[3] || sh[4] || k->topo != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)) return 0;
     int last_pre = -1;
     for (int i = 0; i < nord - 1; i++) if (sh[order[i]]) last_pre = order[i];
     P->gl_true = VK_TRUE; P->me = (VkSpecializationMapEntry){DMSH_VK_SPEC_GL_DEPTH, 0, sizeof(VkBool32)}; P->spec = (VkSpecializationInfo){1, &P->me, sizeof P->gl_true, &P->gl_true};
@@ -476,6 +481,11 @@ static int pstate_fill(pstate *P, vka_shader *const sh[VKA_NSTAGE], const vka_la
         // A pixel module that reports its pool reads was given early depth tests where they give the late ones' result; alpha to coverage, or its alpha test on, takes the
         // twin without them (vka_shader.c "Texture pool reads")
         if (fs) mod = vka_shader_pfb_pick(mod, k->a2c, k->alpha_func);
+        if (fs && bary_gs) {   // before the pixel stage; the GL depth constant stays on the vertex shader, whose Position this copies
+            VkShaderModule gm = vka_shader_bary_gs_module(sh[0], sh[1]);
+            if (!gm) return 0;
+            P->ss[P->ns++] = (VkPipelineShaderStageCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_GEOMETRY_BIT, .module = gm, .pName = "main"};
+        }
         uint32_t n = P->ns++;
         P->ss[n] = (VkPipelineShaderStageCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = (VkShaderStageFlagBits)stage_bit(s->e->stage), .module = mod, .pName = "main",
                                                     .pSpecializationInfo = frz ? NULL : gl ? &P->spec : fs && P->afunc && (s->e->flags & DMSH_VK_F_ALPHA_TEST) ? &P->aspec : NULL};
@@ -1649,6 +1659,7 @@ static _Atomic uint64_t g_as_queued, g_as_made, g_as_skips, g_as_ns, g_as_lat_ma
 static _Atomic int g_csw_busy, g_psow_busy;   // compiles a dispatch (DM_VK_CS_WAIT_MS, csw_wait) or a draw (DM_VK_PSO_WAIT_MS, psow_wait) waits for, on their own threads
 static _Atomic uint64_t g_csw_n, g_csw_late, g_csw_ns;   // dispatches that waited, those whose pipeline was not made in time, the frame's time waiting
 static _Atomic uint64_t g_psow_n, g_psow_late, g_psow_ns;   // graphics pipelines a draw waited for, those not made in time, the frame's time waiting
+static _Atomic uint64_t g_defer_n, g_defer_mem, g_defer_bary, g_defer_noopt;   // DM_VK_PSO_DEFER: pipelines deferred to the asynchronous threads that would have blocked the frame, of them shader-memory writes and synthetic-geometry barycentric ones, and known long linked pipelines not re-optimized that run
 // The frame's wait budget (DM_VK_PSO_WAIT_FRAME_MS, live, 100; 0 = none; vkpg_wait_budget): 100 ms kept Fast Fusion's race-open frame at stock (1.12 s against 1.09 s;
 // 0 waited up to 209-224 ms a frame) and Ocarina of Time's fresh-cache pace (38-40 ms a frame), Odin 3, Qualcomm's driver, 2026-11-24. The frame (vka_frame) the waits are counted for, their time in it, the most one frame waited,
 // and the draws that would have waited but found the frame's budget spent (skipped, their pipeline queued)
@@ -1834,6 +1845,7 @@ void vka_pso_async_line(char *out, size_t n) {
              "background compiles %d at once (%s), their gate held the frame's %.0f ms and the speculative ones %.0f ms; "
              "taken %s: %llu cheapest (mean wait %.0f ms), %llu oldest (mean wait %.0f ms); "
              "graphics draws that waited for their pipeline %llu, %llu of them not made in time, %.0f ms in all (DM_VK_PSO_WAIT_MS), at most %.0f ms in one frame, %llu skipped for the frame's budget (DM_VK_PSO_WAIT_FRAME_MS); "
+             "[re4-pso-defer-v1] deferred to the background %llu (%llu shader-memory writes, %llu synthetic-geometry barycentric, %llu known long linked ones not re-optimized); "
              "compute dispatches that waited for their pipeline %llu, %llu of them not made in time, %.0f ms in all (DM_VK_CS_WAIT_MS)",
              (unsigned long long)atomic_load(&g_as_queued), (unsigned long long)atomic_load(&g_as_made), atomic_load(&g_as_ns) / 1e6, atomic_load(&g_as_lat_max_ns) / 1e6,
              atomic_load(&g_as_depth_max), (unsigned long long)atomic_load(&g_as_skips), (unsigned long long)atomic_load(&g_as_kept), atomic_load(&g_gate_slots), pso_overlap() ? "ungated: DM_VK_PREWARM_OVERLAP=1" : "by memory, DM_VK_PSO_SLOTS",
@@ -1841,16 +1853,35 @@ void vka_pso_async_line(char *out, size_t n) {
              g_as_order ? "least cost first, the oldest in turn (DM_VK_PSO_ORDER)" : "in arrival order (DM_VK_PSO_ORDER=0)",
              (unsigned long long)cn, cl, (unsigned long long)on, ol,
              (unsigned long long)atomic_load(&g_psow_n), (unsigned long long)atomic_load(&g_psow_late), atomic_load(&g_psow_ns) / 1e6, fwmax, fwcut,
+             (unsigned long long)atomic_load(&g_defer_n), (unsigned long long)atomic_load(&g_defer_mem), (unsigned long long)atomic_load(&g_defer_bary), (unsigned long long)atomic_load(&g_defer_noopt),
              (unsigned long long)atomic_load(&g_csw_n), (unsigned long long)atomic_load(&g_csw_late), atomic_load(&g_csw_ns) / 1e6);
 }
-static int gfx_must_wait(int wait_why) {
+// DM_VK_PSO_DEFER (live, default 1, requires DM_VK_PSO_ASYNC), since Resident Evil 4's Story load on Turnip (2026-12-17): the gate below
+// it made every dependency-sensitive or persistent-target miss synchronous -- one frame held 40,159.5 ms of new pipelines, one fragment
+// shader took 54.8 s on the replay thread, and Android closed the game as not responding. A missing pipeline for a target redrawn every
+// frame, or a synthetic-geometry barycentric scene draw on a target's first frame, is instead made on the asynchronous threads (the
+// gated queue, one compile at a time on Turnip: no bounded wait on an ungated thread beside it) and its draws are skipped, counted,
+// until the real pipeline is there; nothing is drawn in its place, and the key is noted for prewarm at queue time. Rasterizer-discard /
+// transform-feedback, persistent-target and non-redrawn shader-memory draws still wait as before, as do mesh pipelines and compute.
+// A redrawn shader-memory draw's results can be stale and an occlusion query empty for the frames until it lands; both are per-frame
+// work by the redrawn test, neither proven for this game. DM_VK_PSO_DEFER=0 restores the old behaviour, DM_VK_PSO_DROP included
+static int gfx_deferrable(vka_shader *const sh[VKA_NSTAGE], int wait_why) {
+    if (!VKA_ENV("DM_VK_PSO_DEFER", 1)) return 0;
+    if (wait_why == VKPG_WAIT_DISCARD) return 0;   // transform feedback / discard: the outputs are the point
+    if (vka_pso_redrawn) return 1;
+    return vka_shader_bary_gs(sh[1]) && wait_why != VKPG_WAIT_MEM;   // a scene target's first frame, not a draw-once table
+}
+static int gfx_must_wait(vka_shader *const sh[VKA_NSTAGE], int wait_why) {
+    if (gfx_deferrable(sh, wait_why)) return 0;
     return !vka_pso_redrawn || (wait_why && !VKA_ENV("DM_VK_PSO_DROP", 0));
 }
 static gval *gfx_obtain(const gkey_full *fk, uint64_t h, size_t len, vka_shader *const sh[VKA_NSTAGE], const vka_layout *lay, const vka_gkey *k, int prewarm, int wait_why, int *made) {
     *made = 0;
-    int async = !prewarm && !sh[7] && as_threads() > 0, kept = async && !vka_pso_redrawn;
-    if (async && gfx_must_wait(wait_why)) async = 0;
-    int wms = async && wait_why ? VKA_ENV("DM_VK_PSO_WAIT_MS", 200) : 0;
+    int async = !prewarm && !sh[7] && as_threads() > 0;
+    int defer = async && gfx_deferrable(sh, wait_why) && (!vka_pso_redrawn || wait_why);   // one that would have blocked the frame
+    int must = async && gfx_must_wait(sh, wait_why), kept = must && !vka_pso_redrawn;
+    if (must) async = 0;
+    int wms = async && !defer && wait_why ? VKA_ENV("DM_VK_PSO_WAIT_MS", 200) : 0;   // deferred: the gated queue alone, no ungated wait thread
     pthread_mutex_lock(&g_mu);
     gval *g = km_get(&g_gfx, fk, h);
     if (g && g->evicted && prewarm) { pthread_mutex_unlock(&g_mu); return NULL; }
@@ -1923,11 +1954,23 @@ static gval *gfx_obtain(const gkey_full *fk, uint64_t h, size_t len, vka_shader 
             *made = 1;
             return g;
         }
-        as_queue(g, len, sh, lay, k, t_make, wait_why != 0);
+        { int kind = VKA_PW_GFX; vka_shader *s5[5] = {0}; pw_slots(sh, s5, &kind); pw_note(kind, s5, k, (uint32_t)(len - offsetof(gkey_full, k))); }   // noted at queue time: a kill while queued keeps the key
+        if (defer) {
+            uint64_t n = atomic_fetch_add(&g_defer_n, 1) + 1;
+            if (wait_why == VKPG_WAIT_MEM) atomic_fetch_add(&g_defer_mem, 1);
+            if (vka_shader_bary_gs(sh[1])) atomic_fetch_add(&g_defer_bary, 1);
+            if (n <= 8 || !(n & (n - 1))) VLOG("[re4-pso-defer-v1] %llu pipelines deferred to the background (the latest vertex %016llx fragment %016llx, %s, redrawn %d, bary-gs %d); their draws are skipped until made, nothing drawn in their place",
+                                               (unsigned long long)n, (unsigned long long)(sh[0] ? sh[0]->key : 0), (unsigned long long)(sh[1] ? sh[1]->key : 0),
+                                               vkpg_wait_why(wait_why), vka_pso_redrawn, vka_shader_bary_gs(sh[1]));
+        }
+        as_queue(g, len, sh, lay, k, t_make, wait_why != 0 || defer);
         *made = 1;
         return g;
     }
     if (kept) atomic_fetch_add(&g_as_kept, 1);
+    if (!prewarm) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 16)
+        VLOG("[re4-pso-defer-v1] a pipeline still made on the frame path: vertex %016llx fragment %016llx, %s, redrawn %d, bary-gs %d, mesh %d, asynchronous threads %d",
+             (unsigned long long)(sh[0] ? sh[0]->key : 0), (unsigned long long)(sh[1] ? sh[1]->key : 0), vkpg_wait_why(wait_why), vka_pso_redrawn, vka_shader_bary_gs(sh[1]), sh[7] != NULL, as_threads()); }
     gfx_build(g, len, sh, lay, k, prewarm, 0, t_make);
     *made = 1;
     return g;
@@ -1975,7 +2018,9 @@ static void gfx_build(gval *g, size_t len, vka_shader *const sh[VKA_NSTAGE], con
     __atomic_store_n(&g->linked, (uint8_t)linked, __ATOMIC_RELEASE); __atomic_store_n(&g->p, p, __ATOMIC_RELEASE); __atomic_store_n(&g->busy, 0, __ATOMIC_RELEASE);
     pthread_cond_broadcast(&g_busy_cv);
     pthread_mutex_unlock(&g_mu);
-    if (linked) opt_queue(g, sh, lay, k);
+    if (linked && VKA_ENV("DM_VK_PSO_DEFER", 1) && gate_heavy(sh[0], sh[1])) {   // a known long compile: the linked pipeline is correct, the single slot goes to pipelines draws wait on; prewarm makes the whole one next run
+        pthread_mutex_lock(&g_mu); g->optimizing = 0; pthread_mutex_unlock(&g_mu); atomic_fetch_add(&g_defer_noopt, 1);
+    } else if (linked) opt_queue(g, sh, lay, k);
 }
 _Thread_local int vka_pso_wait;   // set by the pipeline calls of a draw or dispatch: the NULL they return is a pipeline still being made on the asynchronous threads (not a refusal), vka.h
 static inline VkPipeline gval_use(gval *g) {
@@ -1998,7 +2043,7 @@ VkPipeline vka_gfx_pipeline_wait(vka_shader *const sh[VKA_NSTAGE], const vka_lay
     memcpy(fk.sh, sh, sizeof fk.sh); fk.layout = lay->layout; memcpy(&fk.k, k, len - offsetof(gkey_full, k));
     if (last_g && !__atomic_load_n(&last_g->evicted, __ATOMIC_ACQUIRE) && !memcmp(&fk, &last, len) &&
         !(__atomic_load_n(&last_g->busy, __ATOMIC_ACQUIRE) &&
-          (gfx_must_wait(wait_why) || (wait_why && !__atomic_load_n(&last_g->waited, __ATOMIC_ACQUIRE)))))
+          (gfx_must_wait(sh, wait_why) || (!gfx_deferrable(sh, wait_why) && wait_why && !__atomic_load_n(&last_g->waited, __ATOMIC_ACQUIRE)))))
         return gval_use(last_g);
     int made;
     gval *g = gfx_obtain(&fk, fnv(&fk, len, 1469598103934665603ull), len, sh, lay, k, 0, wait_why, &made);

@@ -649,6 +649,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private String unknownToast;   // the first unknown switch's line with its name, for the toast only (the log has unknownLogLine)
     private List<String> advNotes = new ArrayList<>();   // the [adv] log lines: every override in effect and where it came from (AdvancedSettings.notes)
     private String shapeNote;   // Aspect ratio › Screen shape: the window it read and the shape passed, for the log
+    private String re4LowNote;   // [re4-low-v1]: the Low profile's one log line (settingsEnv runs twice, so it is kept, not logged there)
     private int readinessEnv;   // the lines the readiness check ran with (readinessHold), for the log
 
     /** Where a user line with this key came from, for the [RED] line: the last of env.txt, the game's settings, env-<id>.txt that has it */
@@ -780,6 +781,14 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         String lang = GameLanguage.env(Prefs.gameLang(this, id), GameSettings.phoneTag());   // Game settings › Game language: the phone's by default (a DM_LANG line of the user's wins)
         if (lang != null) env.add(lang);
         env.addAll(Users.env(this));   // Settings › Users: the users the game's account calls list and its user selector offers (hle_account.c), and the one it starts with
+        if ("0400569027BF4000".equals(id)) {   // Resident Evil 4 Low ([re4-low-v1], Prefs.re4Low): last, so its lines win over the saved settings for this run only (duplicate keys: the last setenv wins); the player's own lines still come later. Off: no line at all, the run is exactly as before
+            if (Prefs.re4Low(this, id)) {
+                for (String line : new String[] {"DM_OPMODE=0", "DM_GRAPHICS_SCALE=2", "DM_FPS_TARGET=0", "DM_FPS_LIMIT=30",
+                        "DM_MEM_FILEBACK=1", "DM_MEM_FILEBACK_KINDS=shader,texture", "DM_VK_RAM_SAVER=2", "DM_VK_PSO_ASYNC=2", "DM_VK_PSO_SLOTS=1",
+                        "DM_VK_DLSS=3", "DM_VK_FSR=0", "DM_VK_PRESENT_NEAREST=0", "DM_VK_PRESENT_SCALE=bilinear", "DM_LSFG=0"}) env.add(line);
+                re4LowNote = "[re4-low-v1] profile=low opmode=0(handheld) scale=2 limit=30 ram_saver=2 tex_soft=levels2 fileback=shader,texture pso_async=2 slots=1 dlss=3(gsr2) present=bilinear fg=off saved_settings=unchanged env_txt_wins=1; whether the game sizes anything by the mode or scale is unproven (WindowCrop and the DLSS sizes in this log say)";
+            } else re4LowNote = "[re4-low-v1] profile=off";
+        }
         return gpuNote;
     }
     private String readinessLine;
@@ -1283,6 +1292,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             Native.note(Recommend.logLine(Prefs.recStates(this, id)));   // each recommended setting with its value and source (yours / recommended / default); env.txt lines come later and win
             if (resNote != null) Native.note(resNote);
             if (shapeNote != null) Native.note(shapeNote);
+            if (re4LowNote != null) Native.note(re4LowNote);
             for (String n : advNotes) Native.note(n);
             if (sceneNote != null) Native.note(sceneNote);
             input = Native.hasInput();

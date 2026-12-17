@@ -1059,7 +1059,7 @@ void vka_tex_gw_opaque(uint64_t dst, uint64_t n) { gw_add(GW_OPAQUE, dst, n, 0, 
 // Stores through raw global memory (an address the shader loaded: dmsh_abi.h DMSH_GMEM_LOG_*) land where only the GPU knows: each draw or dispatch with such stores gets a write
 // log of its own, read once its submission is done; its pools (or, in an older ABI's page-hash log, its pages) become writes of unknown bytes, done (the images over them are
 // uploaded again). The log's format is the playing library's (vka_gml.h, vka_shader_lib_differs): each buffer holds either, each log is bound at its format's size
-enum { GML_N = 256 };
+enum { GML_N = 1024 };   // 256 until Resident Evil 4's Story (2026-12-17): more than 256 logs were in flight and later stores were not followed into textures. Each log is at most VKA_GML_MAX_BYTES (4,100), so the pool is about 4 MiB of static spans; an overflow still logs RED once and counts g_gml_none
 static struct { vka_span s; uint64_t fence; int used; unsigned differs; } g_gml[GML_N]; static int g_gml_init; static uint64_t g_gml_pages, g_gml_full, g_gml_none;
 int vka_tex_gml_take(VkDescriptorBufferInfo *bi) {   // 0 = no log free (the caller binds an unread one)
     unsigned differs = vka_shader_lib_differs(); uint32_t n = vka_gml_bytes(differs);

@@ -679,6 +679,11 @@ final class Prefs {
     static boolean ramSaverStrong(Context c, String titleId) { return of(c).getBoolean(gameKey("ram_saver_strong", titleId), false); }
     static void ramSaverStrong(Context c, String titleId, boolean on) { of(c).edit().putBoolean(gameKey("ram_saver_strong", titleId), on).commit(); }
     static int ramSaverLevel(Context c, String titleId) { return ramSaverStrong(c, titleId) ? 2 : ramSaver(c, titleId) ? 1 : 0; }
+    /** Resident Evil 4 Low (GameActivity settingsEnv, [re4-low-v1]): off by default, never automatic, restart-only. Handheld operation mode and graphics
+     *  scale 2 (whether the game sizes anything by them is unproven: the log's WindowCrop and DLSS sizes say), a 30 fps limit, RAM saver Strong, background
+     *  pipelines one compile at a time, the GSR2 DLSS stand-in, bilinear present, no frame generation -- for that run only; no saved setting is rewritten */
+    static boolean re4Low(Context c, String titleId) { return of(c).getBoolean(gameKey("re4_low", titleId), false); }
+    static void re4Low(Context c, String titleId, boolean on) { of(c).edit().putBoolean(gameKey("re4_low", titleId), on).commit(); }
     /** Game settings › Classic render passes (DM_VK_CLASSIC_RP): VkRenderPasses with imageless framebuffers instead of dynamic rendering. Off by default (a GPU loss on Adreno 830 with Turnip, open) */
     static boolean classicPasses(Context c, String titleId) { return of(c).getBoolean(gameKey("vk_classic_rp", titleId), false); }
     static void classicPasses(Context c, String titleId, boolean on) { of(c).edit().putBoolean(gameKey("vk_classic_rp", titleId), on).commit(); }

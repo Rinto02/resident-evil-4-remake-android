@@ -88,3 +88,26 @@ uint32_t vka_half_bcast_size(const vka_half_bcast_in *in, const char **why);
 // built-in load as (1/3, 1/3, 1/3). A malloc'd copy (*out_nw words; *per_vertex / *bary the inputs and built-ins rewritten, either may be NULL), NULL with the
 // reason in err when the module is not that shape
 uint32_t *vka_spv_bary_flat(const uint32_t *w, size_t nw, size_t *out_nw, int *per_vertex, int *bary, char *err, size_t errn);
+
+// Correct barycentric / PerVertexKHR without VK_KHR_fragment_shader_barycentric (vka_spvpatch.c, DM_VK_BARY_GS): a synthetic geometry shader
+// re-emits the triangle with every varying copied, each PerVertexKHR location as three Flat vec4s holding vertices 0/1/2 (the same values at
+// every emitted vertex, so the provoking vertex cannot change them), and corner weights (1,0,0)/(0,1,0)/(0,0,1) as ordinary varyings -- which
+// is how Vulkan defines BaryCoordKHR (perspective interpolation) and BaryCoordNoPerspKHR (NoPerspective), so clipping, viewport and sample
+// position are the hardware's own. The location plan is a deterministic function of the pixel shader alone (vertex 0 keeps its location, the
+// rest take the lowest free locations), made in lib_words so every pixel variant shares it. Fail closed by name outside the taken subset:
+// triangle list/strip behind a vertex shader (the draw and pipeline gates), 32-bit scalar/vector/array varyings, a gl_PerVertex block of
+// Position/PointSize/ClipDistance/CullDistance. Mesh, tessellation, a game geometry shader, transform feedback, adjacency, points/lines,
+// Layer/ViewportIndex writers and component-limit overflow are refused, never approximated
+enum { VKA_BARY_MAX_PV = 8 };
+typedef struct { uint32_t fs_in, gs_in, gs_out, gs_total; } vka_bary_limits;   // component limits, 0 = unchecked
+typedef struct {
+    int npv;
+    struct { uint32_t src, loc[3]; } pv[VKA_BARY_MAX_PV];   // by ascending source location; loc[0] == src
+    int32_t bary, bary_np;                                  // corner-varying locations, -1 = the built-in is absent
+    uint32_t components;                                    // the rewritten pixel shader's user input components
+} vka_bary_plan;
+int vka_spv_bary_plan_of(const uint32_t *fs, size_t n, const vka_bary_limits *lim, vka_bary_plan *plan, char *err, size_t errn);
+uint32_t *vka_spv_bary_fs(const uint32_t *w, size_t nw, const vka_bary_plan *plan, size_t *out_nw, char *err, size_t errn);
+// The whole synthetic geometry module for one vertex / original-pixel pair (*copied / *nulled: ordinary locations copied / constant-filled)
+uint32_t *vka_spv_bary_gs(const uint32_t *vw, size_t vn, const uint32_t *fw, size_t fn, const vka_bary_plan *plan, const vka_bary_limits *lim,
+                          uint32_t *copied, uint32_t *nulled, size_t *out_nw, char *err, size_t errn);

@@ -71,7 +71,7 @@ static vka_shader *variant(vka_shader *s, const vka_tf_layout **L) {
         uint32_t *o = w ? vka_spv_xfb(w, nb / 4, &lay, g_max_loc, &on, err, sizeof err) : NULL;   // tried here, so a draw only takes a variant whose modules will capture
         int ok = o != NULL; free(w); free(o);
         if (ok && (v = calloc(1, sizeof *v))) {
-            *v = *s; memset(v->mods, 0, sizeof v->mods); memset(v->frz, 0, sizeof v->frz); v->vin = v->fout = NULL; v->img = NULL; v->tex = NULL; v->gslink = NULL;
+            *v = *s; memset(v->mods, 0, sizeof v->mods); memset(v->frz, 0, sizeof v->frz); v->vin = v->fout = NULL; v->img = NULL; v->tex = NULL; v->gslink = NULL; v->barygs = NULL;
             v->gs_claim = VK_NULL_HANDLE; v->memu_d = NULL; v->key = s->key ^ VKA_TF_KEY_XOR;
         } else if (ok) snprintf(err, sizeof err, "no memory");
     }

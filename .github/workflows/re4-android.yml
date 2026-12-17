@@ -23,7 +23,7 @@ jobs:
         with: {dotnet-version: '10.0.x'}
       - name: Tools and Android SDK
         run: |
-          sudo apt-get update -q && sudo apt-get install -y -q zsh cmake ninja-build
+          sudo apt-get update -q && sudo apt-get install -y -q zsh cmake ninja-build clang spirv-tools
           python3 -m pip install -q fonttools
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
@@ -35,6 +35,11 @@ jobs:
           python3 dm/gfx/tests/test_vk_per_vertex.py -v
           python3 dm/gfx/tools/test_shader_diag_census.py -v
           python3 dm/tools/tests/test_android_shader_delta.py Repair -v
+          spirv-val --version
+          clang -O1 -g -Wall -Werror -Wno-unused-function -I dm/host -o "$RUNNER_TEMP/t_spv" dm/host/tests/t_android_spvpatch.c dm/gfx/vk_android/vka_spvpatch.c
+          "$RUNNER_TEMP/t_spv"
+          clang -O1 -g -Wall -Werror -Wno-unused-function -I dm/host -o "$RUNNER_TEMP/t_pso" dm/host/tests/t_android_psogate.c
+          "$RUNNER_TEMP/t_pso"
       - name: Stable signing key
         env:
           KS: ${{ secrets.RE4_KEYSTORE_BASE64 }}

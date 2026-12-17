@@ -1637,4 +1637,7 @@
     <string name="res_preset_scene_own">the game\'s own dynamic resolution</string>
     <string name="res_preset_scene_floor">dynamic, at least %1$s</string>
     <string name="res_preset_detail">window %1$s · 3D %2$s</string>
+    <string name="game_re4_low">Low profile (low phones)</string>
+    <string name="game_re4_low_on">The next start: handheld mode and graphics scale 2, a 30 fps limit, RAM saver Strong (softer textures), background pipelines, no frame generation. Experimental: whether the game itself renders smaller is not proven yet. Your saved settings are kept</string>
+    <string name="game_re4_low_off">Your own settings, unchanged (the default)</string>
 </resources>
