@@ -690,6 +690,7 @@ int main(void) {
             4u << 16 | 71, 17, 11, 5286, 4u << 16 | 71, 19, 30, 0,
             4u << 16 | 71, 20, 30, 0, 4u << 16 | 71, 21, 30, 1, 3u << 16 | 71, 21, 14,
             4u << 16 | 71, 22, 11, 7,
+            3u << 16 | 71, 22, 14,   // PrimitiveId is Flat
             2u << 16 | 19, 1, 3u << 16 | 33, 2, 1, 3u << 16 | 22, 5, 32,
             4u << 16 | 23, 6, 5, 4, 4u << 16 | 23, 7, 5, 3, 4u << 16 | 21, 8, 32, 0, 4u << 16 | 21, 23, 32, 1,
             4u << 16 | 43, 8, 9, 3, 4u << 16 | 28, 10, 6, 9,
@@ -733,7 +734,7 @@ int main(void) {
                 if (op == 71 && o[i + 1] == 17 && o[i + 2] == 30 && o[i + 3] == 5) bary_loc = 1;
                 if (op == 61 && o[i + 2] == 29 && o[i + 3] != 16) v1 = 1;   // vertex 1's own input, not vertex 0's
             }
-            CHECK(!bad && flats == 4 && bary_loc && v1, "no extension left, three Flat triples plus the Flat input, corners at 5, vertex 1 apart");
+            CHECK(!bad && flats == 5 && bary_loc && v1, "no extension left, three Flat triples plus the Flat input and PrimitiveId, corners at 5, vertex 1 apart");
             if (val) CHECK(validate(o, on, "barycentric pixel"), "the pixel rewrite is valid SPIR-V");
             free(o);
         }
