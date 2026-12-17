@@ -25,6 +25,10 @@ int main(void) {
           "segment 7 part 2 holds the mesh draw and the dispatch");
     CHECK(vkhd_collect(&r, 8, 1, out, 8) == 1 && out[0].slot == 2, "segment 8 part 1 is its own part, not segment 7's");
     CHECK(vkhd_collect(&r, 7, 3, out, 8) == 0, "a part with nothing recorded collects nothing");
+    // part 0: the whole segment, every part, oldest first (a lost device, whose part timestamps cannot be read)
+    CHECK(vkhd_collect(&r, 7, 0, out, 8) == 4 && out[0].part == 1 && out[2].part == 2 && out[3].kind == VKHD_DISPATCH,
+          "part 0 collects segment 7 whole, in order");
+    CHECK(vkhd_collect(&r, 8, 0, out, 8) == 1 && out[0].slot == 2, "part 0 of segment 8 is its own draw");
     // distinct keys among a part's entries (the dump's summary), zero stages not counted
     vkhd_collect(&r, 7, 1, out, 8);
     CHECK(vkhd_distinct(out, 2, offsetof(vkhd_ent, vs)) == 1 && vkhd_distinct(out, 2, offsetof(vkhd_ent, fs)) == 2

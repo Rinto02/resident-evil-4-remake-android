@@ -86,7 +86,7 @@ class MeshMask(unittest.TestCase):
 
 def census_ns():
     return take('vk_android_build.py', ('diag_error_group', 'image_texel_facts', 'diag_census_lines'),
-                {'re': re, 'collections': collections, 'abi': abi, 'spv': spv, 'DIAG': '[re4-diag-v2]', 'C1_SBUF_UBO_REG': -2})
+                {'re': re, 'collections': collections, 'abi': abi, 'spv': spv, 'DIAG': '[re4-diag-v2]'})
 
 
 class Census(unittest.TestCase):
@@ -94,18 +94,18 @@ class Census(unittest.TestCase):
         self.ns = census_ns()
         sep_slots = 25 << 16 | 2                       # texture bank 2, separate sampler bank 24
         sep_handle = 1 << 28 | 0x140 << 14 | 0x10      # type 1, sampler word 0x140 (push block 5), texture word 0x10
-        # c1: a u64 pair at word 0, a zero pair at word 2, a low half alone at word 4 ([re4-c1-storage-v1] classes, values never printed)
-        c1 = struct.pack('<QQQ', 0x123450000, 0, 0x1234)
-        refl = {'key': 'a' * 16, 'stage': 'ps', 'c1': c1.hex(), 'drv_reads': {'24': {'offsets': [0, 0x500, 0x510], 'dynamic': True}}, 'bindings': [
-            {'name': 'fp_s0', 'kind': abi.KIND_SBUF_UBO, 'reg': 21, 'off': 0x500, 'flags': 1, 'desc': 7, 'count': 1},
-            {'name': 'fp_s4', 'kind': abi.KIND_SBUF_UBO, 'reg': -2, 'off': 0, 'flags': 1, 'desc': 7, 'count': 1},
-            {'name': 'fp_s5', 'kind': abi.KIND_SBUF_UBO, 'reg': -2, 'off': 8, 'flags': 0, 'desc': 7, 'count': 1},
-            {'name': 'fp_s6', 'kind': abi.KIND_SBUF_UBO, 'reg': -2, 'off': 16, 'flags': 0, 'desc': 7, 'count': 1},
-            {'name': 'fp_s7', 'kind': abi.KIND_SBUF_UBO, 'reg': -2, 'off': 24, 'flags': 0, 'desc': 7, 'count': 1},
+        # [re4-literal-base-v1] recovered storage bases by translator cb_slot: push c[24], a uniform bank c[5], a c0 entry, the raw
+        # pool (255), and one cb_slot 1 left no-slot (a literal taken for a base again: the census must name it, never decode it)
+        refl = {'key': 'a' * 16, 'stage': 'ps', 'c1': '', 'drv_reads': {'24': {'offsets': [0, 0x500, 0x510], 'dynamic': True}}, 'bindings': [
+            {'name': 'fp_s0', 'kind': abi.KIND_SBUF_UBO, 'reg': 21, 'off': 0x500, 'flags': 1, 'desc': 7, 'count': 1, 'cb_slot': 24},
+            {'name': 'fp_s4', 'kind': abi.KIND_SBUF_UBO, 'reg': 2, 'off': 16, 'flags': 0, 'desc': 7, 'count': 1, 'cb_slot': 5},
+            {'name': 'fp_s5', 'kind': abi.KIND_SBUF, 'reg': 3, 'off': 0, 'flags': 1, 'desc': 7, 'count': 1, 'cb_slot': 0},
+            {'name': 'fp_s6', 'kind': abi.KIND_SBUF, 'reg': None, 'off': 0, 'flags': 8, 'desc': 7, 'count': 1,
+             'cb_slot': 1, 'cb_offset': 4, 'sbuf_index': 6},
             {'name': 'fp_s1', 'kind': abi.KIND_SBUF, 'reg': None, 'off': 0, 'flags': 8, 'desc': 7, 'count': 1,
              'cb_slot': 0, 'cb_offset': 0x123, 'sbuf_index': 1},
             {'name': 'fp_s3', 'kind': abi.KIND_SBUF, 'reg': None, 'off': 0, 'flags': 9, 'desc': 7, 'count': 1},   # a resumed cache: no cb fields kept
-            {'name': 'fp_s2', 'kind': abi.KIND_GMEM_MAP, 'reg': None, 'off': 0, 'flags': 1, 'desc': 7, 'count': 1},
+            {'name': 'fp_s2', 'kind': abi.KIND_GMEM_MAP, 'reg': None, 'off': 0, 'flags': 1, 'desc': 7, 'count': 1, 'cb_slot': 255},
             {'name': 'fp_t2d_cb24_140', 'kind': abi.KIND_UNKNOWN, 'reg': None, 'off': 0, 'flags': 0, 'desc': 1, 'count': 1},
             {'name': f'fp_t2d_cb{sep_slots}_{sep_handle:X}', 'kind': abi.KIND_TEX, 'reg': 0, 'off': 0, 'flags': 0, 'desc': 1, 'count': 1},
             {'name': 'fp_i_cb24_40', 'kind': abi.KIND_UNKNOWN, 'reg': None, 'off': 0, 'flags': 2, 'desc': 3, 'count': 1,
@@ -147,11 +147,12 @@ class Census(unittest.TestCase):
     def test_bindings(self):
         self.assertIn('c[24] push reads ps: block 0: rows=1 shaders=1, block 5: rows=2 shaders=1; highest constant offset 0x510; computed index in 1 shaders', self.text)
         self.assertIn('ps SBUF_UBO reg=21 bank=c[24] block=5 rw=True bindings=1 shaders=1', self.text)
-        self.assertIn('c1 storage (SBUF_UBO reg -2) by c1 word class: ps c1 word 0 rw=True class=pair bindings=1 shaders=1', self.text)
-        self.assertIn('ps c1 word 2 rw=False class=zero bindings=1 shaders=1', self.text)
-        self.assertIn('ps c1 word 4 rw=False class=lo-only bindings=1 shaders=1', self.text)
-        self.assertIn('ps c1 word 6 rw=False class=past-c1 bindings=1 shaders=1', self.text)
-        self.assertNotIn('12345', self.text)   # the c1 value itself is never printed, only its class
+        self.assertIn('storage base by translator cb_slot (1/2 literal never a base; 255 raw pool): ps cb_slot=24 kind=sbuf_ubo rw=True bindings=1 shaders=1', self.text)
+        self.assertIn('ps cb_slot=5 kind=sbuf_ubo rw=False bindings=1 shaders=1', self.text)
+        self.assertIn('ps cb_slot=0 kind=sbuf rw=True bindings=1 shaders=1', self.text)
+        self.assertIn('ps cb_slot=255 kind=gmem_map rw=True bindings=1 shaders=1', self.text)
+        self.assertIn('ps cb_slot=1 kind=sbuf rw=False bindings=1 shaders=1', self.text)   # named, never decoded as a c[1] pair
+        self.assertNotIn('reg -2', self.text)
         self.assertIn('ps SBUF slot-not-decoded', self.text)
         self.assertIn('no-slot SBUF by translator cb_slot/cb_offset: ps cb_slot=0 cb_offset=291 index=1 reg=None rw=False bindings=1 shaders=1', self.text)
         self.assertIn('ps cb_slot=none cb_offset=none index=none reg=None rw=True bindings=1 shaders=1', self.text)
@@ -222,22 +223,26 @@ class StorageSlotsDiag(unittest.TestCase):
     def test_cb_fields_kept_for_census_and_slot_decode_unchanged(self):
         ns = take('vk_android_build.py', ('storage_slots',),
                   {'abi': abi, 'SSBO': {'ps': abi.C0_SSBO_PS, 'cs': abi.C0_SSBO_CS},
-                   'VK': {'BF_RW': 1, 'BF_NOSLOT': 8}, 'C1_SBUF_UBO_REG': -2})
+                   'VK': {'BF_RW': 1, 'BF_NOSLOT': 8}})
         # one decodable (c0 row 2), one whose cb_offset is not a c0 row (the no-slot class), one with no translator record,
-        # one c[1] pair (cb_slot 1, word 4: [re4-c1-storage-v1]), and a cb_slot 2 (the c2 driver segment: still no slot)
+        # a cb_slot 1 (the c[1] literal segment) and a cb_slot 2 (the c2 driver segment): [re4-literal-base-v1] neither is ever
+        # decoded as a base, both stay no-slot; and a uniform bank c[5], decoded as before
         binds = [{'kind': abi.KIND_SBUF, 'tbind': t, 'index': i, 'reg': None, 'flags': 0}
-                 for t, i in ((0, 0), (1, 1), (2, 9), (3, 2), (4, 3))]   # index 9: no translator record, and past the fallback's reach
+                 for t, i in ((0, 0), (1, 1), (2, 9), (3, 2), (4, 3), (5, 4))]   # index 9: no translator record, and past the fallback's reach
         res = {'sbufs': [{'binding': 0, 'cb_slot': 0, 'cb_offset': (abi.C0_SSBO_PS + 2 * abi.C0_ROW) // 4, 'flags': 1},
                          {'binding': 1, 'cb_slot': 0, 'cb_offset': 0x123, 'flags': 0},
                          {'binding': 3, 'cb_slot': 1, 'cb_offset': 4, 'flags': 1},
-                         {'binding': 4, 'cb_slot': 2, 'cb_offset': 0, 'flags': 0}]}
+                         {'binding': 4, 'cb_slot': 2, 'cb_offset': 0, 'flags': 0},
+                         {'binding': 5, 'cb_slot': 5, 'cb_offset': 4, 'flags': 1}]}
         ns['storage_slots']('ps', binds, res)
         self.assertEqual((binds[0]['reg'], binds[0]['cb_slot'], binds[0]['sbuf_index']), (2, 0, 0))
         self.assertEqual((binds[1]['reg'], binds[1]['cb_offset']), (None, 0x123))
         self.assertEqual((binds[2]['reg'], binds[2]['cb_slot'], binds[2]['cb_offset']), (None, None, None))
-        self.assertEqual((binds[3]['kind'], binds[3]['reg'], binds[3]['off'], binds[3]['flags']),
-                         (abi.KIND_SBUF_UBO, -2, 16, 1), 'cb_slot 1 is SBUF_UBO reg -2 at the c1 byte offset, rw kept')
+        self.assertEqual((binds[3]['kind'], binds[3]['reg'], binds[3]['flags']),
+                         (abi.KIND_SBUF, None, 1), 'cb_slot 1 is never decoded (no SBUF_UBO reg -2), rw kept')
         self.assertEqual((binds[4]['kind'], binds[4]['reg']), (abi.KIND_SBUF, None), 'cb_slot 2 is not decoded')
+        self.assertEqual((binds[5]['kind'], binds[5]['reg'], binds[5]['off'], binds[5]['flags']),
+                         (abi.KIND_SBUF_UBO, 2, 16, 1), 'a uniform bank c[5] still decodes')
 
 
 VK_FLAGS = {'BF_RW': 1, 'BF_ATOMIC': 2, 'BF_FETCH1D': 4, 'BF_NOSLOT': 8, 'BF_SAMP_RAW': 16, 'STAGE_BINDINGS': 64, 'POOL_SAMP_COUNT': 4096}
@@ -336,6 +341,40 @@ class PoolTexturesPlain(unittest.TestCase):
         out, n, stats, specs = self.run_pool(binds)
         self.assertEqual((n, sorted(specs)), (1, [2006]), 'both blocks already read: the TEX_UBO moves, as before')
         self.assertEqual((stats['tex'], stats['tex_ubo']), (1, 1))
+
+
+class LiteralBaseSource(unittest.TestCase):
+    """[re4-literal-base-v1] source guard (no dotnet in this test): the translator never takes c[1]/c[2] for a storage base, the
+    other operand wins in either order with the Add chain recursed, and no reg -2 c[1]-pair reading remains in the build or host"""
+
+    def read(self, rel):
+        with open(os.path.join(HERE, rel)) as f: return f.read()
+
+    def test_translator_literal_guard(self):
+        gts = self.read('../../third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/Optimizations/GlobalToStorage.cs')
+        self.assertIn('IsLiteralCb(int slot) => slot == 1 || slot == 2', gts)
+        self.assertIn('!IsLiteralCb(baseAddress.GetCbufSlot())', gts, 'GetBaseAddressCbWithOffset refuses a literal bank')
+        self.assertIn('if (literal1 && literal2)', gts)
+        self.assertIn('return SearchResult.NotFound;', gts[gts.index('if (literal1 && literal2)'):][:200],
+                      'two literal operands trace to no buffer (raw pool), never a literal pair')
+        self.assertIn('otherBase.Type == OperandType.ConstantBuffer', gts, 'the other constant buffer wins in either order')
+        self.assertGreaterEqual(gts.count('FindUniqueBaseAddressCb(gtsContext, block,'), 4,
+                                'the Add chain is recursed into (literal side, chain address base, neither side)')
+        self.assertIn('WithAddedOffset(literalSrc)', gts, 'the literal rides as an offset of the recovered base')
+        self.assertIn('depth > 8', gts, 'the recursion is bounded')
+
+    def test_no_reg_minus2_reading(self):
+        build = self.read('vk_android_build.py')
+        self.assertNotIn('C1_SBUF_UBO_REG', build)
+        self.assertNotIn("cb_slot'] == 1", build, 'cb_slot 1 is never decoded in storage_slots')
+        self.assertIn('storage base by translator cb_slot', build, 'the census aggregates the recovered base')
+        for rel in ('../vk_android/vka_bind.c', '../vk_android/vka_bind.h', '../vk_android/vka_exec.c'):
+            src = self.read(rel)
+            self.assertNotIn('VKA_C1_SBUF_UBO_REG', src, rel)
+            self.assertNotIn('re4-c1-storage-v1', src, rel)
+        delta = self.read('vk_android_delta.py')
+        self.assertIn("VK['KIND_SBUF_UBO'] and struct.unpack_from('<h',b,8)[0]==-2", delta,
+                      'a repair selects an older library\'s reg -2 entries')
 
 
 if __name__ == '__main__':

@@ -860,6 +860,35 @@ class Repair(unittest.TestCase):
         noslot = delta.repair_keys(keys, {k: 0 for k in keys}, stage, facts, None, {}, None, {}, noslot={keep, 'zz'})
         self.assertEqual((noslot['changed'], noslot['closure']), ({keep}, {keep}), '[re4-storage-v1] a noslot SBUF entry is retranslated, never reused')
 
+    def test_noslot_keys_selects_reg_minus2(self):
+        # [re4-literal-base-v1] an older library's SBUF_UBO reg -2 entry (a c[1] pair read as an address) is retranslated by a
+        # repair, beside the kind-SBUF BF_NOSLOT entries [re4-storage-v1]; an ordinary SBUF_UBO / SBUF entry is reused
+        def bind_rec(kind, flags, reg):
+            return struct.pack('<BBHBBHhHBBhHHI', kind, 7, 0, 0, flags, 1, reg, 0, 0, 0, -1, 0xFFFF, 0, 0)
+        rows = [(f'{1:016x}', bind_rec(VK['KIND_SBUF_UBO'], VK['BF_RW'], -2)),       # the reg -2 entry: selected
+                (f'{2:016x}', bind_rec(VK['KIND_SBUF'], VK['BF_NOSLOT'], -1)),      # no-slot SBUF: selected, as before
+                (f'{3:016x}', bind_rec(VK['KIND_SBUF_UBO'], VK['BF_RW'], 2)),        # a uniform bank's address: reused
+                (f'{4:016x}', bind_rec(VK['KIND_SBUF_UBO'], 0, 21)),                 # the pushed c[24] space: reused
+                (f'{5:016x}', bind_rec(VK['KIND_SBUF'], VK['BF_RW'], 3))]            # a c0 slot: reused
+        entries, binds = bytearray(), bytearray()
+        for i, (key, rec) in enumerate(rows):
+            binds += rec
+            entries += entry(key, nmods=0, nb=1, m0=0, b0=i)
+        eo = 128; bo = eo + len(entries); mo = bo + len(binds); blo = (mo + 15) // 16 * 16
+        pad = lambda t: t.encode().ljust(16, b'\0')
+        head = delta.HEAD.pack(VK['LIB_MAGIC'], VK['LIB_VERSION'], pad('11111111111c'), pad('111111111111'), pad(GAME),
+                               pad('5dd843bed8d1'), len(rows), eo, len(rows), bo, 0, mo, blo, 0, 64, 64,
+                               delta.abi_digest().encode().ljust(12, b'\0'))
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'dmsh_vk.lib'
+            path.write_bytes(head + entries + binds + b'\0' * (blo - mo))
+            lib = delta.Library(str(path))
+            try:
+                self.assertEqual(lib.noslot_keys(), {f'{1:016x}', f'{2:016x}'},
+                                 'reg -2 and no-slot SBUF entries are retranslated, the rest reused')
+            finally:
+                lib.close()
+
     def test_synthetic_library_merge(self):
         source = (REPO / 'dm/gfx/tools/vk_android_build.py').read_text(encoding='utf-8')
         names = {'_write_library', 'stored_bytes', 'key_int', 'Stored', 'entry_parts'}

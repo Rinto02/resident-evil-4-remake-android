@@ -668,6 +668,7 @@ void vka_draw_cb_switch(VkCommandBuffer cb);
 void vka_hangdraw_segment(uint64_t segment, unsigned slot);
 void vka_hangdraw_part(uint32_t part);
 void vka_hangdraw_dump(unsigned slot, uint64_t segment, uint32_t part, uint64_t frame, uint64_t fence, uint32_t part_draws);
+void vka_hangdraw_dump_segment(unsigned slot, uint64_t segment, uint64_t frame, uint64_t fence);   // a lost device: the earliest in-flight segment, every part (no timestamps to name one)
 void vka_compute_push_invalidate(void);
 void vka_dyn_invalidate(void);                       // the draws' dynamic state is set again in full at the next draw (another pipeline was bound)
 int vka_pass_keep(void);                             // DM_VK_PASS_KEEP=0: a SET_RT ends the pass, as before

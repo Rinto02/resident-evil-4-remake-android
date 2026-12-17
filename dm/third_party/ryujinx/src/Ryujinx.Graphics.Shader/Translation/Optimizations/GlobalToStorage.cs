@@ -16,6 +16,12 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
         // nxnative: c[24] is an address bank only for a host that binds a storage buffer from an address it reads there (IGpuAccessor.QueryHostStorageHandles)
         private static bool IsAddressCb(GtsContext gtsContext, int slot) => slot == DriverReservedCb || (slot == PushCb && gtsContext.HostAddressBanks);
 
+        // nxnative: c[1] is the shader's own immutable literal segment and c[2] the driver's handle table: neither ever holds a storage buffer's
+        // base address, so neither is ever taken for one. A c[1] word in an address sum is a literal byte offset of the real base in the other
+        // operand (RE4 Remake: the c[1] word was taken for the base, its pair read as an address, and the buffer had no slot); with no other
+        // operand to trace, the access is traced to no buffer and goes through the memory pool table (raw) instead
+        private static bool IsLiteralCb(int slot) => slot == 1 || slot == 2;
+
         enum LsMemoryType
         {
             Local,
@@ -177,7 +183,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                     if (existingResult.Offset != null &&
                         (existingResult.Offset != result.Offset ||
-                        existingResult.ConstOffset != result.ConstOffset))
+                        existingResult.ConstOffset != result.ConstOffset ||
+                        !existingResult.ExtraOffsets.SequenceEqual(result.ExtraOffsets)))
                     {
                         targetCbs[targetCb] = new SearchResult(result.SbCbSlot, result.SbCbOffset, result.Handle);
                     }
@@ -221,6 +228,9 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             public int SbCbSlot { get; }
             public int SbCbOffset { get; }
             public Operand Offset { get; }
+            // nxnative: further offset operands of an Add chain (base + c[1] literal + index): Offset alone cannot hold their sum, and a
+            // synthetic Add would not be emitted, so the extra operands ride here and ReplaceGlobalMemoryWithStorage adds them in
+            public Operand[] ExtraOffsets { get; }
             public int ConstOffset { get; }
             // nxnative: the constant buffer words hold a bindless constant buffer handle, not an address and size (InstEmitAmpere.cs ABindlessConstant; TryUnwrapHandle)
             public bool Handle { get; }
@@ -230,15 +240,39 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 SbCbSlot = sbCbSlot;
                 SbCbOffset = sbCbOffset;
                 Handle = handle;
+                ExtraOffsets = [];
             }
 
-            public SearchResult(int sbCbSlot, int sbCbOffset, Operand offset, int constOffset = 0, bool handle = false)
+            public SearchResult(int sbCbSlot, int sbCbOffset, Operand offset, int constOffset = 0, bool handle = false, Operand[] extraOffsets = null)
             {
                 SbCbSlot = sbCbSlot;
                 SbCbOffset = sbCbOffset;
                 Offset = offset;
                 ConstOffset = constOffset;
                 Handle = handle;
+                ExtraOffsets = extraOffsets ?? [];
+            }
+
+            // The same base with one more Add operand as part of its offset: a constant folds into ConstOffset, the first other operand
+            // takes Offset, the rest ride in ExtraOffsets
+            public SearchResult WithAddedOffset(Operand operand)
+            {
+                if (operand.Type == OperandType.Constant)
+                {
+                    return new SearchResult(SbCbSlot, SbCbOffset, Offset, ConstOffset + operand.Value, Handle, ExtraOffsets);
+                }
+
+                if (Offset == null)
+                {
+                    return new SearchResult(SbCbSlot, SbCbOffset, operand, ConstOffset, Handle, ExtraOffsets);
+                }
+
+                if (Offset.Type == OperandType.Constant)
+                {
+                    return new SearchResult(SbCbSlot, SbCbOffset, operand, ConstOffset + Offset.Value, Handle, ExtraOffsets);
+                }
+
+                return new SearchResult(SbCbSlot, SbCbOffset, Offset, ConstOffset, Handle, [.. ExtraOffsets, operand]);
             }
         }
 
@@ -373,15 +407,24 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                     offset = hostOffset;
                 }
-                else if (result.ConstOffset != 0)
+                else
                 {
-                    Operand newOffset = Local();
+                    // The offset is Offset + ExtraOffsets + ConstOffset (an Add chain's operands, WithAddedOffset); each addition is
+                    // emitted here, before the access. With unaligned storage buffers the offset above was recomputed from the whole
+                    // address instead, and none of this is needed
+                    foreach (Operand extra in result.ExtraOffsets)
+                    {
+                        Operand newOffset = Local();
+                        node.List.AddBefore(node, new Operation(Instruction.Add, newOffset, offset, extra));
+                        offset = newOffset;
+                    }
 
-                    Operation addOp = new(Instruction.Add, newOffset, offset, Const(result.ConstOffset));
-
-                    node.List.AddBefore(node, addOp);
-
-                    offset = newOffset;
+                    if (result.ConstOffset != 0)
+                    {
+                        Operand newOffset = Local();
+                        node.List.AddBefore(node, new Operation(Instruction.Add, newOffset, offset, Const(result.ConstOffset)));
+                        offset = newOffset;
+                    }
                 }
 
                 if (CanUseInlineStorageOp(operation, targetLanguage))
@@ -1496,9 +1539,9 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             return oldValue;
         }
 
-        private static SearchResult FindUniqueBaseAddressCb(GtsContext gtsContext, BasicBlock block, Operand globalAddress, bool needsOffset)
+        private static SearchResult FindUniqueBaseAddressCb(GtsContext gtsContext, BasicBlock block, Operand globalAddress, bool needsOffset, int depth = 0)
         {
-            if (gtsContext.RawOnly) return SearchResult.NotFound;
+            if (gtsContext.RawOnly || depth > 8) return SearchResult.NotFound;   // depth: an Add chain is recursed into (below), never without bound
             globalAddress = Utils.FindLastOperation(globalAddress, block);
 
             if (TryUnwrapHandle(gtsContext, globalAddress, block, out Operand handleCb))
@@ -1580,20 +1623,98 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             // NVN2's push constants (c[24]) hold addresses too: PRAGMATA's compute shaders add an offset from c1 to a buffer entry the game pushed (push block 1), and the c1
             // operand, the shader's own constants, was taken for the base (its first word, 8): the buffer had no slot and the shader did not load
+            //
+            // nxnative: that holds for every other bank, not only the address banks: a c[1]/c[2] operand is a literal offset (IsLiteralCb), so the
+            // other constant buffer wins in either order, and with no other constant buffer the other operand's Add chain (or memory) is recursed
+            // into for the base, the literal riding as an offset. Two literal operands, or a literal and nothing traceable, trace to no buffer:
+            // the access goes through the memory pool table (raw), never a buffer bound at the literal's pair
+            bool literal1 = base1.Type == OperandType.ConstantBuffer && IsLiteralCb(base1.GetCbufSlot());
+            bool literal2 = base2.Type == OperandType.ConstantBuffer && IsLiteralCb(base2.GetCbufSlot());
+
+            if (literal1 && literal2)
+            {
+                return SearchResult.NotFound;
+            }
+
+            if (literal1 || literal2)
+            {
+                Operand otherBase = literal1 ? base2 : base1;
+                Operand otherSrc = literal1 ? src2 : src1;
+                Operand literalSrc = literal1 ? src1 : src2;
+                bool otherHandle = literal1 ? handle2 : handle1;
+
+                if (otherBase.Type == OperandType.ConstantBuffer)
+                {
+                    return GetBaseAddressCbWithOffset(otherBase, literalSrc, constOffset, otherHandle);
+                }
+
+                SearchResult inner = FindUniqueBaseAddressCb(gtsContext, block, otherSrc, needsOffset, depth + 1);
+
+                return inner.Found ? inner.WithAddedOffset(literalSrc).WithAddedOffset(Const(constOffset)) : SearchResult.NotFound;
+            }
+
             if (base1.Type == OperandType.ConstantBuffer && base2.Type == OperandType.ConstantBuffer &&
                 IsAddressCb(gtsContext, base1.GetCbufSlot()) && !IsAddressCb(gtsContext, base2.GetCbufSlot()))
             {
                 return GetBaseAddressCbWithOffset(base1, src2, constOffset, handle1);
             }
 
-            if (base1.Type != OperandType.ConstantBuffer ||
-                (base1.Type == OperandType.ConstantBuffer && base2.Type == OperandType.ConstantBuffer) ||
-                (base2.Type == OperandType.ConstantBuffer && IsAddressCb(gtsContext, base2.GetCbufSlot())))
+            // nxnative: an Add chain on one side whose base is an address bank (c[0], or c[24] where the host binds from it) or a handle is the
+            // base, the plain constant buffer on the other side its offset word: (c0 entry + c[1] literal) + a uniform offset, in either order.
+            // A chain tracing to a plain bank alone does not override the preference below, which is the older reading of such a sum
+            SearchResult ChainAddressBase(Operand chainSrc, Operand otherSrc)
             {
+                if (Utils.FindLastOperation(chainSrc, block).AsgOp is not Operation chainOp || chainOp.Inst != Instruction.Add)
+                {
+                    return SearchResult.NotFound;
+                }
+
+                SearchResult inner = FindUniqueBaseAddressCb(gtsContext, block, chainSrc, needsOffset, depth + 1);
+
+                return inner.Found && (inner.Handle || IsAddressCb(gtsContext, inner.SbCbSlot))
+                    ? inner.WithAddedOffset(otherSrc).WithAddedOffset(Const(constOffset))
+                    : SearchResult.NotFound;
+            }
+
+            if (base2.Type == OperandType.ConstantBuffer)
+            {
+                if (!IsAddressCb(gtsContext, base2.GetCbufSlot()))
+                {
+                    SearchResult chain = ChainAddressBase(src1, src2);
+                    if (chain.Found)
+                    {
+                        return chain;
+                    }
+                }
+
                 return GetBaseAddressCbWithOffset(base2, src1, constOffset, handle2);
             }
 
-            return GetBaseAddressCbWithOffset(base1, src2, constOffset, handle1);
+            if (base1.Type == OperandType.ConstantBuffer)
+            {
+                if (!IsAddressCb(gtsContext, base1.GetCbufSlot()))
+                {
+                    SearchResult chain = ChainAddressBase(src2, src1);
+                    if (chain.Found)
+                    {
+                        return chain;
+                    }
+                }
+
+                return GetBaseAddressCbWithOffset(base1, src2, constOffset, handle1);
+            }
+
+            // Neither operand is a constant buffer: the base is inside one side's Add chain (base + literal + index), the other side its offset.
+            // A chain tracing to nothing on both sides is traced to no buffer (raw), as before
+            SearchResult inner1 = FindUniqueBaseAddressCb(gtsContext, block, src1, needsOffset, depth + 1);
+            if (inner1.Found)
+            {
+                return inner1.WithAddedOffset(src2).WithAddedOffset(Const(constOffset));
+            }
+
+            SearchResult inner2 = FindUniqueBaseAddressCb(gtsContext, block, src2, needsOffset, depth + 1);
+
+            return inner2.Found ? inner2.WithAddedOffset(src1).WithAddedOffset(Const(constOffset)) : SearchResult.NotFound;
         }
 
         // nxnative: a bindless constant buffer read's address is the handle << 4 (InstEmitAmpere.cs ABindlessConstant, the low word: the handle's low word << 4). When the
@@ -1638,7 +1759,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                             result.SbCbOffset,
                             result.Offset,
                             result.ConstOffset + constOffset,
-                            result.Handle);
+                            result.Handle,
+                            result.ExtraOffsets);
                     }
 
                     return result;
@@ -1650,7 +1772,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
         private static SearchResult GetBaseAddressCbWithOffset(Operand baseAddress, Operand offset, int constOffset, bool handle = false)
         {
-            if (baseAddress.Type == OperandType.ConstantBuffer)
+            if (baseAddress.Type == OperandType.ConstantBuffer && !IsLiteralCb(baseAddress.GetCbufSlot()))
             {
                 int sbCbSlot = baseAddress.GetCbufSlot();
                 int sbCbOffset = baseAddress.GetCbufOffset();

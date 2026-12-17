@@ -91,6 +91,29 @@ void vka_hangdraw_dump(unsigned slot, uint64_t segment, uint32_t part, uint64_t 
     if (!found) VRED("[re4-hangdraw-v1] no ring entries for segment %llu part %u: the ring wrapped past it, or its draws were all skipped",
                      (unsigned long long)segment, part);
 }
+// A lost device (frame 3068's hang): the part timestamps cannot be read (vkGetQueryPoolResults on a lost device is not called), so
+// no stuck part can be named. The earliest in-flight segment's ring entries are dumped instead, oldest first, every part: the GPU
+// stopped in or after that segment, and its first draws are the shortest list a bisect can work from. An observation, not proof of
+// which draw faulted: later segments may already have been recorded, and the ring may have wrapped past the segment
+void vka_hangdraw_dump_segment(unsigned slot, uint64_t segment, uint64_t frame, uint64_t fence) {
+    enum { HD_MAX = 128 };
+    static vkhd_ent out[HD_MAX];
+    uint32_t found = vkhd_collect(&g_hd, segment, 0, out, HD_MAX);
+    uint32_t shown = found < HD_MAX ? found : HD_MAX;
+    VRED("[re4-hangdraw-v1] device lost, no part timestamps read: earliest in-flight slot %u segment %llu (frame %llu, fence %llu): %u recorded draws/dispatches in the ring for this segment, oldest first, distinct vs=%u fs=%u gs=%u task=%u mesh=%u cs=%u among the %u shown%s",
+         slot, (unsigned long long)segment, (unsigned long long)frame, (unsigned long long)fence, found,
+         vkhd_distinct(out, shown, offsetof(vkhd_ent, vs)), vkhd_distinct(out, shown, offsetof(vkhd_ent, fs)),
+         vkhd_distinct(out, shown, offsetof(vkhd_ent, gs)), vkhd_distinct(out, shown, offsetof(vkhd_ent, task)),
+         vkhd_distinct(out, shown, offsetof(vkhd_ent, mesh)), vkhd_distinct(out, shown, offsetof(vkhd_ent, cs)), shown,
+         found > shown ? " (the rest not named: the segment held more than the dump shows)" : "");
+    for (uint32_t i = 0; i < shown; i++) {
+        char b[320];
+        vkhd_describe(&out[i], b, sizeof b);
+        VRED("[re4-hangdraw-v1] segment %llu part %u %u/%u: %s", (unsigned long long)segment, out[i].part, i + 1, found, b);
+    }
+    if (!found) VRED("[re4-hangdraw-v1] no ring entries for segment %llu: the ring wrapped past it, or its draws were all skipped",
+                     (unsigned long long)segment);
+}
 static _Atomic uint64_t g_sc_mdi_resolved, g_sc_mdi_dropped, g_sc_mdi_cpu_zero, g_sc_mdi_cpu_unread, g_sc_mdi_inelig, g_sc_mdi_inelig_dropped;
 #define SC_INC(c) atomic_fetch_add_explicit(&(c), 1, memory_order_relaxed)
 // The cause of a draw or dispatch skipped for its shaders (resolve's bad): a shader the pack's library does not have (VKA_BAD_MISSING) is the pack's, not the driver's
@@ -1794,7 +1817,7 @@ static void walk_all(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE]) {
     vka_texu_elem = VKA_ENV("DM_VK_TEXU_ELEM", 1);   // see vka_bind.h (live, A/B)
     for (int st = 0; st < VKA_NSTAGE; st++) {
         vka_shader *s = sh[st]; g_wk.n[st] = 0; g_wk.pool[st] = 0; if (!s) continue;
-        g_wk.n[st] = vka_walk(&d->b, st, s->e, s->b, s->c1.ptr, (size_t)s->c1_len, s->lib->h->ssbo_align, V.sb_align, rd_cb, NULL, g_wk.r[st], 512, &g_wk.pool[st], g_wk.why[st], sizeof g_wk.why[st]);
+        g_wk.n[st] = vka_walk(&d->b, st, s->e, s->b, s->lib->h->ssbo_align, V.sb_align, rd_cb, NULL, g_wk.r[st], 512, &g_wk.pool[st], g_wk.why[st], sizeof g_wk.why[st]);
         // A c2 array is a typed view of the full, mixed handle table. Other dimensions have no element in this view.
         // Keep their array indices and fill them with the usual null/zero descriptor, without preparing their images.
         for (int i = 0; i < g_wk.n[st]; i++) {
@@ -3010,7 +3033,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     uint64_t tstats = 0;   // DM_VK_TEX_STATS: this draw's fragment shader, its inputs' level 0 scanned and logged
     if (sh[1] && !d->rast_discard && ((vka_nan_on() >= 2 && vka_nan_probe(sh[1]->key)) || (vka_texstats_probe(sh[1]->key) && (tstats = sh[1]->key)))) {   // DM_VK_NANSCAN_FS: this draw's sampled textures, scanned before it
         vka_rp_end();   // (before the lookups: vka_tex_id_img and texstats_table may record a first upload or clear)
-        char why[8]; int n = vka_walk(&d->b, 1, sh[1]->e, sh[1]->b, sh[1]->c1.ptr, (size_t)sh[1]->c1_len, sh[1]->lib->h->ssbo_align, 0, rd_cb, NULL, g_res, 512, NULL, why, sizeof why), m = 0;
+        char why[8]; int n = vka_walk(&d->b, 1, sh[1]->e, sh[1]->b, sh[1]->lib->h->ssbo_align, 0, rd_cb, NULL, g_res, 512, NULL, why, sizeof why), m = 0;
         static vka_img *ims[64]; static int bs[64], ts[64];
         for (int i = 0; i < n && m < 64; i++) if (g_res[i].what == VKA_R_TEX && g_res[i].tid) { ims[m] = vka_tex_id_img(g_res[i].tid, g_cb); bs[m] = g_res[i].binding; ts[m++] = g_res[i].tid;
             static _Atomic int nd; if (tstats ? vka_texstats_desc_new(tstats, (int)g_res[i].binding, g_res[i].tid) : atomic_fetch_add(&nd, 1) < 32) { char why[320]; vka_tex_id_desc(g_res[i].tid, why, sizeof why); vka_img *im = ims[m - 1];

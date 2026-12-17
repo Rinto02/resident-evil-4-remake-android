@@ -35,8 +35,9 @@ static inline void vkhd_push(vkhd_ring *r, uint64_t segment, uint32_t slot, uint
     atomic_store_explicit(&e->seq, seq, memory_order_release);
 }
 
-// The entries of one segment's part, oldest first, copied into out (at most max). Returns how many matched in the ring, which may be
-// more than max, and less than the part held when the ring wrapped past it or draws were skipped before recording.
+// The entries of one segment's part (part 0: every part of the segment, for a lost device, whose part timestamps cannot be read),
+// oldest first, copied into out (at most max). Returns how many matched in the ring, which may be more than max, and less than the
+// part held when the ring wrapped past it or draws were skipped before recording.
 static inline uint32_t vkhd_collect(const vkhd_ring *r, uint64_t segment, uint32_t part, vkhd_ent *out, uint32_t max) {
     uint64_t hi = atomic_load_explicit(&r->next, memory_order_acquire);
     uint64_t lo = hi > VKHD_N ? hi - VKHD_N + 1 : 1;
@@ -44,7 +45,7 @@ static inline uint32_t vkhd_collect(const vkhd_ring *r, uint64_t segment, uint32
     for (uint64_t seq = lo; seq <= hi; seq++) {
         const vkhd_ent *e = &r->e[(seq - 1) % VKHD_N];
         if (atomic_load_explicit(&e->seq, memory_order_acquire) != seq) continue;
-        if (e->segment != segment || e->part != part) continue;
+        if (e->segment != segment || (part && e->part != part)) continue;
         if (found < max) {
             vkhd_ent copy;
             memcpy(&copy, e, sizeof copy);

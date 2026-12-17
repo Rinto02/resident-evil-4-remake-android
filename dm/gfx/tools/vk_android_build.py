@@ -294,11 +294,12 @@ def check_library(path, validator, nj):
 # bank numbers, stages, opcodes, offsets and formats are kept. The binding counts are of the shaders translated here and built (a failed
 # shader has no reflection, a reused one keeps its older library's), so they are a floor, not the library's whole truth
 DIAG = '[re4-diag-v2]'
-# [re4-c1-storage-v1] A storage buffer whose address is the u64 pair in the shader's own c[1] constant segment at byte off (the translator's
-# cb_slot 1; storage_slots below): recorded as SBUF_UBO reg -2, reusing the kind and the signed reg (-1 is no slot) so no ABI header moves.
-# The host reads the pair bounded by the entry's c1 length (vka_bind.c VKA_C1_SBUF_UBO_REG, the same -2). The CI19 census: all 620 no-slot
-# SBUF bindings were cb_slot=1 at words 0/2/4 (ps 472, cs 148)
-C1_SBUF_UBO_REG = -2
+# [re4-literal-base-v1] c[1] is the shader's immutable literal segment and c[2] the driver's handle table: neither is ever a storage
+# buffer's base (GlobalToStorage.cs IsLiteralCb; the other operand of the address sum is, in either order, recursing an Add chain, else
+# the access is raw through the pool table). The CI19 census's 620 no-slot SBUF bindings were cb_slot=1 at words 0/2/4 (ps 472, cs 148):
+# a literal offset taken for the base. No cb_slot 1/2 storage binding is decoded here any more (the old SBUF_UBO reg -2 c[1]-pair
+# reading is gone, host included); one that still arrives stays no-slot and the census below names it, and a repair retranslates the
+# reg -2 entries an older library holds (vk_android_delta.py noslot_keys)
 
 
 def diag_error_group(err):
@@ -393,24 +394,16 @@ def diag_census_lines(results, stage_of, facts, bf_rw=1, bf_atomic=2, bf_noslot=
 
     desc_names = {spv.VK_SAMPLER: 'sampler', spv.VK_COMBINED: 'combined', spv.VK_SAMPLED_IMAGE: 'sampled', spv.VK_STORAGE_IMAGE: 'storage-image',
                   spv.VK_UNIFORM_TEXEL: 'uniform-texel', spv.VK_STORAGE_TEXEL: 'storage-texel', spv.VK_UNIFORM_BUFFER: 'uniform-buffer', spv.VK_STORAGE_BUFFER: 'storage-buffer'}
-    storage, gmem, handles, pools, undecoded, atomic_ok, noslot_sbuf, c1_sbuf = {}, {}, {}, {}, {}, {}, {}, {}
+    storage, gmem, handles, pools, undecoded, atomic_ok, noslot_sbuf, bases = {}, {}, {}, {}, {}, {}, {}, {}
     for i, x in enumerate(okr):
-        c1 = None   # the shader's c1 bytes, parsed only when a c1 storage binding asks (below)
         for b in x.get('bindings') or ():
             s, kind, flags = x['stage'], b.get('kind'), b.get('flags') or 0
-            if kind == abi.KIND_SBUF_UBO and b.get('reg') == C1_SBUF_UBO_REG:
-                # [re4-c1-storage-v1] the address is the u64 pair at this c1 word (storage_slots): aggregate its shape only, never
-                # the value (it is the game's own constant): zero, one half alone, both halves (a pair), or past the segment
-                if c1 is None:
-                    try: c1 = bytes.fromhex(x.get('c1') or '')
-                    except ValueError: c1 = b''
-                off = b.get('off') or 0
-                if not c1: cls = 'no-c1'
-                elif off + 8 > len(c1): cls = 'past-c1'
-                else:
-                    lo = int.from_bytes(c1[off:off + 4], 'little'); hi = int.from_bytes(c1[off + 4:off + 8], 'little')
-                    cls = 'zero' if not lo and not hi else 'lo-only' if not hi else 'hi-only' if not lo else 'pair'
-                add(c1_sbuf, f"{s} c1 word {off // 4} rw={bool(flags & bf_rw)} class={cls}", i)
+            if kind in (abi.KIND_SBUF, abi.KIND_SBUF_UBO, abi.KIND_UBO_PTR, abi.KIND_GMEM_MAP, abi.KIND_GMEM_LOG):
+                # [re4-literal-base-v1] the recovered storage base, in aggregate: the translator's cb_slot the binding was traced to
+                # (storage_slots keeps it on the record for this census; stripped from index.json, never in the library). cb_slot 1/2
+                # must be none (a literal/handle word is never a base), 255 is the raw pool table (traced to no buffer), 0 a c0
+                # storage entry, 3..16 a uniform bank, 24 the push space. 'none' = a resumed cache from before the field was kept
+                add(bases, f"{s} cb_slot={b.get('cb_slot', 'none')} kind={kind} rw={bool(flags & bf_rw)}", i)
             if kind == abi.KIND_SBUF and (b.get('reg') is None or flags & bf_noslot):
                 # [re4-storage-v1] why the slot decode failed, in aggregate: the translator's cb_slot / cb_offset (storage_slots
                 # keeps them on the record for this census; stripped from index.json, never in the library), the s<index> the
@@ -446,7 +439,7 @@ def diag_census_lines(results, stage_of, facts, bf_rw=1, bf_atomic=2, bf_noslot=
             if slots >> 16 and (slots >> 16) - 1 >= abi.PUSH_BANK:
                 add(handles, f"{common} separate-sampler bank=c[{(slots >> 16) - 1}] block={o1 // abi.PUSH_SIZE}", i)
     counted(storage, f'c[{abi.PUSH_BANK}]/out-of-range storage')
-    counted(c1_sbuf, 'c1 storage (SBUF_UBO reg -2) by c1 word class')
+    counted(bases, 'storage base by translator cb_slot (1/2 literal never a base; 255 raw pool)')
     counted(noslot_sbuf, 'no-slot SBUF by translator cb_slot/cb_offset')
     counted(handles, f'c[{abi.PUSH_BANK}]/stage-bank handles')
     counted(pools, 'pool handles')
@@ -823,9 +816,7 @@ def storage_slots(stage, binds, res):
             continue
         if stage == 'cs' and off is not None and abi.C0_CS_UBO <= off < abi.C0_CS_UBO + abi.C0_ROW * abi.C0_CS_UBO_SLOTS and (off - abi.C0_CS_UBO) % abi.C0_ROW == 0:
             e.update(kind=abi.KIND_UBO_PTR, reg=(off - abi.C0_CS_UBO) // abi.C0_ROW)
-        elif b and b['cb_slot'] == 1:   # [re4-c1-storage-v1] the address is the u64 pair in the shader's own c[1] at this byte offset (C1_SBUF_UBO_REG)
-            e.update(kind=abi.KIND_SBUF_UBO, reg=C1_SBUF_UBO_REG, off=b['cb_offset'] * 4)
-        elif b and b['cb_slot'] >= 3: e.update(kind=abi.KIND_SBUF_UBO, reg=b['cb_slot'] - 3, off=b['cb_offset'] * 4)
+        elif b and b['cb_slot'] >= 3: e.update(kind=abi.KIND_SBUF_UBO, reg=b['cb_slot'] - 3, off=b['cb_offset'] * 4)   # cb_slot 1/2 (literal/handle words) is never decoded: [re4-literal-base-v1] it stays no-slot, and the census names it
         else: e['reg'] = (off - base) // abi.C0_ROW if off is not None and base is not None and 0 <= off - base < abi.C0_ROW * abi.C0_SSBO_SLOTS and (off - base) % abi.C0_ROW == 0 else None
         if b and b['flags'] & 1: e['flags'] |= VK['BF_RW']
 
