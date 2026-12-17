@@ -1,7 +1,8 @@
 // NVN2's DLSS (OP_DLSS) on Vulkan: the network has no Vulkan counterpart, so the replay writes the evaluation's output texture with an upscaler of its own
 // (vka_exec.c dlss_eval picks it, DM_VK_DLSS, live):
-//   2 = FSR 1: the input colour tonemapped (c / (1 + max(c)), the colour is the scene's linear HDR) into a render-size work image, AMD's EASU to the output size,
-//       AMD's RCAS, the tonemap undone. EASU's sampling position follows the frame's sub-pixel jitter (nvnDlssParametersSetJitterOffset; DM_VK_DLSS_UNJITTER,
+//   2 = FSR 1: the input colour scaled by the evaluation's pre-exposure and, for an HDR input (the network's IsHDR flag),
+//       tonemapped (c / (1 + max(c))) into a render-size work image, AMD's EASU to the output size, AMD's RCAS, both undone
+//       (vka_dlss_tm.h; DM_VK_DLSS_TM overrides the flag). An LDR input is not tonemapped. EASU's sampling position follows the frame's sub-pixel jitter (nvnDlssParametersSetJitterOffset; DM_VK_DLSS_UNJITTER,
 //       default 1), so a still edge lands on the same output pixels every frame instead of crawling.
 //   3 = Snapdragon GSR2 3-pass (the default; BSD-3-Clause shaders in gsr2/, LICENSE there): convert, activate (depth clip, luma history), upscale (history
 //       accumulation: the temporal anti-aliasing DLSS did), then RCAS and the tonemap undone. DM_VK_GSR2_CLARITY 0..4 (default 2) picks the row c0..c4 of G_TUNES (c2 is m2),
@@ -17,6 +18,7 @@
 #include <stddef.h>
 #include "vka.h"
 #include "vka_dlss_fsr.h"
+#include "vka_dlss_tm.h"
 #include "vka_updepth.h"
 #include "gsr2/vka_gsr2_spv.h"
 #include <math.h>
@@ -25,6 +27,12 @@
 
 static const uint32_t vka_gsr2_convert[] =
 #include "gsr2_convert_words.h"
+;
+static const uint32_t vka_dlss_prep[] =   // fsr/dlss_prep.comp, compiled at build time (gsr2/convert_shader.cmake)
+#include "dlss_prep_words.h"
+;
+static const uint32_t vka_dlss_rcas[] =   // fsr/dlss_rcas.comp, likewise
+#include "dlss_rcas_words.h"
 ;
 
 enum { DLSS_F_MV_LOWRES = 1 << 1 };
@@ -50,7 +58,7 @@ static float ovr(float v, float o) { return isnan(o) ? v : o; }
 static struct {
     int state; VkDescriptorSetLayout dsl; VkPipelineLayout lay; VkPipeline p[NPIPE]; VkSampler ns, ls; int blit_ok; VkFormat blit_fmt;
     wimg t, e, r, ycc, mda[2], mdc, luma[2], h[2];   // FSR 1: t (render size); both: e (scene colour), r (RCAS); GSR2: ycc, mda, mdc, luma (render size), h (history)
-    int m, hc, lmode; uint64_t n; float lsig[20];
+    int m, hc, lmode, ltm; uint64_t n; float lsig[20], lpreexp;   // ltm / lpreexp: the last evaluation's tonemap decision (a change restarts GSR2's history)
 } D;
 
 static int dl_ready(void) {
@@ -180,6 +188,12 @@ int vka_dlss_run(VkCommandBuffer cb, const p_dlss *o, int mode, vka_img *s, uint
     VkImageView cv = src_view(s, sl, VK_IMAGE_ASPECT_COLOR_BIT, sfmt);
     if (!cv) { VRED_ONCE("DLSS stand-in: no sampled view of the input colour (VkFormat %d): the bilinear blit instead", s->f.vk); return 0; }
     float sharp = VKA_ENVF("DM_VK_DLSS_SHARP", 15); sharp = sharp < 0 ? 0 : sharp > 100 ? 100 : sharp; sharp /= 100;
+    vka_dlss_tm tm = vka_dlss_tm_of(o->flags, o->pre_exposure, VKA_ENV("DM_VK_DLSS_TM", -1));
+    int tm_changed = D.n && (D.ltm != tm.tm || D.lpreexp != tm.preexp);
+    if (!D.n || D.ltm != tm.tm)   // (not on a pre-exposure change alone: auto exposure moves it every frame)
+        VLOG("DLSS stand-in: %s input (flags %#x), pre-exposure %.3f: tonemap %s (DM_VK_DLSS_TM)", o->flags & VKA_DLSS_F_ISHDR ? "HDR" : "LDR",
+             o->flags, tm.preexp, tm.tm ? "on" : "off");
+    D.ltm = tm.tm; D.lpreexp = tm.preexp;
     float jsx = VKA_ENVF("DM_VK_DLSS_JX", 1), jsy = VKA_ENVF("DM_VK_DLSS_JY", 1);
     float jx = o->jitter[0] * jsx, jy = o->jitter[1] * jsy;
     const char *how = "";
@@ -207,7 +221,7 @@ int vka_dlss_run(VkCommandBuffer cb, const p_dlss *o, int mode, vka_img *s, uint
                 if (!(g = wimg_get(cb, &D.h[k], ow, oh))) return 0; f |= g == 2;
             }
             if (!wimg_get(cb, &D.e, ow, oh) || !wimg_get(cb, &D.r, ow, oh)) return 0;
-            if (D.lmode != 3) f = 1;   // a switch back into GSR2 starts the history again
+            if (D.lmode != 3 || tm_changed) f = 1;   // a switch back into GSR2, or a tonemap/pre-exposure change (the history is in that space), starts the history again
             vka_barrier(cb);
             if (D.lmode != 3) VLOG("DLSS stand-in: GSR2 depth VkFormat %d %ux%u, motion VkFormat %d %ux%u, colour VkFormat %d %ux%u, mv scale %.1f %.1f, flags %#x",
                                     di->f.vk, di->w, di->h, mi->f.vk, mi->w, mi->h, s->f.vk, s->w, s->h, o->mv[0], o->mv[1], o->flags);
@@ -228,11 +242,12 @@ int vka_dlss_run(VkCommandBuffer cb, const p_dlss *o, int mode, vka_img *s, uint
             float mvs[2] = {(o->mv[0] ? o->mv[0] : 1.0f) / (float)motion_w * sg,
                             (o->mv[1] ? o->mv[1] : 1.0f) / (float)motion_h * sg};
             float rst = (o->reset || f) ? 1.0f : 0.0f;
-            struct { float rs[2], rr[2], mvs[2], kfov, reset; int32_t cbase[2]; float vrej, vlo, vk; int32_t pad, mvbase[2], mvsize[2], depth_base[2], depth_forward, unused[11]; } pc3 = {
+            struct { float rs[2], rr[2], mvs[2], kfov, reset; int32_t cbase[2]; float vrej, vlo, vk; int32_t pad, mvbase[2], mvsize[2], depth_base[2], depth_forward, tm; float preexp; int32_t unused[9]; } pc3 = {
                 {(float)iw, (float)ih}, {1.0f / iw, 1.0f / ih}, {mvs[0], mvs[1]}, kfov, rst, {sx, sy},
-                T.vrej, T.vlo, T.vk, 0, {mx, my}, {motion_w, motion_h}, {zx, zy}, upd_forward(o->flags), {0}};
+                T.vrej, T.vlo, T.vk, 0, {mx, my}, {motion_w, motion_h}, {zx, zy}, upd_forward(o->flags), tm.tm, tm.preexp, {0}};
             _Static_assert(offsetof(__typeof__(pc3), mvbase) == 56 && offsetof(__typeof__(pc3), mvsize) == 64
-                        && offsetof(__typeof__(pc3), depth_base) == 72 && offsetof(__typeof__(pc3), depth_forward) == 80,
+                        && offsetof(__typeof__(pc3), depth_base) == 72 && offsetof(__typeof__(pc3), depth_forward) == 80
+                        && offsetof(__typeof__(pc3), tm) == 84 && offsetof(__typeof__(pc3), preexp) == 88 && sizeof pc3 == 128,
                            "gsr2_convert.comp rectangle push constants");
             int m = D.m ^ 1;
             { VkImageView in[4] = {dv, cv, mv, dv}; VkSampler sm[4] = {D.ns, D.ns, D.ns, D.ns}; dpass(cb, P_GCONV, in, sm, D.ycc.view, D.mda[m].view, &pc3, iw, ih); }
@@ -240,7 +255,7 @@ int vka_dlss_run(VkCommandBuffer cb, const p_dlss *o, int mode, vka_img *s, uint
             D.m = m;
             int cur = D.hc ^ 1; float area = (float)ow * oh / ((float)iw * ih), sr = area * area * area;
             struct { float rs[2], os[2], rr[2], orr[2], jit[2], scale[2], minlerp, reset; int32_t tm, tap9; float hmin, motw, boxtol, boxmotw, hscale, mlo, mrcp, hsmov, afmot, bsmov, hcr, mvnear, pad[4]; } pc1 = {
-                {(float)iw, (float)ih}, {(float)ow, (float)oh}, {1.0f / iw, 1.0f / ih}, {1.0f / ow, 1.0f / oh}, {jx, jy}, {(float)ow / iw, sr < T.sfcap ? sr : T.sfcap}, minlerp, rst, 1, 1,
+                {(float)iw, (float)ih}, {(float)ow, (float)oh}, {1.0f / iw, 1.0f / ih}, {1.0f / ow, 1.0f / oh}, {jx, jy}, {(float)ow / iw, sr < T.sfcap ? sr : T.sfcap}, minlerp, rst, tm.tm, 1,
                 hmin, T.motw, T.boxtol3, T.boxmotw, T.hscale, T.mlo, T.mhi > T.mlo ? 1.0f / (T.mhi - T.mlo) : 0.0f, hsmov, T.afmot, T.bsmov, T.hcr, T.mvnear, {0}};
             _Static_assert(sizeof pc1 == 128 && sizeof pc3 == 128, "push constants");
             { VkImageView in[4] = {D.h[D.hc].view, D.mdc.view, D.ycc.view, D.ycc.view}; VkSampler sm[4] = {D.ls, D.ls, D.ns, D.ns}; dpass(cb, P_GUP, in, sm, D.h[cur].view, D.e.view, &pc1, ow, oh); }
@@ -254,7 +269,8 @@ int vka_dlss_run(VkCommandBuffer cb, const p_dlss *o, int mode, vka_img *s, uint
         float un = VKA_ENVF("DM_VK_DLSS_UNJITTER", 1);
         if (D.lmode != 2 || D.lsig[8] != un || D.lsig[7] != sharp || D.lsig[1] != jsx || D.lsig[2] != jsy) { D.lsig[8] = un; D.lsig[7] = sharp; D.lsig[1] = jsx; D.lsig[2] = jsy;
             VLOG("DLSS stand-in: FSR 1 (EASU + RCAS %.0f), un-jitter x%.2f (jitter signs x %+.0f y %+.0f)", sharp * 100, un, jsx, jsy); }
-        struct { int32_t size[2], base[2], tm; int32_t pad[27]; } pp = {{iw, ih}, {sx, sy}, 1, {0}};
+        struct { int32_t size[2], base[2], tm; float preexp; int32_t pad[26]; } pp = {{iw, ih}, {sx, sy}, tm.tm, tm.preexp, {0}};
+        _Static_assert(sizeof pp == 128 && offsetof(__typeof__(pp), preexp) == 20, "dlss_prep.comp push constants");
         { VkImageView in[4] = {cv}; VkSampler sm[4] = {D.ns}; dpass(cb, P_PREP, in, sm, D.t.view, VK_NULL_HANDLE, &pp, iw, ih); }
         // AMD's FsrEasuCon for the whole work image, its sampling position moved by the frame's jitter: the game drew the point that belongs at input position p at
         // p + jitter (GSR2 reads the colour at its output UV + jitter / render size the same way), so output pixel o reads (o + 0.5) * scale - 0.5 + jitter
@@ -264,13 +280,13 @@ int vka_dlss_run(VkCommandBuffer cb, const p_dlss *o, int mode, vka_img *s, uint
         { VkImageView in[4] = {D.t.view}; VkSampler sm[4] = {D.ls}; dpass(cb, P_EASU, in, sm, D.e.view, VK_NULL_HANDLE, pe, ow, oh); }
         how = "FSR 1 EASU + RCAS";
     }
-    {   // RCAS on the scene colour (tonemapped), the tonemap undone, sRGB-encoded for an sRGB output; the alpha is the input colour's, read bilinearly where the output pixel
+    {   // RCAS on the scene colour (tonemapped when HDR), the tonemap and the pre-exposure undone, sRGB-encoded for an sRGB output; the alpha is the input colour's, read bilinearly where the output pixel
         // lies in the input rectangle (plus the jitter, as EASU and GSR2 read the colour): NVN2's DLSS keeps the colour's alpha, and a game may composite its output by it
         // (Fast Fusion's main menu: the 3D layer drawn over the menu with SRC_ALPHA blending); the upscalers above keep colour only
         uint32_t tw = s->w >> sl ? s->w >> sl : 1, th = s->h >> sl ? s->h >> sl : 1;
-        struct { uint32_t con0[4]; int32_t size[2], itm, enc; float abase[2], ascale[2], arcp[2]; int32_t pad[18]; } pr = {{fbits(sharp), 0, 0, 0}, {ow, oh}, 1, enc,
-            {sx + jx, sy + jy}, {(float)iw / ow, (float)ih / oh}, {1.0f / tw, 1.0f / th}, {0}};
-        _Static_assert(sizeof pr == 128, "push constants");
+        struct { uint32_t con0[4]; int32_t size[2], itm, enc; float abase[2], ascale[2], arcp[2], inv_preexp; int32_t pad[17]; } pr = {{fbits(sharp), 0, 0, 0}, {ow, oh}, tm.tm, enc,
+            {sx + jx, sy + jy}, {(float)iw / ow, (float)ih / oh}, {1.0f / tw, 1.0f / th}, tm.inv_preexp, {0}};
+        _Static_assert(sizeof pr == 128 && offsetof(__typeof__(pr), inv_preexp) == 56, "dlss_rcas.comp push constants");
         VkImageView in[4] = {D.e.view, cv}; VkSampler sm[4] = {D.ns, D.ls}; dpass(cb, P_RCAS, in, sm, D.r.view, VK_NULL_HANDLE, &pr, ow, oh);
     }
     VkImageBlit bl = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {ow, oh, 1}}, {VK_IMAGE_ASPECT_COLOR_BIT, dl, 0, 1}, {{dx, dy, 0}, {dx + ow, dy + oh, 1}}};

@@ -4212,6 +4212,40 @@ uint64_t nvn_sparse_run(uint64_t a, uint64_t n, uint64_t *physical) {
     pthread_mutex_unlock(&g_vp_mu);
     return run;
 }
+// Every contiguous mapped run of every sparse virtual pool, by virtual address (the pools are kept sorted by base, offsets
+// ascend within one): [lo, hi) with the physical address behind lo, coalesced where consecutive pages are consecutive in
+// physical memory too. At most max runs are written; *total (when given) counts them all. Raw global memory's pool table
+// (vka_mem.c vka_mem_chunks): on Android a virtual pool's pages are never aliased into its range (vpool_map), so a raw
+// pointer into the pool found no table entry and read the sink; the runs give the table the virtual range with the delta
+// of the physical pages behind it
+int nvn_sparse_runs(uint64_t *lo, uint64_t *hi, uint64_t *phys, int max, int *total) {
+    int n = 0, tot = 0;
+    pthread_mutex_lock(&g_vp_mu);
+    for (int k = 0; k < g_nvp; k++) {
+        struct vpool *v = g_vp[k];
+        uint64_t base = (uint64_t)(uintptr_t)v->base, run_lo = 0, run_phys = 0, run_hi = 0;
+        int open = 0;
+        for (uint64_t leaf = 0; leaf < (v->size + (2u << 20) - 1) >> 21; leaf++) {
+            const vpte *l = v->pt[leaf];
+            if (!l) {   // a leaf never mapped: a hole of 2 MB
+                if (open) { tot++; if (n < max) { lo[n] = run_lo; hi[n] = run_hi; phys[n] = run_phys; n++; } open = 0; }
+                continue;
+            }
+            for (int i = 0; i < VPT_LEAF; i++) {
+                uint64_t off = (leaf << 21) + ((uint64_t)i << 12);
+                if (off >= v->size) break;
+                const uint8_t *p = l[i].phys;
+                if (open && p && (uint64_t)(uintptr_t)p == run_phys + (run_hi - run_lo) && base + off == run_hi) { run_hi += 0x1000; continue; }
+                if (open) { tot++; if (n < max) { lo[n] = run_lo; hi[n] = run_hi; phys[n] = run_phys; n++; } open = 0; }
+                if (p) { open = 1; run_lo = base + off; run_hi = run_lo + 0x1000; run_phys = (uint64_t)(uintptr_t)p; }
+            }
+        }
+        if (open) { tot++; if (n < max) { lo[n] = run_lo; hi[n] = run_hi; phys[n] = run_phys; n++; } }
+    }
+    pthread_mutex_unlock(&g_vp_mu);
+    if (total) *total = tot;
+    return n;
+}
 uint64_t nvn_sparse_copy(const void *pool, void *dst, uint64_t a, uint64_t n) {
     pthread_mutex_lock(&g_vp_mu); struct vpool *v = vpool_at(pool, a); uint64_t miss = 0;
     if (!v) { pthread_mutex_unlock(&g_vp_mu); memset(dst, 0, n); return n; }

@@ -47,4 +47,31 @@ static inline uint32_t vka_gmem_span(uint64_t lo, uint64_t hi) {
 
 // The sink's address in a buffer at device address raw of at least 2 * VKA_GMEM_SINK_ALIGN bytes
 static inline uint64_t vka_gmem_sink_at(uint64_t raw) { return (raw + VKA_GMEM_SINK_ALIGN - 1) & ~(uint64_t)(VKA_GMEM_SINK_ALIGN - 1); }
+
+// Two sorted, disjoint chunk lists merged into one sorted table (vka_mem.c vka_mem_chunks: the placed segments and the
+// sparse virtual pools' mapped runs, whose delta is their physical pages' device address less the virtual start). The
+// first list wins an overlap: a second-list chunk that overlaps one already taken is dropped whole, never clipped into
+// a range whose delta would be wrong for part of it. At most max chunks are written (the lowest addresses; the table's
+// search needs them sorted); *dropped counts overlap drops and *overflow the chunks past max, when given
+static inline int vka_gmem_merge(const uint64_t *alo, const uint64_t *ahi, const uint64_t *abda, int na,
+                                 const uint64_t *blo, const uint64_t *bhi, const uint64_t *bbda, int nb,
+                                 uint64_t *lo, uint64_t *hi, uint64_t *bda, int max, int *dropped, int *overflow) {
+    int i = 0, j = 0, n = 0, drop = 0, over = 0;
+    uint64_t taken_hi = 0;
+    while (i < na || j < nb) {
+        int from_a = j >= nb || (i < na && alo[i] <= blo[j]);
+        uint64_t l = from_a ? alo[i] : blo[j], h = from_a ? ahi[i] : bhi[j], d = from_a ? abda[i] : bbda[j];
+        if (from_a) i++; else j++;
+        if (h <= l) { drop++; continue; }
+        if (!from_a && i < na && alo[i] < h) { drop++; continue; }   // overlaps a placed segment not yet taken: the placed segments win
+        if (!from_a && l < taken_hi) { drop++; continue; }   // overlaps a chunk already taken
+        if (from_a && l < taken_hi) { drop++; continue; }    // (the first list is disjoint by construction; kept honest)
+        if (n >= max) { over++; continue; }
+        lo[n] = l; hi[n] = h; bda[n] = d; n++;
+        if (h > taken_hi) taken_hi = h;
+    }
+    if (dropped) *dropped = drop;
+    if (overflow) *overflow = over;
+    return n;
+}
 #endif

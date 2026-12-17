@@ -40,6 +40,10 @@ jobs:
           "$RUNNER_TEMP/t_spv"
           clang -O1 -g -Wall -Werror -Wno-unused-function -I dm/host -o "$RUNNER_TEMP/t_pso" dm/host/tests/t_android_psogate.c
           "$RUNNER_TEMP/t_pso"
+          clang -O1 -g -Wall -Werror -Wno-unused-function -o "$RUNNER_TEMP/t_gmem" dm/host/tests/t_android_gmem.c
+          "$RUNNER_TEMP/t_gmem"
+          clang -O1 -g -Wall -Werror -Wno-unused-function -o "$RUNNER_TEMP/t_dlsstm" dm/host/tests/t_android_dlsstm.c -lm
+          "$RUNNER_TEMP/t_dlsstm"
       - name: Stable signing key
         env:
           KS: ${{ secrets.RE4_KEYSTORE_BASE64 }}

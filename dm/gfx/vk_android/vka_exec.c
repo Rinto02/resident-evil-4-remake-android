@@ -150,7 +150,7 @@ void mtl_set_frame(uint64_t f) {
     { static int last; int v = VKA_ENV("DM_VK_QS_TRACE_DUMP", 0); if (v && v != last) vka_qtrace_dump(0); last = v; }   // diagnostic: the GPU-wait trace now, once per new value
     { static uint64_t pf; if (f >= pf + 300) { pf = f; push_proof_log("every 300 frames"); } }   // (not an exact frame: frames can skip; the first at frame 300)
     { static uint64_t sf; if (f >= sf + 300) { sf = f;   // [re4-scene-v1]: why a scene may still be missing work, in counts only (the pipeline queue and what its skipped records stand for, multi-draw paths, mesh, unbound storage, write logs); the queue's own zero line is in vka_pso.c
-          char a[512], b[640], c[192];
+          char a[512], b[768], c[192];
           void vka_pso_scene_stats(char *, size_t), vka_draw_scene_stats(char *, size_t), vka_tex_scene_stats(char *, size_t);
           vka_pso_scene_stats(a, sizeof a); vka_draw_scene_stats(b, sizeof b); vka_tex_scene_stats(c, sizeof c);
           VLOG("[re4-scene-v1] frame %llu: %s; %s; %s", (unsigned long long)f, a, b, c); } }

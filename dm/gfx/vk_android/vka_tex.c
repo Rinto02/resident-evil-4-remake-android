@@ -1067,7 +1067,7 @@ enum { GML_N = 1024 };   // 256 until Resident Evil 4's Story (2026-12-17): more
 // reference until the last log that took one is read. vka_draw.c notes each table it builds; a log taken before its draw's table (the
 // binding order is the shader's) or after the segments changed reads the chunks itself, which are the ones that table is built from
 // unless a segment comes or goes between the two reads of the same draw (the race gmem_map's own generation check already has)
-uint64_t vka_mem_gen(void);
+uint64_t vka_gmem_gen(void);   // the segments and the sparse mappings (vka_mem.c): the table a log's indices name
 typedef struct { uint64_t gen; int n, refs; uint64_t *r; } gml_snap;   // r: 2n words, each chunk's lo then hi, in table order; under g_tmu
 static gml_snap *g_gml_cur; static uint64_t g_gml_snaps, g_gml_gen_changed, g_gml_dropped;
 static void gml_snap_put(gml_snap *sn) { if (sn && !--sn->refs) { free(sn->r); free(sn); } }   // caller holds g_tmu
@@ -1089,8 +1089,8 @@ static gml_snap *gml_snap_of(const uint64_t *lo, const uint64_t *hi, int n, uint
 void vka_tex_gml_map_note(const uint64_t *lo, const uint64_t *hi, int n, uint64_t gen) {   // vka_draw.c gmem_map: the table just built
     pthread_mutex_lock(&g_tmu); gml_snap_of(lo, hi, n, gen); pthread_mutex_unlock(&g_tmu);
 }
-static gml_snap *gml_snap_now(void) {   // caller holds g_tmu: the current snapshot, read afresh when the segments changed since it
-    uint64_t gen = vka_mem_gen();
+static gml_snap *gml_snap_now(void) {   // caller holds g_tmu: the current snapshot, read afresh when the segments or the sparse mappings changed since it
+    uint64_t gen = vka_gmem_gen();
     if (g_gml_cur && g_gml_cur->gen == gen) return g_gml_cur;
     static uint64_t lo[DMSH_GMEM_MAP_ENTRIES], hi[DMSH_GMEM_MAP_ENTRIES], bda[DMSH_GMEM_MAP_ENTRIES];
     return gml_snap_of(lo, hi, vka_mem_chunks(lo, hi, bda, DMSH_GMEM_MAP_ENTRIES - 1), gen);
@@ -1127,7 +1127,7 @@ static void gml_poll(void) {   // caller holds g_tmu
     uint64_t done = vka_done();
     for (int i = 0; i < GML_N; i++) {
         if (!g_gml[i].used || !g_gml[i].fence || g_gml[i].fence > done) continue;
-        if (g_gml[i].snap && g_gml[i].snap->gen != vka_mem_gen()) g_gml_gen_changed++;   // segments came or went since the draw: its indices would have named other pools read afresh
+        if (g_gml[i].snap && g_gml[i].snap->gen != vka_gmem_gen()) g_gml_gen_changed++;   // segments or mappings changed since the draw: its indices would have named other pools read afresh
         gml_ctx c = {g_gml[i].fence, g_gml[i].snap};
         int full = vka_gml_walk((const uint32_t *)g_gml[i].s.ptr, g_gml[i].differs, gml_entry, gml_page, &c); g_gml_full += full;
         if (full) VRED_ONCE("a raw global memory write log ran out of slots: some stores are not followed into textures");

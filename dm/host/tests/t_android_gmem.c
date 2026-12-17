@@ -109,6 +109,25 @@ int main(void) {
         int r0, bad0 = walk(seq, n, 0, &r0);
         CHECK(bad0 > 0, "without excluding entry 0 its sink word makes it hold the first window's low addresses (%d wrong)", bad0);
     }
+    // the merge (vka_gmem_merge): placed segments and virtual-pool runs into one sorted table, placed wins overlaps,
+    // the cap keeps the lowest addresses and counts the rest
+    {
+        uint64_t alo[] = {0x1000, 0x5000, 0x9000}, ahi[] = {0x2000, 0x6000, 0xa000}, abda[] = {0x11000, 0x15000, 0x19000};
+        uint64_t blo[] = {0x0800, 0x1800, 0x3000, 0x5800, 0xc000}, bhi[] = {0x0c00, 0x2800, 0x4000, 0x6800, 0xd000},
+                 bbda[] = {0x20800, 0x21800, 0x23000, 0x25800, 0x2c000};
+        uint64_t lo2[8], hi2[8], bda2[8]; int drop, over;
+        int n = vka_gmem_merge(alo, ahi, abda, 3, blo, bhi, bbda, 5, lo2, hi2, bda2, 8, &drop, &over);
+        // kept: 0x0800 (vpool), 0x1000, 0x3000, 0x5000, 0x9000, 0xc000; dropped: 0x1800 and 0x5800 (overlap placed)
+        CHECK(n == 6 && drop == 2 && over == 0, "merge kept %d dropped %d overflow %d", n, drop, over);
+        CHECK(lo2[0] == 0x0800 && lo2[1] == 0x1000 && lo2[2] == 0x3000 && lo2[3] == 0x5000 && lo2[4] == 0x9000 && lo2[5] == 0xc000,
+              "merge sorted by start");
+        CHECK(bda2[2] - lo2[2] == 0x20000 && bda2[3] - lo2[3] == 0x10000, "merge keeps each chunk's delta");
+        for (int i = 1; i < n; i++) CHECK(lo2[i] >= hi2[i - 1], "merge disjoint at %d", i);
+        n = vka_gmem_merge(alo, ahi, abda, 3, blo, bhi, bbda, 5, lo2, hi2, bda2, 4, &drop, &over);
+        CHECK(n == 4 && over == 2 && lo2[3] == 0x5000, "merge cap keeps the lowest (%d kept, %d over)", n, over);
+        n = vka_gmem_merge(alo, ahi, abda, 0, blo, bhi, bbda, 0, lo2, hi2, bda2, 8, &drop, &over);
+        CHECK(n == 0 && drop == 0 && over == 0, "merge of nothing");
+    }
     if (fails) { printf("t_android_gmem: %d failures\n", fails); return 1; }
     printf("t_android_gmem: ok (%d addresses by hint, %d by search, %d pools)\n", hinted, searched, POOLS);
     return 0;

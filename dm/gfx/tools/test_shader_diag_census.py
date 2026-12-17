@@ -96,7 +96,9 @@ class Census(unittest.TestCase):
         sep_handle = 1 << 28 | 0x140 << 14 | 0x10      # type 1, sampler word 0x140 (push block 5), texture word 0x10
         refl = {'key': 'a' * 16, 'stage': 'ps', 'drv_reads': {'24': {'offsets': [0, 0x500, 0x510], 'dynamic': True}}, 'bindings': [
             {'name': 'fp_s0', 'kind': abi.KIND_SBUF_UBO, 'reg': 21, 'off': 0x500, 'flags': 1, 'desc': 7, 'count': 1},
-            {'name': 'fp_s1', 'kind': abi.KIND_SBUF, 'reg': None, 'off': 0, 'flags': 8, 'desc': 7, 'count': 1},
+            {'name': 'fp_s1', 'kind': abi.KIND_SBUF, 'reg': None, 'off': 0, 'flags': 8, 'desc': 7, 'count': 1,
+             'cb_slot': 0, 'cb_offset': 0x123, 'sbuf_index': 1},
+            {'name': 'fp_s3', 'kind': abi.KIND_SBUF, 'reg': None, 'off': 0, 'flags': 9, 'desc': 7, 'count': 1},   # a resumed cache: no cb fields kept
             {'name': 'fp_s2', 'kind': abi.KIND_GMEM_MAP, 'reg': None, 'off': 0, 'flags': 1, 'desc': 7, 'count': 1},
             {'name': 'fp_t2d_cb24_140', 'kind': abi.KIND_UNKNOWN, 'reg': None, 'off': 0, 'flags': 0, 'desc': 1, 'count': 1},
             {'name': f'fp_t2d_cb{sep_slots}_{sep_handle:X}', 'kind': abi.KIND_TEX, 'reg': 0, 'off': 0, 'flags': 0, 'desc': 1, 'count': 1},
@@ -140,6 +142,8 @@ class Census(unittest.TestCase):
         self.assertIn('c[24] push reads ps: block 0: rows=1 shaders=1, block 5: rows=2 shaders=1; highest constant offset 0x510; computed index in 1 shaders', self.text)
         self.assertIn('ps SBUF_UBO reg=21 bank=c[24] block=5 rw=True bindings=1 shaders=1', self.text)
         self.assertIn('ps SBUF slot-not-decoded', self.text)
+        self.assertIn('no-slot SBUF by translator cb_slot/cb_offset: ps cb_slot=0 cb_offset=291 index=1 reg=None rw=False bindings=1 shaders=1', self.text)
+        self.assertIn('ps cb_slot=none cb_offset=none index=none reg=None rw=True bindings=1 shaders=1', self.text)
         self.assertIn('texture/image bank=c[24] block=5', self.text)
         self.assertIn('separate-sampler bank=c[24] block=5', self.text)
         self.assertIn('storage-image', self.text)
@@ -201,6 +205,23 @@ class BindingDiagnosis(unittest.TestCase):
         r = spv.Module(struct.pack(f'<{len(words)}I', *words)).resources()[0]
         self.assertEqual(r['dim']['format'], 40)
         self.assertEqual(spv.CAPS[5016], 'Int64ImageEXT')
+
+
+class StorageSlotsDiag(unittest.TestCase):
+    def test_cb_fields_kept_for_census_and_slot_decode_unchanged(self):
+        ns = take('vk_android_build.py', ('storage_slots',),
+                  {'abi': abi, 'SSBO': {'ps': abi.C0_SSBO_PS, 'cs': abi.C0_SSBO_CS},
+                   'VK': {'BF_RW': 1, 'BF_NOSLOT': 8}})
+        # one decodable (c0 row 2), one whose cb_offset is not a c0 row (the no-slot class), one with no translator record
+        binds = [{'kind': abi.KIND_SBUF, 'tbind': 0, 'index': 0, 'reg': None, 'flags': 0},
+                 {'kind': abi.KIND_SBUF, 'tbind': 1, 'index': 1, 'reg': None, 'flags': 0},
+                 {'kind': abi.KIND_SBUF, 'tbind': 2, 'index': 2, 'reg': None, 'flags': 0}]
+        res = {'sbufs': [{'binding': 0, 'cb_slot': 0, 'cb_offset': (abi.C0_SSBO_PS + 2 * abi.C0_ROW) // 4, 'flags': 1},
+                         {'binding': 1, 'cb_slot': 0, 'cb_offset': 0x123, 'flags': 0}]}
+        ns['storage_slots']('ps', binds, res)
+        self.assertEqual((binds[0]['reg'], binds[0]['cb_slot'], binds[0]['sbuf_index']), (2, 0, 0))
+        self.assertEqual((binds[1]['reg'], binds[1]['cb_offset']), (None, 0x123))
+        self.assertEqual((binds[2]['reg'], binds[2]['cb_slot'], binds[2]['cb_offset']), (None, None, None))
 
 
 if __name__ == '__main__':

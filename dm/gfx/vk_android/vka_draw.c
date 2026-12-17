@@ -57,6 +57,7 @@ static uint64_t g_skip_dev[VKS_N];   // the skips the warning counts by cause (v
 // record count kept); mesh draws recorded; storage-buffer descriptors left unbound and of those the no-slot ones; and indirect-count
 // multi-draws by path (mdi_ranges / mdi_cpu below)
 static _Atomic uint64_t g_sc_skip_ord, g_sc_skip_ind, g_sc_skip_mdi, g_sc_mesh, g_sc_storage_unbound, g_sc_storage_noslot;
+static _Atomic uint64_t g_sc_storage_null, g_sc_storage_addr, g_sc_storage_other;   // [re4-storage-v1] the unbound split by reason (stage_writes): nothing bound there / an address not in placed guest RAM / the rest
 static _Atomic uint32_t g_sc_skip_mdi_max;
 static _Atomic uint64_t g_sc_mdi_gpu, g_sc_mdi_cpu, g_sc_mdi_fb_unres, g_sc_mdi_fb_split, g_sc_mdi_fb_count, g_sc_mdi_fb_align;
 static _Atomic uint64_t g_sc_mdi_resolved, g_sc_mdi_dropped, g_sc_mdi_cpu_zero, g_sc_mdi_cpu_unread, g_sc_mdi_inelig, g_sc_mdi_inelig_dropped;
@@ -1496,11 +1497,11 @@ static int drv_seg(const vka_dstate *d, int st, int bank, int pool, VkDescriptor
 }
 // Raw global memory's table (dmsh_abi.h DMSH_GMEM_MAP_*): entry 0 empty (its last 8 bytes: the sink, vka_mem_sink), then the placed chunks by address with delta = device address - guest address, unused entries at ~0,
 // and the chunks' lookup hints in word 6 (vka_gmem.h)
-// (kept while no segment comes or goes: vka_mem_gen, and DM_VK_DRV_MEMO)
-uint64_t vka_mem_gen(void);
+// (kept while its inputs stand: vka_gmem_gen, the segments and the sparse mappings, and DM_VK_DRV_MEMO)
+uint64_t vka_gmem_gen(void); uint64_t vka_mem_gen(void);   // the latter alone: the vertex-buffer bind memo (vin_bind_kept)
 static int gmem_map(VkDescriptorBufferInfo *bi) {
     size_t n = (size_t)DMSH_GMEM_MAP_ENTRIES * DMSH_GMEM_MAP_ENTRY;
-    uint64_t gen = vka_mem_gen();
+    uint64_t gen = vka_gmem_gen();
     if (g_drv_memo && g_gm.valid && g_gm.gen == gen) { *bi = (VkDescriptorBufferInfo){g_gm.s.buf, g_gm.s.off, n}; return 1; }
     vka_span s; if (!vka_scratch(n, V.sb_align, &s)) return 0;
     memset(s.ptr, 0xff, n); memset(s.ptr, 0, DMSH_GMEM_MAP_ENTRY);
@@ -1608,6 +1609,35 @@ static void class_note(const vka_shader *sh, int st, const vka_res *r, int tid, 
     static const char *cn[3] = {"float", "uint", "sint"}; char why[320]; vka_tex_id_desc(tid, why, sizeof why);
     VLOG("class: shader %016llx stage %d binding %u declares a %s %s, texture ID %d is %s (%s)", (unsigned long long)sh->key, st, r->binding, cn[want], storage ? "image" : "texture", tid, cn[have], why);
 }
+// [re4-storage-v1] A storage-buffer descriptor left unbound (the sink / null descriptor bound in its place, stage_writes):
+// counted by reason for the [re4-scene-v1] line, and the first DM_VK_STORAGE_LOG (default 16, 0 = none) distinct
+// (stage, shader, binding, kind, flags, reason) named in the log, so a fog/dark scene's unbound storage can be told from
+// the census's no-slot class instead of guessed at. Reasons: noslot (the slot was not decoded at translation),
+// nothing-bound (the walk found no address: an empty slot or a zero word), addr-not-placed (an address the placed
+// segments do not hold, a virtual-pool address with no mapped run among them), and the host's own tables failing
+static void storage_unbound_note(const vka_shader *sh, int st, const vka_res *r) {
+    SC_INC(g_sc_storage_unbound);
+    const char *reason; int rc;
+    if (r->flags & DMSH_VK_BF_NOSLOT) { reason = "noslot"; rc = 0; SC_INC(g_sc_storage_noslot); SC_INC(g_sc_storage_null); }
+    else if (r->what == VKA_R_NULL) { reason = "nothing-bound"; rc = 1; SC_INC(g_sc_storage_null); }
+    else if (r->what == VKA_R_BUF) { reason = "addr-not-placed"; rc = 2; SC_INC(g_sc_storage_addr); }
+    else if (r->what == VKA_R_GMEM_MAP || r->what == VKA_R_GMEM_LOG) { reason = "gmem-table-failed"; rc = 3; SC_INC(g_sc_storage_other); }
+    else if (r->what == VKA_R_SHARED_SPILL) { reason = "spill-unavailable"; rc = 4; SC_INC(g_sc_storage_other); }
+    else if (r->what == VKA_R_C1) { reason = "c1-missing"; rc = 5; SC_INC(g_sc_storage_other); }
+    else { reason = "other"; rc = 6; SC_INC(g_sc_storage_other); }
+    int cap = VKA_ENV("DM_VK_STORAGE_LOG", 16); if (cap > 64) cap = 64;
+    if (cap <= 0) return;
+    static struct { uint64_t key; int st, rc; uint32_t binding; uint8_t kind, flags; } seen[64];
+    static int nseen;
+    for (int i = 0; i < nseen; i++)
+        if (seen[i].key == sh->key && seen[i].st == st && seen[i].binding == r->binding && seen[i].kind == r->kind
+            && seen[i].flags == r->flags && seen[i].rc == rc) return;
+    if (nseen >= cap) return;
+    seen[nseen++] = (typeof(seen[0])){sh->key, st, rc, r->binding, r->kind, r->flags};
+    VLOG("[re4-storage-v1] unbound storage: stage %d shader %016llx binding %u kind %u flags %#x reason %s addr %#llx size %#llx (%d distinct named, DM_VK_STORAGE_LOG)",
+         st, (unsigned long long)sh->key, r->binding, r->kind, r->flags, reason,
+         (unsigned long long)r->addr, (unsigned long long)r->size, nseen);
+}
 static vka_res g_res[512];   // the NaN scan's own walk (DM_VK_NANSCAN_FS)
 // One stage's results as descriptor writes. 0 = the draw cannot run (logged)
 static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const vka_res *r, int n, int pool, c0_at *c0) {
@@ -1655,7 +1685,7 @@ static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const
             case VKA_R_SHARED_SPILL: ok = st == 5 && g_spill_range && g_spill.buf; if (ok) *bi = (VkDescriptorBufferInfo){g_spill.buf, g_spill.off, g_spill_range}; break;
             default: ok = 0; break;
             }
-            if (!ok) { if (storage) { SC_INC(g_sc_storage_unbound); if (r[i].flags & DMSH_VK_BF_NOSLOT) SC_INC(g_sc_storage_noslot); }
+            if (!ok) { if (storage) storage_unbound_note(sh, st, &r[i]);
                        if (V.null_desc) *bi = (VkDescriptorBufferInfo){VK_NULL_HANDLE, 0, VK_WHOLE_SIZE}; else *bi = (VkDescriptorBufferInfo){storage ? g_sink.buf : g_zero.buf, storage ? g_sink.off : g_zero.off, 65536}; }
             w->pBufferInfo = bi;
             break; }
@@ -4070,10 +4100,12 @@ void vka_draw_scene_stats(char *out, size_t n) {
     if (!n) return;
     #define SC(c) (unsigned long long)atomic_load_explicit(&(c), memory_order_relaxed)
     snprintf(out, n, "skip_ordinary=%llu skip_indirect=%llu skip_mdi_first=%llu skip_mdi_max=%u mesh_draws=%llu storage_unbound=%llu storage_noslot=%llu "
+             "storage_null=%llu storage_addr=%llu storage_other=%llu "
              "mdi_gpu=%llu mdi_cpu=%llu mdi_fb_unresolved=%llu mdi_fb_split=%llu mdi_fb_count=%llu mdi_fb_align=%llu mdi_resolved=%llu mdi_dropped=%llu "
              "mdi_cpu_zero=%llu mdi_cpu_unreadable=%llu mdi_ineligible=%llu mdi_ineligible_dropped=%llu",
              SC(g_sc_skip_ord), SC(g_sc_skip_ind), SC(g_sc_skip_mdi), atomic_load_explicit(&g_sc_skip_mdi_max, memory_order_relaxed),
              SC(g_sc_mesh), SC(g_sc_storage_unbound), SC(g_sc_storage_noslot),
+             SC(g_sc_storage_null), SC(g_sc_storage_addr), SC(g_sc_storage_other),
              SC(g_sc_mdi_gpu), SC(g_sc_mdi_cpu), SC(g_sc_mdi_fb_unres), SC(g_sc_mdi_fb_split), SC(g_sc_mdi_fb_count), SC(g_sc_mdi_fb_align),
              SC(g_sc_mdi_resolved), SC(g_sc_mdi_dropped), SC(g_sc_mdi_cpu_zero), SC(g_sc_mdi_cpu_unread), SC(g_sc_mdi_inelig), SC(g_sc_mdi_inelig_dropped));
     #undef SC

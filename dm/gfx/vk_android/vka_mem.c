@@ -906,12 +906,59 @@ uint64_t vka_mem_sink(void) {
     return bda;   // (kept for the process's life)
 }
 
-// The placed segments in address order (raw global memory's table, vka_draw.c gmem_map): at most max, the count returned
+// The placed segments in address order (raw global memory's table, vka_draw.c gmem_map): at most max, the count returned.
+// [re4-gmem-v1] With DM_VK_GMEM_VPOOL (default 1) the sparse virtual pools' contiguous mapped runs (hle_nvn.c
+// nvn_sparse_runs) are merged in as chunks of their virtual range, delta from the physical pages behind them: on Android
+// those pages are never aliased into the virtual range, so a raw pointer into the pool (RE Engine's GPU heap) found no
+// entry and read the sink's zeros. Only runs whose physical pages are already placed are added, clipped to the placed
+// segment that holds them: placing the rest here would commit the texture heap the lazy placement exists to avoid, so an
+// unplaced run stays sink and is counted in the proof line instead. DM_VK_GMEM_VPOOL=0: the placed segments alone, as before
+uint64_t nvn_sparse_gen(void);
+int nvn_sparse_runs(uint64_t *lo, uint64_t *hi, uint64_t *phys, int max, int *total);
+// What the raw global table (vka_mem_chunks) is built from, as one generation: the placed segments, the sparse mappings
+// and the DM_VK_GMEM_VPOOL switch. The table's memo (vka_draw.c gmem_map) and the write logs' snapshots (vka_tex.c
+// gml_snap_now) key on it, so a mapping change alone rebuilds both
+uint64_t vka_gmem_gen(void) {
+    return vka_mem_gen() * 0x9E3779B97F4A7C15ull ^ nvn_sparse_gen() * 0xC2B2AE3D27D4EB4Full ^ (uint64_t)(VKA_ENV("DM_VK_GMEM_VPOOL", 1) != 0);
+}
 int vka_mem_chunks(uint64_t *lo, uint64_t *hi, uint64_t *bda, int max) {
+    static uint64_t alo[DMSH_GMEM_MAP_ENTRIES], ahi[DMSH_GMEM_MAP_ENTRIES], abda[DMSH_GMEM_MAP_ENTRIES];
+    static uint64_t blo[DMSH_GMEM_MAP_ENTRIES], bhi[DMSH_GMEM_MAP_ENTRIES], bphys[DMSH_GMEM_MAP_ENTRIES];
+    static uint64_t vlo[DMSH_GMEM_MAP_ENTRIES], vhi[DMSH_GMEM_MAP_ENTRIES], vbda[DMSH_GMEM_MAP_ENTRIES];
+    if (max > DMSH_GMEM_MAP_ENTRIES) max = DMSH_GMEM_MAP_ENTRIES;
+    int vpool = VKA_ENV("DM_VK_GMEM_VPOOL", 1) != 0;
+    // the runs first, without g_rw: a mapping request holds the sparse lock and can take g_rw (mtl_pool_del), so the
+    // other order could deadlock. A mapping that changes under the snapshot is caught by the sparse generation in
+    // gmem_map's memo key and the table is rebuilt at the next draw
+    int total = 0, nb = vpool ? nvn_sparse_runs(blo, bhi, bphys, max, &total) : 0;
     pthread_rwlock_rdlock(&g_rw);
-    int n = 0; for (int i = 0; i < g_nsg && n < max; i++) if (g_sg[i].bda) { lo[n] = g_sg[i].lo; hi[n] = g_sg[i].hi; bda[n] = g_sg[i].bda; n++; }
-    if (n == max && n < g_nsg) VRED_ONCE("more than %d placed segments: raw global memory sees the first %d", max, max);
+    int na = 0; for (int i = 0; i < g_nsg && na < max; i++) if (g_sg[i].bda) { alo[na] = g_sg[i].lo; ahi[na] = g_sg[i].hi; abda[na] = g_sg[i].bda; na++; }
+    int placed_more = na == max && na < g_nsg;
+    if (!vpool) {
+        memcpy(lo, alo, (size_t)na * 8); memcpy(hi, ahi, (size_t)na * 8); memcpy(bda, abda, (size_t)na * 8);
+        pthread_rwlock_unlock(&g_rw);
+        if (placed_more) VRED_ONCE("more than %d placed segments: raw global memory sees the first %d", max, max);
+        return na;
+    }
+    int nv = 0, unplaced = 0; uint64_t unplaced_bytes = 0;
+    for (int i = 0; i < nb; i++) {   // resolve each run's physical start against the placed segments (caller holds g_rw)
+        int s = sg_find((uintptr_t)bphys[i]);
+        if (s < 0 || !g_sg[s].bda || bphys[i] >= g_sg[s].hi) { unplaced++; unplaced_bytes += bhi[i] - blo[i]; continue; }
+        uint64_t len = bhi[i] - blo[i], room = g_sg[s].hi - bphys[i];
+        if (len > room) { unplaced_bytes += len - room; len = room; }   // the tail past the segment stays sink, counted
+        vlo[nv] = blo[i]; vhi[nv] = blo[i] + len; vbda[nv] = g_sg[s].bda + (bphys[i] - g_sg[s].lo); nv++;
+    }
     pthread_rwlock_unlock(&g_rw);
+    int dropped = 0, overflow = 0;
+    int n = vka_gmem_merge(alo, ahi, abda, na, vlo, vhi, vbda, nv, lo, hi, bda, max, &dropped, &overflow);
+    {   // the bounded proof: one line when the counts change (a mapping or a placement changed the table), at most 32
+        static int last[6], nlog;
+        int cur[6] = {na, total, nv, unplaced, dropped, overflow + (total - nb)};
+        if (memcmp(cur, last, sizeof cur) && nlog < 32) { memcpy(last, cur, sizeof cur); nlog++;
+            VLOG("[re4-gmem-v1] raw global table: %d entries (%d placed segments, %d virtual-pool runs of %d mapped, %d unplaced %.1f MiB left to the sink, %d overlap-dropped, %d past the table; DM_VK_GMEM_VPOOL)",
+                 n, na, nv - dropped > 0 ? nv - dropped : 0, total, unplaced, unplaced_bytes / 1048576.0, dropped, cur[5]); }
+    }
+    if (placed_more) VRED_ONCE("more than %d placed segments: raw global memory sees the first %d", max, max);
     return n;
 }
 

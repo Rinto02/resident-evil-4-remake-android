@@ -388,10 +388,16 @@ def diag_census_lines(results, stage_of, facts, bf_rw=1, bf_atomic=2, bf_noslot=
 
     desc_names = {spv.VK_SAMPLER: 'sampler', spv.VK_COMBINED: 'combined', spv.VK_SAMPLED_IMAGE: 'sampled', spv.VK_STORAGE_IMAGE: 'storage-image',
                   spv.VK_UNIFORM_TEXEL: 'uniform-texel', spv.VK_STORAGE_TEXEL: 'storage-texel', spv.VK_UNIFORM_BUFFER: 'uniform-buffer', spv.VK_STORAGE_BUFFER: 'storage-buffer'}
-    storage, gmem, handles, pools, undecoded, atomic_ok = {}, {}, {}, {}, {}, {}
+    storage, gmem, handles, pools, undecoded, atomic_ok, noslot_sbuf = {}, {}, {}, {}, {}, {}, {}
     for i, x in enumerate(okr):
         for b in x.get('bindings') or ():
             s, kind, flags = x['stage'], b.get('kind'), b.get('flags') or 0
+            if kind == abi.KIND_SBUF and (b.get('reg') is None or flags & bf_noslot):
+                # [re4-storage-v1] why the slot decode failed, in aggregate: the translator's cb_slot / cb_offset (storage_slots
+                # keeps them on the record for this census; stripped from index.json, never in the library), the s<index> the
+                # name carried and the decoded reg. 'none' = a result from before these fields were kept (a resumed cache)
+                add(noslot_sbuf, f"{s} cb_slot={b.get('cb_slot', 'none')} cb_offset={b.get('cb_offset', 'none')} "
+                                 f"index={b.get('sbuf_index', 'none')} reg={b.get('reg')} rw={bool(flags & bf_rw)}", i)
             if kind == abi.KIND_SBUF_UBO and b.get('reg') is not None and b['reg'] + 3 >= 17:
                 # storage_slots takes any cb_slot >= 3 for a uniform slot: c[24] comes out the bogus SBUF_UBO reg 21 the host refuses (its slots are 0..15),
                 # and a stage bank past it a higher reg still. The block is the entry's push block (its byte offset in c[24] / the block size)
@@ -421,6 +427,7 @@ def diag_census_lines(results, stage_of, facts, bf_rw=1, bf_atomic=2, bf_noslot=
             if slots >> 16 and (slots >> 16) - 1 >= abi.PUSH_BANK:
                 add(handles, f"{common} separate-sampler bank=c[{(slots >> 16) - 1}] block={o1 // abi.PUSH_SIZE}", i)
     counted(storage, f'c[{abi.PUSH_BANK}]/out-of-range storage')
+    counted(noslot_sbuf, 'no-slot SBUF by translator cb_slot/cb_offset')
     counted(handles, f'c[{abi.PUSH_BANK}]/stage-bank handles')
     counted(pools, 'pool handles')
     counted(gmem, 'gmem-map use')
@@ -752,6 +759,9 @@ def storage_slots(stage, binds, res):
     for e in binds:
         if e['kind'] != abi.KIND_SBUF: continue
         b = next((x for x in res['sbufs'] if x['binding'] == e['tbind']), None) or (sb_sorted[e['index']] if e['index'] < len(sb_sorted) else None)
+        # [re4-storage-v1] for the diag census's no-slot histogram only: entry_parts packs named fields and the index
+        # writer strips these, so the library and index.json are byte-identical with or without them (vk_android_same.tsv)
+        e['cb_slot'] = b['cb_slot'] if b else None; e['cb_offset'] = b['cb_offset'] if b else None; e['sbuf_index'] = e['index']
         off = b['cb_offset'] * 4 if b and b['cb_slot'] == 0 else None
         if b and b['cb_slot'] == abi.GMEM_MAP_CB_SLOT and b['cb_offset'] == abi.SHARED_SPILL_CB_OFFSET:   # shared memory past ANSWERS shared_max (dmsh_abi_vk.h)
             e.update(kind=abi.KIND_SHARED_SPILL, flags=e['flags'] | VK['BF_RW']); continue
@@ -1822,9 +1832,14 @@ if os.environ.get('DMSH_VK_LOOSE') == '1':
             for variant, _, _, _, data in r[1]: open(os.path.join(out, 'spv', key + (f'_{variant}' if variant else '') + '.spv'), 'wb').write(data)
 stage('writing the shader library\'s index')
 if not layer_build:
-    index = {k: r[0] for k, st, _, r in results if st == 'ok'}
-    for v in index.values():
-        for b in v.get('bindings', ()): b['kind_num'] = KIND_NUM[b['kind']]
+    index = {}
+    for k, st, _, r in results:
+        if st != 'ok': continue
+        v = dict(r[0])
+        # the census-only cb_slot / cb_offset / sbuf_index (storage_slots) stay out of the index, as id / tbind / index do
+        v['bindings'] = [{**{kk: vv for kk, vv in b.items() if kk not in ('cb_slot', 'cb_offset', 'sbuf_index')},
+                          'kind_num': KIND_NUM[b['kind']]} for b in r[0].get('bindings', ())]
+        index[k] = v
     with open(os.path.join(out, 'index.json'), 'w') as f:
         json.dump({'chain': CHAIN, 'vk_chain': VKV, 'game': GAME.id, 'inputs': INPUTS, 'shaders': index}, f, separators=(',', ':'))
 with open(os.path.join(out, '_vk_build.json'), 'w') as f:
