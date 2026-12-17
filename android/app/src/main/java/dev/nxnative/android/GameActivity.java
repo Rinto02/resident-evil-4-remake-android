@@ -788,6 +788,10 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                         "DM_VK_DLSS=3", "DM_VK_FSR=0", "DM_VK_PRESENT_NEAREST=0", "DM_VK_PRESENT_SCALE=bilinear", "DM_LSFG=0"}) env.add(line);
                 re4LowNote = "[re4-low-v1] profile=low opmode=0(handheld) scale=2 limit=30 ram_saver=2 tex_soft=levels2 fileback=shader,texture pso_async=2 slots=1 dlss=3(gsr2) present=bilinear fg=off saved_settings=unchanged env_txt_wins=1; whether the game sizes anything by the mode or scale is unproven (WindowCrop and the DLSS sizes in this log say)";
             } else re4LowNote = "[re4-low-v1] profile=off";
+            // Stopgap (run log, main@82c4ce6): in Story a queue waits on an event whose producer never comes, and each such wait held the GPU for the default 200 ms
+            // before the park valve released it. The cause (who should signal the word) is still unknown, open. 50 ms only shortens the stall; a DM_VK_EVENT_PARK_MS
+            // line of the player's own comes later and wins (200 restores the old behaviour)
+            env.add("DM_VK_EVENT_PARK_MS=50");
         }
         return gpuNote;
     }
