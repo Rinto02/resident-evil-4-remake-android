@@ -115,6 +115,15 @@ static void push_proof_log(const char *when) {
          (unsigned long long)r.seen[0], (unsigned long long)r.nonzero[0], (unsigned long long)r.zero[0], (unsigned long long)r.oob[0],
          (unsigned long long)r.seen[1], (unsigned long long)r.nonzero[1], (unsigned long long)r.zero[1], (unsigned long long)r.oob[1]);
 }
+// The [re4-c1-storage-v1] proof (vka_bind.h): storage buffer addresses read from a shader's c[1] pair at a walk, by kind. Counts only,
+// no addresses; with the push proof's cadence, so a run says whether the c1 class landed and bound without a line a draw
+static void c1_proof_log(const char *when) {
+    vka_c1_sbuf_stats r; vka_c1_sbuf_stats_get(&r);
+    if (!r.seen[0] && !r.seen[1]) return;
+    VLOG("[re4-c1-storage-v1] %s: graphics seen %llu nonzero %llu zero %llu oob %llu, compute seen %llu nonzero %llu zero %llu oob %llu",
+         when, (unsigned long long)r.seen[0], (unsigned long long)r.nonzero[0], (unsigned long long)r.zero[0], (unsigned long long)r.oob[0],
+         (unsigned long long)r.seen[1], (unsigned long long)r.nonzero[1], (unsigned long long)r.zero[1], (unsigned long long)r.oob[1]);
+}
 static _Atomic uint64_t g_fstart[64], g_fstart_f[64];   // when the replay began recording each frame's first submission (its number mod 64): the adaptive floor's spans
 static uint64_t g_job_frame; static int g_job_frame_set;   // the frame of the submission the worker replays (vka_exec_sub_frame)
 void vka_exec_sub_frame(uint64_t f) { g_job_frame = f; g_job_frame_set = 1; }
@@ -149,7 +158,7 @@ void mtl_set_frame(uint64_t f) {
     { if (atomic_load_explicit(&vka_synclog_n, memory_order_relaxed) > 0) VLOG("sync frame %llu begins at %.2f ms", (unsigned long long)f, (now_ns() % 1000000000000ull) / 1e6); }
     skipwarn_frame(f);
     { static int last; int v = VKA_ENV("DM_VK_QS_TRACE_DUMP", 0); if (v && v != last) vka_qtrace_dump(0); last = v; }   // diagnostic: the GPU-wait trace now, once per new value
-    { static uint64_t pf; if (f >= pf + 300) { pf = f; push_proof_log("every 300 frames"); } }   // (not an exact frame: frames can skip; the first at frame 300)
+    { static uint64_t pf; if (f >= pf + 300) { pf = f; push_proof_log("every 300 frames"); c1_proof_log("every 300 frames"); } }   // (not an exact frame: frames can skip; the first at frame 300)
     { static uint64_t sf; if (f >= sf + 300) { sf = f;   // [re4-scene-v1]: why a scene may still be missing work, in counts only (the pipeline queue and what its skipped records stand for, multi-draw paths, mesh, unbound storage, write logs); the queue's own zero line is in vka_pso.c
           char a[512], b[768], c[192];
           void vka_pso_scene_stats(char *, size_t), vka_draw_scene_stats(char *, size_t), vka_tex_scene_stats(char *, size_t);
@@ -726,7 +735,7 @@ void vka_exec_hang_report(uint64_t fence) {
            (unsigned long long)dp.attempts, (unsigned long long)dran, (unsigned long long)dp.direct, (unsigned long long)dp.indirect, (unsigned long long)dp.elided,
            (unsigned long long)dskip, (unsigned long long)dev[VKS_MESH], (unsigned long long)dev[VKS_SHADER], (unsigned long long)dev[VKS_PIPELINE],
            (unsigned long long)dev[VKS_FEATURE], (unsigned long long)dev[VKS_MISSING], (unsigned long long)dev[VKS_GUESTMEM], (unsigned long long)other, (unsigned long long)work); }
-    push_proof_log("at the GPU hang");
+    push_proof_log("at the GPU hang"); c1_proof_log("at the GPU hang");
     vka_qtrace_dump(1);   // the scheduler's and the submissions' last events (vka_worker.c, DM_VK_QS_TRACE)
     void vka_crumbs_dump(void); vka_crumbs_dump();   // how far the GPU got (DM_VK_CRUMBS)
 }

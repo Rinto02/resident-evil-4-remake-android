@@ -12,6 +12,7 @@
 #define VKA_IMAGE_UNIFORM_INDEX 0x80  // host-only IMG_UBO mirror of a shader's clamped uniform image index
 #define VKA_BF_ATOMIC64 32           // a binding record's 64-bit image atomics (an R64ui storage image): bit 32 of dmsh_vk_bind.flags, free in the ABI header and named here only, so the chain header is untouched. The device must report VK_EXT_shader_image_atomic_int64 and R64_UINT storage atomics (vka_dev.c), else the shader is refused by name; the image is bound through an R64_UINT view, never its own RG32 one (vka_tex.c)
 #define VKA_NSTAGE 8                                         // NVN stages: 0 vertex, 1 fragment, 2 geometry, 3 tess control, 4 tess evaluation, 5 compute, 6 task, 7 mesh (NVN2)
+#define VKA_C1_SBUF_UBO_REG (-2)                             // [re4-c1-storage-v1] SBUF_UBO reg -2: the storage address is the u64 pair in the shader's own c[1] at byte off (vk_android_build.py C1_SBUF_UBO_REG; -1 stays no slot, so no ABI header moves)
 
 typedef struct { uint64_t addr, size; } vka_range;
 // What the draw path keeps of the NVN bindings, by NVN stage (the stage field of the bind records, as hle_nvn.c records them)
@@ -65,9 +66,16 @@ extern int vka_texu_elem;
 // Walks one stage's binding records (e->bind_count of them from b) for NVN stage nvn_stage. Writes at most max results to out and returns their count, or VKA_WALK_REFUSE with
 // *why set when the draw cannot run correctly. Storage buffers of global memory (SBUF, SBUF_UBO, UBO_PTR): with the library's ssbo_align (header; DMSH_VK_SSBO_ALIGN) they are
 // bound at their address rounded down to it, the range grown by the difference (the shader adds it back); with 0 (an older library) at the exact address, and one off the
-// device's dev_align refuses the draw. An UNKNOWN record refuses it too. *uses_pool is set when the shader reads set 1 (the texture or sampler pool)
-int vka_walk(const vka_bstate *s, int nvn_stage, const dmsh_vk_entry *e, const dmsh_vk_bind *b, uint32_t ssbo_align, uint64_t dev_align, vka_read_fn rd, void *rd_ctx,
+// device's dev_align refuses the draw. An UNKNOWN record refuses it too. *uses_pool is set when the shader reads set 1 (the texture or sampler pool).
+// c1 / c1_len are the shader's own c[1] bytes (vka_shader.c1 / c1_len, first-store records already excluded): an SBUF_UBO reg
+// VKA_C1_SBUF_UBO_REG reads its address pair there, bounded by c1_len; NULL / 0 binds nothing and counts out of bounds
+int vka_walk(const vka_bstate *s, int nvn_stage, const dmsh_vk_entry *e, const dmsh_vk_bind *b, const uint8_t *c1, size_t c1_len,
+             uint32_t ssbo_align, uint64_t dev_align, vka_read_fn rd, void *rd_ctx,
              vka_res *out, int max, int *uses_pool, char *why, size_t whyn);
+// The [re4-c1-storage-v1] bind counters: SBUF_UBO reg VKA_C1_SBUF_UBO_REG walks by kind (0 graphics, 1 compute), the c1 pair nonzero,
+// zero, or outside the c1 bytes. Counts only, no addresses (vka_exec.c logs them bounded, as the reg21 proof)
+typedef struct { uint64_t seen[2], nonzero[2], zero[2], oob[2]; } vka_c1_sbuf_stats;
+void vka_c1_sbuf_stats_get(vka_c1_sbuf_stats *out);
 // Fills a driver segment as the GPU's driver would (nvn_mtl.m encode_args NVN_RB_DRV0 / DRV2 / PUSH): DMSH_DRV_SIZE bytes for banks 0 and 2, DM_PUSH_SIZE_GFX for the push bank (a compute stage's bytes past DM_PUSH_SIZE_CS are zero).
 // pool: the shader reads the pools (c2 then holds the handles without the pools' bases, as the game wrote them)
 void vka_drv_fill(const vka_bstate *s, int nvn_stage, int bank, int pool, uint8_t *d);

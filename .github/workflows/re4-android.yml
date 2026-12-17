@@ -34,6 +34,10 @@ jobs:
           python3 dm/tools/tests/test_android_generated_profile.py -v
           python3 dm/gfx/tests/test_vk_per_vertex.py -v
           python3 dm/gfx/tools/test_shader_diag_census.py -v
+          python3 dm/gfx/tests/test_vk_ubo_tables.py -v
+          # Host walker test compiled, not run: its run has 4 pre-existing vka_abi_compat failures (checked against an older ABI)
+          clang -O2 -w -c -o "$RUNNER_TEMP/zstddeclib.o" dm/third_party/zstd/zstddeclib.c
+          clang -O1 -g -Wall -Werror -Wno-unused-function -I dm/host -o "$RUNNER_TEMP/t_shlib" dm/host/tests/t_android_shlib.c dm/gfx/vk_android/vka_shlib.c dm/gfx/vk_android/vka_bind.c "$RUNNER_TEMP/zstddeclib.o"
           python3 dm/tools/tests/test_android_shader_delta.py Repair -v
           python3 dm/tools/tests/test_android_shader_census.py -v
           clang -O1 -g -Wall -Werror -Wno-unused-function -o "$RUNNER_TEMP/t_hangdraw" dm/host/tests/t_android_hangdraw.c

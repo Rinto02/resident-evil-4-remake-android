@@ -28,6 +28,25 @@ def load_texture_spec():
     scope['NS'] = {'decode_ubo_tex': scope['decode_ubo_tex']}
     return scope['ubo_tex_spec']
 
+
+def load_plain_spec():
+    """vk_android_build.py plain_tex_pool_spec [re4-tex-pool-v1]: a plain texture slot's spec, its handle word in c2"""
+    tools = HERE.parents[0] / 'tools'
+    scope = {'re': re, 'abi': abi, 'spv': spv,
+             'VK': {'BF_FETCH1D': 4, 'BF_SAMP_RAW': 16, 'BF_NOSLOT': 8, 'POOL_SAMP_COUNT': 4096}}
+    path = tools / 'vk_android_build.py'
+    tree = ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
+    node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'plain_tex_pool_spec')
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), 'exec'), scope)
+    return scope['plain_tex_pool_spec']
+
+
+def plain_binding(**kw):
+    e = {'name': 'fp_t2d_cb2_8', 'kind': abi.KIND_TEX, 'desc': spv.VK_COMBINED, 'count': 1, 'reg': 5, 'flags': 0,
+         'skind': abi.KIND_SAMP_TEX, 'sreg': 5, 'dim': {'dim': 1, 'array': False, 'ms': False, 'depth': False, 'type': None}}
+    e.update(kw)
+    return e
+
 # A pixel shader as the translator writes it: its own block for c[12] (float rows), a combined cube array of 8,192 handles from it, indexed by a computed handle position, the
 # sample in another block than the load
 COMBINED = '''
@@ -244,6 +263,41 @@ class UboHandleTables(unittest.TestCase):
             self.assertEqual(spv.ubo_handle_tables(m, {tex['id']: {'prefix': 'fp', 'slot': 9, 'off': 32, 'samp': (2, 0x18)}}), 1)
             validate(self, d, m)
             self.assertEqual(run_handle(m, {('fp_c12', 8): 0x2a, ('fp_c5', 6): 0x55 << 20}), {'t': 0x2a, 's': 0x55})
+
+    def test_plain_combined_slot_reads_c2_and_the_pools(self):
+        # [re4-tex-pool-v1] a plain combined slot (reg 5, sampler of the same word): the handle word is c2's, at C2_TEX + 8 * 5
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d); m = assemble(d, SINGLE)
+            tex = by_name(m)['fp_t2d_cb12_8']
+            spec = load_plain_spec()(plain_binding())
+            self.assertEqual(spec, {'prefix': 'fp', 'slot': -1, 'off': abi.C2_TEX + 40, 'samp': None})
+            self.assertEqual(spv.ubo_handle_tables(m, {tex['id']: spec}), 1)
+            validate(self, d, m)
+            self.assertEqual([n for n in by_name(m) if n.startswith('fp_c')], ['fp_c2'])
+            word = (abi.C2_TEX + 40) // 4
+            self.assertEqual(run_handle(m, {('fp_c2', word): 0x7b << 20 | 0x12345}), {'t': 0x12345, 's': 0x7b})
+
+    def test_plain_separate_texture_and_sampler_read_c2(self):
+        # a separate texture (reg 128 + 3) with a separate sampler (slot 7): both words are c2's, ORed into one handle
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d); m = assemble(d, SINGLE)
+            tex = by_name(m)['fp_t2d_cb12_8']
+            spec = load_plain_spec()(plain_binding(reg=131, skind=abi.KIND_SAMP, sreg=7))
+            self.assertEqual(spec, {'prefix': 'fp', 'slot': -1, 'off': abi.C2_SEPTEX + 24,
+                                    'samp': (-1, abi.C2_SAMP + 56)})
+            self.assertEqual(spv.ubo_handle_tables(m, {tex['id']: spec}), 1)
+            validate(self, d, m)
+            self.assertEqual(run_handle(m, {('fp_c2', (abi.C2_SEPTEX + 24) // 4): 0x2a,
+                                            ('fp_c2', (abi.C2_SAMP + 56) // 4): 0x55 << 20}), {'t': 0x2a, 's': 0x55})
+
+    def test_plain_texture_constant_sampler(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d); m = assemble(d, SINGLE)
+            tex = by_name(m)['fp_t2d_cb12_8']
+            spec = load_plain_spec()(plain_binding(reg=130, skind=abi.KIND_SAMP_ID, sreg=0x104))
+            self.assertEqual(spv.ubo_handle_tables(m, {tex['id']: spec}), 1)
+            validate(self, d, m)
+            self.assertEqual(run_handle(m, {('fp_c2', (abi.C2_SEPTEX + 16) // 4): 0x321}), {'t': 0x321, 's': 0x104})
 
     def test_single_texture_other_uses_are_left(self):
         with tempfile.TemporaryDirectory() as d:

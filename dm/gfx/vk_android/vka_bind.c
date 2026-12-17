@@ -69,12 +69,23 @@ void dm_push_reg21_stats_get(dm_push_reg21_stats *out) {
         out->oob[k] = atomic_load_explicit(&g_reg21_oob[k], memory_order_relaxed);
     }
 }
+// The [re4-c1-storage-v1] bind counters (vka_bind.h): a storage buffer address in the shader's c[1], by kind. Any walking thread, counts only
+static _Atomic uint64_t g_c1_seen[2], g_c1_nonzero[2], g_c1_zero[2], g_c1_oob[2];
+void vka_c1_sbuf_stats_get(vka_c1_sbuf_stats *out) {
+    for (int k = 0; k < 2; k++) {
+        out->seen[k] = atomic_load_explicit(&g_c1_seen[k], memory_order_relaxed);
+        out->nonzero[k] = atomic_load_explicit(&g_c1_nonzero[k], memory_order_relaxed);
+        out->zero[k] = atomic_load_explicit(&g_c1_zero[k], memory_order_relaxed);
+        out->oob[k] = atomic_load_explicit(&g_c1_oob[k], memory_order_relaxed);
+    }
+}
 static int refuse(char *why, size_t n, const char *fmt, ...) {
     if (why && n) { va_list ap; va_start(ap, fmt); vsnprintf(why, n, fmt, ap); va_end(ap); }
     return VKA_WALK_REFUSE;
 }
 
-int vka_walk(const vka_bstate *s, int st, const dmsh_vk_entry *e, const dmsh_vk_bind *bs, uint32_t ssbo_align, uint64_t dev_align, vka_read_fn rd, void *ctx,
+int vka_walk(const vka_bstate *s, int st, const dmsh_vk_entry *e, const dmsh_vk_bind *bs, const uint8_t *c1, size_t c1_len,
+             uint32_t ssbo_align, uint64_t dev_align, vka_read_fn rd, void *ctx,
              vka_res *out, int max, int *uses_pool, char *why, size_t whyn) {
     int n = 0;
     if (st < 0 || st >= VKA_NSTAGE) return refuse(why, whyn, "NVN stage %d", st);
@@ -87,7 +98,8 @@ int vka_walk(const vka_bstate *s, int st, const dmsh_vk_entry *e, const dmsh_vk_
             if (n >= max) return refuse(why, whyn, "more than %d descriptors", max);
             vka_res r = {.desc = b->desc, .flags = b->flags, .dim = b->dim, .binding = b->binding, .elem = (uint16_t)k, .kind = b->kind, .reg = (int16_t)b->reg, .off = b->off};
             int reg = b->reg;
-            int noslot = (b->flags & DMSH_VK_BF_NOSLOT) || reg < 0;
+            int c1_sbuf = b->kind == DMSH_VK_KIND_SBUF_UBO && reg == VKA_C1_SBUF_UBO_REG;   // [re4-c1-storage-v1] not a missing slot: c[1] holds the address
+            int noslot = (b->flags & DMSH_VK_BF_NOSLOT) || (reg < 0 && !c1_sbuf);
             switch (b->kind) {
             case DMSH_VK_KIND_CBUF:
                 if (!noslot && reg < 16 && s->ubo[st][reg].addr) { r.what = VKA_R_BUF; r.addr = s->ubo[st][reg].addr; r.size = s->ubo[st][reg].size; }
@@ -111,6 +123,16 @@ int vka_walk(const vka_bstate *s, int st, const dmsh_vk_entry *e, const dmsh_vk_
                     else {
                         memcpy(&a, s->push[cs] + b->off, 8);
                         atomic_fetch_add_explicit(a ? &g_reg21_nonzero[cs] : &g_reg21_zero[cs], 1, memory_order_relaxed);
+                    }
+                } else if (!noslot && c1_sbuf) {
+                    // The address is the u64 pair in the shader's own c[1] at byte off, bounded by the c1 bytes the caller passed:
+                    // outside them (or no c1 at all) binds nothing and is counted, never a read past the segment
+                    int cs = st == 5;
+                    atomic_fetch_add_explicit(&g_c1_seen[cs], 1, memory_order_relaxed);
+                    if (!c1 || (size_t)b->off + 8 > c1_len) atomic_fetch_add_explicit(&g_c1_oob[cs], 1, memory_order_relaxed);
+                    else {
+                        memcpy(&a, c1 + b->off, 8);
+                        atomic_fetch_add_explicit(a ? &g_c1_nonzero[cs] : &g_c1_zero[cs], 1, memory_order_relaxed);
                     }
                 } else if (!noslot) a = ubo_word(s, st, reg, b->off, 8, rd, ctx);
                 if (a) { r.what = VKA_R_BUF; r.addr = a; r.size = 0; }   // the size is not known: to the end of the chunk (the storage alignment below is the ordinary one)

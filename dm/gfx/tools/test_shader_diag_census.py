@@ -86,7 +86,7 @@ class MeshMask(unittest.TestCase):
 
 def census_ns():
     return take('vk_android_build.py', ('diag_error_group', 'image_texel_facts', 'diag_census_lines'),
-                {'re': re, 'collections': collections, 'abi': abi, 'spv': spv, 'DIAG': '[re4-diag-v2]'})
+                {'re': re, 'collections': collections, 'abi': abi, 'spv': spv, 'DIAG': '[re4-diag-v2]', 'C1_SBUF_UBO_REG': -2})
 
 
 class Census(unittest.TestCase):
@@ -94,8 +94,14 @@ class Census(unittest.TestCase):
         self.ns = census_ns()
         sep_slots = 25 << 16 | 2                       # texture bank 2, separate sampler bank 24
         sep_handle = 1 << 28 | 0x140 << 14 | 0x10      # type 1, sampler word 0x140 (push block 5), texture word 0x10
-        refl = {'key': 'a' * 16, 'stage': 'ps', 'drv_reads': {'24': {'offsets': [0, 0x500, 0x510], 'dynamic': True}}, 'bindings': [
+        # c1: a u64 pair at word 0, a zero pair at word 2, a low half alone at word 4 ([re4-c1-storage-v1] classes, values never printed)
+        c1 = struct.pack('<QQQ', 0x123450000, 0, 0x1234)
+        refl = {'key': 'a' * 16, 'stage': 'ps', 'c1': c1.hex(), 'drv_reads': {'24': {'offsets': [0, 0x500, 0x510], 'dynamic': True}}, 'bindings': [
             {'name': 'fp_s0', 'kind': abi.KIND_SBUF_UBO, 'reg': 21, 'off': 0x500, 'flags': 1, 'desc': 7, 'count': 1},
+            {'name': 'fp_s4', 'kind': abi.KIND_SBUF_UBO, 'reg': -2, 'off': 0, 'flags': 1, 'desc': 7, 'count': 1},
+            {'name': 'fp_s5', 'kind': abi.KIND_SBUF_UBO, 'reg': -2, 'off': 8, 'flags': 0, 'desc': 7, 'count': 1},
+            {'name': 'fp_s6', 'kind': abi.KIND_SBUF_UBO, 'reg': -2, 'off': 16, 'flags': 0, 'desc': 7, 'count': 1},
+            {'name': 'fp_s7', 'kind': abi.KIND_SBUF_UBO, 'reg': -2, 'off': 24, 'flags': 0, 'desc': 7, 'count': 1},
             {'name': 'fp_s1', 'kind': abi.KIND_SBUF, 'reg': None, 'off': 0, 'flags': 8, 'desc': 7, 'count': 1,
              'cb_slot': 0, 'cb_offset': 0x123, 'sbuf_index': 1},
             {'name': 'fp_s3', 'kind': abi.KIND_SBUF, 'reg': None, 'off': 0, 'flags': 9, 'desc': 7, 'count': 1},   # a resumed cache: no cb fields kept
@@ -141,6 +147,11 @@ class Census(unittest.TestCase):
     def test_bindings(self):
         self.assertIn('c[24] push reads ps: block 0: rows=1 shaders=1, block 5: rows=2 shaders=1; highest constant offset 0x510; computed index in 1 shaders', self.text)
         self.assertIn('ps SBUF_UBO reg=21 bank=c[24] block=5 rw=True bindings=1 shaders=1', self.text)
+        self.assertIn('c1 storage (SBUF_UBO reg -2) by c1 word class: ps c1 word 0 rw=True class=pair bindings=1 shaders=1', self.text)
+        self.assertIn('ps c1 word 2 rw=False class=zero bindings=1 shaders=1', self.text)
+        self.assertIn('ps c1 word 4 rw=False class=lo-only bindings=1 shaders=1', self.text)
+        self.assertIn('ps c1 word 6 rw=False class=past-c1 bindings=1 shaders=1', self.text)
+        self.assertNotIn('12345', self.text)   # the c1 value itself is never printed, only its class
         self.assertIn('ps SBUF slot-not-decoded', self.text)
         self.assertIn('no-slot SBUF by translator cb_slot/cb_offset: ps cb_slot=0 cb_offset=291 index=1 reg=None rw=False bindings=1 shaders=1', self.text)
         self.assertIn('ps cb_slot=none cb_offset=none index=none reg=None rw=True bindings=1 shaders=1', self.text)
@@ -186,12 +197,12 @@ class BindingDiagnosis(unittest.TestCase):
         binds += [{'name': f'synthetic-{i}', 'kind': abi.KIND_TEX_UBO, 'desc': spv.VK_COMBINED, 'count': 1,
                    'dim': {'dim': 1, 'array': i == 0, 'ms': False, 'depth': False}, 'reg': i, 'off': 0x40 * i} for i in range(65)]
         binds.append({'name': 'pool', 'kind': abi.KIND_TEX_POOL, 'desc': spv.VK_SAMPLED_IMAGE, 'count': 8192, 'dim': {'dim': 1}})
-        text = ns['binding_diagnosis'](binds, {'candidates': 65, 'tried': 4, 'moved': 1, 'refused': collections.Counter({'used-otherwise': 3})}, 64)
+        text = ns['binding_diagnosis'](binds, {'candidates': 65, 'tex_ubo': 60, 'tex': 5, 'tried': 4, 'moved': 1, 'refused': collections.Counter({'used-otherwise': 3})}, 64)
         self.assertIn('total=66 overage=2 pool=1', text)
         self.assertIn('kind=CBUF:1,TEX_UBO:65', text)
         self.assertIn('desc=combined:65,uniform-buffer:1', text)
         self.assertIn('dim=1:64,1+array:1,none:1', text)
-        self.assertIn('tex_ubo candidates=65 tried=4 moved=1 refused=used-otherwise:3', text)
+        self.assertIn('pool candidates=65 tex_ubo=60 tex=5 tried=4 moved=1 refused=used-otherwise:3', text)
         self.assertNotIn('synthetic', text); self.assertNotIn('4660', text)
 
     def test_reflection_keeps_the_image_format(self):
@@ -211,17 +222,120 @@ class StorageSlotsDiag(unittest.TestCase):
     def test_cb_fields_kept_for_census_and_slot_decode_unchanged(self):
         ns = take('vk_android_build.py', ('storage_slots',),
                   {'abi': abi, 'SSBO': {'ps': abi.C0_SSBO_PS, 'cs': abi.C0_SSBO_CS},
-                   'VK': {'BF_RW': 1, 'BF_NOSLOT': 8}})
-        # one decodable (c0 row 2), one whose cb_offset is not a c0 row (the no-slot class), one with no translator record
-        binds = [{'kind': abi.KIND_SBUF, 'tbind': 0, 'index': 0, 'reg': None, 'flags': 0},
-                 {'kind': abi.KIND_SBUF, 'tbind': 1, 'index': 1, 'reg': None, 'flags': 0},
-                 {'kind': abi.KIND_SBUF, 'tbind': 2, 'index': 2, 'reg': None, 'flags': 0}]
+                   'VK': {'BF_RW': 1, 'BF_NOSLOT': 8}, 'C1_SBUF_UBO_REG': -2})
+        # one decodable (c0 row 2), one whose cb_offset is not a c0 row (the no-slot class), one with no translator record,
+        # one c[1] pair (cb_slot 1, word 4: [re4-c1-storage-v1]), and a cb_slot 2 (the c2 driver segment: still no slot)
+        binds = [{'kind': abi.KIND_SBUF, 'tbind': t, 'index': i, 'reg': None, 'flags': 0}
+                 for t, i in ((0, 0), (1, 1), (2, 9), (3, 2), (4, 3))]   # index 9: no translator record, and past the fallback's reach
         res = {'sbufs': [{'binding': 0, 'cb_slot': 0, 'cb_offset': (abi.C0_SSBO_PS + 2 * abi.C0_ROW) // 4, 'flags': 1},
-                         {'binding': 1, 'cb_slot': 0, 'cb_offset': 0x123, 'flags': 0}]}
+                         {'binding': 1, 'cb_slot': 0, 'cb_offset': 0x123, 'flags': 0},
+                         {'binding': 3, 'cb_slot': 1, 'cb_offset': 4, 'flags': 1},
+                         {'binding': 4, 'cb_slot': 2, 'cb_offset': 0, 'flags': 0}]}
         ns['storage_slots']('ps', binds, res)
         self.assertEqual((binds[0]['reg'], binds[0]['cb_slot'], binds[0]['sbuf_index']), (2, 0, 0))
         self.assertEqual((binds[1]['reg'], binds[1]['cb_offset']), (None, 0x123))
         self.assertEqual((binds[2]['reg'], binds[2]['cb_slot'], binds[2]['cb_offset']), (None, None, None))
+        self.assertEqual((binds[3]['kind'], binds[3]['reg'], binds[3]['off'], binds[3]['flags']),
+                         (abi.KIND_SBUF_UBO, -2, 16, 1), 'cb_slot 1 is SBUF_UBO reg -2 at the c1 byte offset, rw kept')
+        self.assertEqual((binds[4]['kind'], binds[4]['reg']), (abi.KIND_SBUF, None), 'cb_slot 2 is not decoded')
+
+
+VK_FLAGS = {'BF_RW': 1, 'BF_ATOMIC': 2, 'BF_FETCH1D': 4, 'BF_NOSLOT': 8, 'BF_SAMP_RAW': 16, 'STAGE_BINDINGS': 64, 'POOL_SAMP_COUNT': 4096}
+
+
+def plain_tex(**kw):
+    e = {'name': 'fp_t2d_cb2_8', 'kind': abi.KIND_TEX, 'desc': spv.VK_COMBINED, 'count': 1, 'reg': 5, 'flags': 0,
+         'skind': abi.KIND_SAMP_TEX, 'sreg': 5, 'dim': {'dim': 1, 'array': False, 'ms': False, 'depth': False, 'type': None}}
+    e.update(kw)
+    if 'dim' in kw: e['dim'] = {**{'dim': 1, 'array': False, 'ms': False, 'depth': False, 'type': None}, **kw['dim']}
+    return e
+
+
+class PlainTexPoolSpec(unittest.TestCase):
+    """[re4-tex-pool-v1] plain_tex_pool_spec: a plain texture slot read through the pools from its c2 handle word"""
+
+    def setUp(self):
+        self.spec = take('vk_android_build.py', ('plain_tex_pool_spec',),
+                         {'re': re, 'abi': abi, 'spv': spv, 'VK': VK_FLAGS})['plain_tex_pool_spec']
+
+    def test_combined_and_separate_slots(self):
+        self.assertEqual(self.spec(plain_tex()), {'prefix': 'fp', 'slot': -1, 'off': abi.C2_TEX + 8 * 5, 'samp': None})
+        self.assertEqual(self.spec(plain_tex(reg=31, sreg=31))['off'], abi.C2_TEX + 8 * 31)
+        sep = plain_tex(reg=128 + 3, skind=abi.KIND_SAMP, sreg=7)
+        self.assertEqual(self.spec(sep), {'prefix': 'fp', 'slot': -1, 'off': abi.C2_SEPTEX + 8 * 3,
+                                          'samp': (-1, abi.C2_SAMP + 8 * 7)})
+        self.assertEqual(self.spec(plain_tex(reg=255, skind=abi.KIND_SAMP_ID, sreg=0x104))['samp'], ('id', 0x104))
+        img = plain_tex(desc=spv.VK_SAMPLED_IMAGE, skind=None, sreg=None, reg=130)
+        self.assertEqual(self.spec(img), {'prefix': 'fp', 'slot': -1, 'off': abi.C2_SEPTEX + 8 * 2, 'samp': None})
+
+    def test_exclusions(self):
+        for why, e in [
+                ('slot 32 shares its word with an image slot', plain_tex(reg=32, sreg=32)),
+                ('slot 127', plain_tex(reg=127, sreg=127)),
+                ('past the separate table', plain_tex(reg=256, skind=abi.KIND_SAMP, sreg=0)),
+                ('no slot', plain_tex(reg=None)),
+                ('an array', plain_tex(count=2)),
+                ('3D', plain_tex(dim={'dim': 2})),
+                ('cube', plain_tex(dim={'dim': 3})),
+                ('arrayed', plain_tex(dim={'array': True})),
+                ('multisampled', plain_tex(dim={'ms': True})),
+                ('depth', plain_tex(dim={'depth': True})),
+                ('integer', plain_tex(dim={'type': (32, 0)})),
+                ('fetch1d', plain_tex(flags=VK_FLAGS['BF_FETCH1D'])),
+                ('raw sampler', plain_tex(flags=VK_FLAGS['BF_SAMP_RAW'], skind=abi.KIND_SAMP_UBO, sreg=0)),
+                ('sampler in a uniform buffer', plain_tex(skind=abi.KIND_SAMP_UBO, sreg=0)),
+                ('no sampler half', plain_tex(skind=None, sreg=None)),
+                ('SAMP_TEX of another slot', plain_tex(sreg=6)),
+                ('SAMP_TEX of a separate texture', plain_tex(reg=130, sreg=130)),
+                ('sampler ID 0', plain_tex(skind=abi.KIND_SAMP_ID, sreg=0)),
+                ('sampler ID past the pool', plain_tex(skind=abi.KIND_SAMP_ID, sreg=4096)),
+                ('separate sampler past its table', plain_tex(skind=abi.KIND_SAMP, sreg=128)),
+                ('a sampled image with a sampler half', plain_tex(desc=spv.VK_SAMPLED_IMAGE)),
+                ('not a plain texture', plain_tex(kind=abi.KIND_TEX_UBO)),
+                ('a storage image', plain_tex(desc=spv.VK_STORAGE_IMAGE)),
+        ]:
+            self.assertIsNone(self.spec(e), why)
+
+
+class PoolTexturesPlain(unittest.TestCase):
+    """pool_textures moves plain textures (and still prefers TEX_UBO at the same block cost) with the rewrite stubbed"""
+
+    def run_pool(self, binds):
+        moved, specs = set(), {}
+        ns = take('vk_android_build.py', ('plain_tex_pool_spec', 'pool_textures'),
+                  {'re': re, 'collections': collections, 'abi': abi, 'spv': spv, 'VK': VK_FLAGS})
+        def ubo_tables(m, sp, refused=None):
+            specs.update(sp); moved.update(sp); return len(sp)
+        ns['spv'] = types.SimpleNamespace(VK_COMBINED=spv.VK_COMBINED, VK_SAMPLED_IMAGE=spv.VK_SAMPLED_IMAGE,
+                                          DIM_BUFFER=spv.DIM_BUFFER, ubo_handle_tables=ubo_tables)
+        ns['classify'] = lambda stage, r, res, m: dict(r, kind=abi.KIND_TEX_POOL) if r['id'] in moved else dict(r)
+        ns['storage_slots'] = lambda stage, b, res: None
+        ns['ubo_tex_spec'] = lambda name: {'prefix': 'fp', 'slot': 0, 'off': 0, 'samp': None} if 'ubo' in name else None
+        m = types.SimpleNamespace(resources=lambda: binds)
+        out, n, stats = ns['pool_textures']('ps', [dict(b) for b in binds], {}, m)
+        return out, n, stats, specs
+
+    def filler(self, n):
+        return [{'name': f'fp_c{i % 14 + 3}', 'kind': abi.KIND_CBUF, 'desc': spv.VK_UNIFORM_BUFFER, 'count': 1,
+                 'reg': i % 14, 'flags': 0, 'dim': None, 'id': 1000 + i, 'tbind': i} for i in range(n)]
+
+    def test_plain_textures_move_to_fit(self):
+        tex = [dict(plain_tex(reg=r, sreg=r), id=2000 + r, tbind=63 + i) for i, r in enumerate((5, 6, 7))]
+        out, n, stats, specs = self.run_pool(self.filler(63) + tex)
+        self.assertEqual((n, stats['candidates'], stats['tex'], stats['tex_ubo'], stats['moved']), (2, 3, 3, 0, 2))
+        self.assertEqual(sorted(specs), [2006, 2007], 'the last placed move first')
+        self.assertEqual(specs[2007], {'prefix': 'fp', 'slot': -1, 'off': abi.C2_TEX + 8 * 7, 'samp': None})
+        self.assertEqual(sum(1 for e in out if e['kind'] not in (abi.KIND_TEX_POOL, abi.KIND_SAMP_POOL)), 64)
+
+    def test_tex_ubo_still_first_at_the_same_cost(self):
+        binds = self.filler(62) + [{'name': 'fp_c2', 'kind': abi.KIND_DRVCB, 'desc': spv.VK_UNIFORM_BUFFER, 'count': 1,
+                                    'reg': 2, 'flags': 0, 'dim': None, 'id': 3000, 'tbind': 62},
+                                   dict(plain_tex(), id=2005, tbind=63),
+                                   {'name': 'fp_t2d_ubo', 'kind': abi.KIND_TEX_UBO, 'desc': spv.VK_COMBINED, 'count': 1, 'reg': 0,
+                                    'flags': 0, 'dim': {'dim': 1}, 'id': 2006, 'tbind': 64}]
+        out, n, stats, specs = self.run_pool(binds)
+        self.assertEqual((n, sorted(specs)), (1, [2006]), 'both blocks already read: the TEX_UBO moves, as before')
+        self.assertEqual((stats['tex'], stats['tex_ubo']), (1, 1))
 
 
 if __name__ == '__main__':

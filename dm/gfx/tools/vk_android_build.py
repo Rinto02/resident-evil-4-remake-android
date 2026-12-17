@@ -294,6 +294,11 @@ def check_library(path, validator, nj):
 # bank numbers, stages, opcodes, offsets and formats are kept. The binding counts are of the shaders translated here and built (a failed
 # shader has no reflection, a reused one keeps its older library's), so they are a floor, not the library's whole truth
 DIAG = '[re4-diag-v2]'
+# [re4-c1-storage-v1] A storage buffer whose address is the u64 pair in the shader's own c[1] constant segment at byte off (the translator's
+# cb_slot 1; storage_slots below): recorded as SBUF_UBO reg -2, reusing the kind and the signed reg (-1 is no slot) so no ABI header moves.
+# The host reads the pair bounded by the entry's c1 length (vka_bind.c VKA_C1_SBUF_UBO_REG, the same -2). The CI19 census: all 620 no-slot
+# SBUF bindings were cb_slot=1 at words 0/2/4 (ps 472, cs 148)
+C1_SBUF_UBO_REG = -2
 
 
 def diag_error_group(err):
@@ -388,10 +393,24 @@ def diag_census_lines(results, stage_of, facts, bf_rw=1, bf_atomic=2, bf_noslot=
 
     desc_names = {spv.VK_SAMPLER: 'sampler', spv.VK_COMBINED: 'combined', spv.VK_SAMPLED_IMAGE: 'sampled', spv.VK_STORAGE_IMAGE: 'storage-image',
                   spv.VK_UNIFORM_TEXEL: 'uniform-texel', spv.VK_STORAGE_TEXEL: 'storage-texel', spv.VK_UNIFORM_BUFFER: 'uniform-buffer', spv.VK_STORAGE_BUFFER: 'storage-buffer'}
-    storage, gmem, handles, pools, undecoded, atomic_ok, noslot_sbuf = {}, {}, {}, {}, {}, {}, {}
+    storage, gmem, handles, pools, undecoded, atomic_ok, noslot_sbuf, c1_sbuf = {}, {}, {}, {}, {}, {}, {}, {}
     for i, x in enumerate(okr):
+        c1 = None   # the shader's c1 bytes, parsed only when a c1 storage binding asks (below)
         for b in x.get('bindings') or ():
             s, kind, flags = x['stage'], b.get('kind'), b.get('flags') or 0
+            if kind == abi.KIND_SBUF_UBO and b.get('reg') == C1_SBUF_UBO_REG:
+                # [re4-c1-storage-v1] the address is the u64 pair at this c1 word (storage_slots): aggregate its shape only, never
+                # the value (it is the game's own constant): zero, one half alone, both halves (a pair), or past the segment
+                if c1 is None:
+                    try: c1 = bytes.fromhex(x.get('c1') or '')
+                    except ValueError: c1 = b''
+                off = b.get('off') or 0
+                if not c1: cls = 'no-c1'
+                elif off + 8 > len(c1): cls = 'past-c1'
+                else:
+                    lo = int.from_bytes(c1[off:off + 4], 'little'); hi = int.from_bytes(c1[off + 4:off + 8], 'little')
+                    cls = 'zero' if not lo and not hi else 'lo-only' if not hi else 'hi-only' if not lo else 'pair'
+                add(c1_sbuf, f"{s} c1 word {off // 4} rw={bool(flags & bf_rw)} class={cls}", i)
             if kind == abi.KIND_SBUF and (b.get('reg') is None or flags & bf_noslot):
                 # [re4-storage-v1] why the slot decode failed, in aggregate: the translator's cb_slot / cb_offset (storage_slots
                 # keeps them on the record for this census; stripped from index.json, never in the library), the s<index> the
@@ -427,6 +446,7 @@ def diag_census_lines(results, stage_of, facts, bf_rw=1, bf_atomic=2, bf_noslot=
             if slots >> 16 and (slots >> 16) - 1 >= abi.PUSH_BANK:
                 add(handles, f"{common} separate-sampler bank=c[{(slots >> 16) - 1}] block={o1 // abi.PUSH_SIZE}", i)
     counted(storage, f'c[{abi.PUSH_BANK}]/out-of-range storage')
+    counted(c1_sbuf, 'c1 storage (SBUF_UBO reg -2) by c1 word class')
     counted(noslot_sbuf, 'no-slot SBUF by translator cb_slot/cb_offset')
     counted(handles, f'c[{abi.PUSH_BANK}]/stage-bank handles')
     counted(pools, 'pool handles')
@@ -661,29 +681,61 @@ def ubo_tex_spec(name):
             'samp': (2 - 3, sampler_offset)}   # the rewrite names a block for bank = slot + 3
 
 
+def plain_tex_pool_spec(e):
+    """[re4-tex-pool-v1] A plain texture slot's (KIND_TEX) ubo_handle_tables spec, or None: its handle word is in the driver's c2 table
+    (slot -1, the block <prefix>_c2), a combined slot reg < 32 at C2_TEX + 8 reg or a separate texture reg >= SEPTEX_SLOT0 at
+    C2_SEPTEX + 8 (reg - SEPTEX_SLOT0); slots 32..127 share their word with an image slot and are left. Only a single 2D float texture,
+    not arrayed, multisampled or depth (the pool view the replay keeps for an ID is of that shape; other shapes keep their descriptor),
+    and no fetch1d (its rows are a buffer texture's) or raw sampler (handle type 2). The sampler half: SAMP_TEX is the same combined
+    word's high bits (samp None), SAMP_ID a constant ID, SAMP a separate sampler's c2 word ORed in; a sampled image has none"""
+    d, reg = e.get('dim'), e.get('reg')
+    if e.get('kind') != abi.KIND_TEX or (e.get('count') or 1) > 1 or e.get('desc') not in (spv.VK_COMBINED, spv.VK_SAMPLED_IMAGE): return None
+    if not d or d.get('dim') != 1 or d.get('array') or d.get('ms') or d.get('depth') or d.get('type'): return None
+    if (e.get('flags') or 0) & (VK['BF_FETCH1D'] | VK['BF_SAMP_RAW'] | VK['BF_NOSLOT']): return None
+    prefix = (e.get('name') or '').split('_', 1)[0]
+    if not re.fullmatch(r'[a-z]+', prefix) or reg is None: return None
+    if 0 <= reg < 32: off = abi.C2_TEX + abi.C2_ROW * reg
+    elif abi.SEPTEX_SLOT0 <= reg < abi.SEPTEX_SLOT0 + abi.C2_SEP_SLOTS: off = abi.C2_SEPTEX + abi.C2_ROW * (reg - abi.SEPTEX_SLOT0)
+    else: return None
+    if e['desc'] == spv.VK_SAMPLED_IMAGE:
+        return {'prefix': prefix, 'slot': -1, 'off': off, 'samp': None} if not e.get('skind') else None
+    sk, sr = e.get('skind'), e.get('sreg')
+    if sk == abi.KIND_SAMP_TEX and sr == reg and reg < 32: samp = None
+    elif sk == abi.KIND_SAMP_ID and sr is not None and 0 < sr < VK['POOL_SAMP_COUNT']: samp = ('id', sr)
+    elif sk == abi.KIND_SAMP and sr is not None and 0 <= sr < abi.C2_SEP_SLOTS: samp = (-1, abi.C2_SAMP + abi.C2_ROW * sr)
+    else: return None
+    return {'prefix': prefix, 'slot': -1, 'off': off, 'samp': samp}
+
+
 def pool_textures(stage, binds, res, m):
-    """A stage with more set-0 bindings than its range (VK STAGE_BINDINGS, 64: the replay keeps a stage's bindings in 64-bit masks) reads enough of its single uniform-buffer
-    textures (TEX_UBO, one element) through the pools to fit, first those whose uniform blocks the shader already reads (no new binding for the handle word), then those placed
-    last: vk_android_spv.py ubo_handle_tables loads the handle word from the uniform block and indexes
+    """A stage with more set-0 bindings than its range (VK STAGE_BINDINGS, 64: the replay keeps a stage's bindings in 64-bit masks) reads enough of its single textures
+    through the pools to fit: uniform-buffer textures (TEX_UBO, one element) and plain texture slots (KIND_TEX, plain_tex_pool_spec), first those whose handle blocks
+    the shader already reads (no new binding for the handle word; a plain texture's is the c2 driver segment), TEX_UBO before plain at the same cost, then those placed
+    last: vk_android_spv.py ubo_handle_tables loads the handle word from the block and indexes
     the texture and sampler pools with its IDs, as for the 8,192-element arrays. Nintendo Switch 2 Welcome Tour's bezel_pbr pixel shaders bind up to 55 such textures beside 8
     uniform buffers, 2 storage buffers and the driver's, 66 to 69 in all (docs/reference/shaders.md, More set-0 bindings than a stage's range). A shader that fits is left as it is.
     → (the binding records, classified again when textures moved, the number moved, the aggregate counts binding_diagnosis names on a refusal)"""
-    moved, tried, eligible, refused = 0, set(), set(), collections.Counter()
-    stats = lambda: {'candidates': len(eligible), 'tried': len(tried), 'moved': moved, 'refused': refused}
+    moved, tried, eligible, refused = 0, set(), {'tex_ubo': set(), 'tex': set()}, collections.Counter()
+    stats = lambda: {'candidates': len(eligible['tex_ubo']) + len(eligible['tex']), 'tex_ubo': len(eligible['tex_ubo']), 'tex': len(eligible['tex']),
+                     'tried': len(tried), 'moved': moved, 'refused': refused}
+    def spec_of(e):
+        return ubo_tex_spec(e['name']) if e['kind'] == abi.KIND_TEX_UBO else plain_tex_pool_spec(e)
     while True:
         over = sum(1 for e in binds if e['kind'] not in (abi.KIND_TEX_POOL, abi.KIND_SAMP_POOL)) - VK['STAGE_BINDINGS']
         if over <= 0: return binds, moved, stats()
         blocks = {e['reg'] for e in binds if e['kind'] == abi.KIND_CBUF}
-        def new_blocks(e):   # the uniform blocks reading its handle would add (a texture's slot need not be a block the shader reads)
-            sp = ubo_tex_spec(e['name']); s = sp['samp']
+        if any(e['kind'] == abi.KIND_DRVCB and e.get('reg') == 2 for e in binds): blocks.add(-1)   # the c2 segment, slot -1 in a spec
+        def new_blocks(e):   # the blocks reading its handle would add (a texture's slot need not be a block the shader reads)
+            sp = spec_of(e); s = sp['samp']
             return len(({sp['slot']} | ({s[0]} if isinstance(s, tuple) and s[0] != 'id' else set())) - blocks)
-        pool = [e for e in binds if e['kind'] == abi.KIND_TEX_UBO and e['count'] <= 1 and e['desc'] in (spv.VK_COMBINED, spv.VK_SAMPLED_IMAGE)
-                and e['dim'] and e['dim']['dim'] != spv.DIM_BUFFER and e['id'] not in tried and ubo_tex_spec(e['name'])]
-        eligible |= {e['id'] for e in pool}
-        cand = sorted(pool, key=lambda e: (new_blocks(e), -e['tbind']))[:over]   # those whose blocks the shader has first, then those placed last
+        pool = [e for e in binds if e['id'] not in tried and spec_of(e) and (e['kind'] == abi.KIND_TEX or
+                (e['kind'] == abi.KIND_TEX_UBO and e['count'] <= 1 and e['desc'] in (spv.VK_COMBINED, spv.VK_SAMPLED_IMAGE)
+                 and e['dim'] and e['dim']['dim'] != spv.DIM_BUFFER))]
+        for e in pool: eligible['tex_ubo' if e['kind'] == abi.KIND_TEX_UBO else 'tex'].add(e['id'])
+        cand = sorted(pool, key=lambda e: (new_blocks(e), e['kind'] != abi.KIND_TEX_UBO, -e['tbind']))[:over]
         if not cand: return binds, moved, stats()   # (place then refuses the shader)
         tried |= {e['id'] for e in cand}   # (one ubo_handle_tables leaves as it is, used other than by image instructions, is not tried again)
-        moved += spv.ubo_handle_tables(m, {e['id']: ubo_tex_spec(e['name']) for e in cand}, refused)
+        moved += spv.ubo_handle_tables(m, {e['id']: spec_of(e) for e in cand}, refused)
         binds = [classify(stage, r, res, m) for r in m.resources()]
         storage_slots(stage, binds, res)
 
@@ -704,7 +756,7 @@ def binding_diagnosis(binds, stats, limit):
     return (f" [bindings total={len(own)} overage={len(own) - limit} pool={len(binds) - len(own)}"
             f" kind={counts(KIND.get(e['kind'], str(e['kind']).upper()) for e in own)}"
             f" desc={counts(desc.get(e['desc'], e['desc']) for e in own)} count={counts(e['count'] for e in own)} dim={counts(dim(e) for e in own)}"
-            f" tex_ubo candidates={stats['candidates']} tried={stats['tried']} moved={stats['moved']}"
+            f" pool candidates={stats['candidates']} tex_ubo={stats.get('tex_ubo', 0)} tex={stats.get('tex', 0)} tried={stats['tried']} moved={stats['moved']}"
             f" refused={','.join(f'{k}:{n}' for k, n in sorted(stats['refused'].items())) or 'none'}]")
 
 
@@ -771,6 +823,8 @@ def storage_slots(stage, binds, res):
             continue
         if stage == 'cs' and off is not None and abi.C0_CS_UBO <= off < abi.C0_CS_UBO + abi.C0_ROW * abi.C0_CS_UBO_SLOTS and (off - abi.C0_CS_UBO) % abi.C0_ROW == 0:
             e.update(kind=abi.KIND_UBO_PTR, reg=(off - abi.C0_CS_UBO) // abi.C0_ROW)
+        elif b and b['cb_slot'] == 1:   # [re4-c1-storage-v1] the address is the u64 pair in the shader's own c[1] at this byte offset (C1_SBUF_UBO_REG)
+            e.update(kind=abi.KIND_SBUF_UBO, reg=C1_SBUF_UBO_REG, off=b['cb_offset'] * 4)
         elif b and b['cb_slot'] >= 3: e.update(kind=abi.KIND_SBUF_UBO, reg=b['cb_slot'] - 3, off=b['cb_offset'] * 4)
         else: e['reg'] = (off - base) // abi.C0_ROW if off is not None and base is not None and 0 <= off - base < abi.C0_ROW * abi.C0_SSBO_SLOTS and (off - base) % abi.C0_ROW == 0 else None
         if b and b['flags'] & 1: e['flags'] |= VK['BF_RW']
