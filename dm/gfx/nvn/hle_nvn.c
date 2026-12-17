@@ -4212,6 +4212,15 @@ uint64_t nvn_sparse_run(uint64_t a, uint64_t n, uint64_t *physical) {
     pthread_mutex_unlock(&g_vp_mu);
     return run;
 }
+// [re4-storage-v1] Why an address did not bind: in no sparse pool / in a pool but unmapped / mapped run shorter than asked.
+// Host diagnostic only (vka_draw.c storage_unbound_note), counts and ranges only, no game data
+int nvn_sparse_describe(uint64_t a, uint64_t n, uint64_t *pool_base, uint64_t *pool_size, uint64_t *run) {
+    pthread_mutex_lock(&g_vp_mu); struct vpool *v = vpool_at(NULL, a);
+    *pool_base = v ? (uint64_t)(uintptr_t)v->base : 0; *pool_size = v ? v->size : 0; *run = 0;
+    int rc = v ? 1 : 0;
+    if (v) { uint64_t phys; pthread_mutex_unlock(&g_vp_mu); *run = nvn_sparse_run(a, n ? n : 0x1000, &phys); return *run ? 2 : rc; }
+    pthread_mutex_unlock(&g_vp_mu); return rc;
+}
 // Every contiguous mapped run of every sparse virtual pool, by virtual address (the pools are kept sorted by base, offsets
 // ascend within one): [lo, hi) with the physical address behind lo, coalesced where consecutive pages are consecutive in
 // physical memory too. At most max runs are written; *total (when given) counts them all. Raw global memory's pool table

@@ -85,7 +85,7 @@ int vka_walk(const vka_bstate *s, int st, const dmsh_vk_entry *e, const dmsh_vk_
         unsigned cnt = b->count ? b->count : 1;
         for (unsigned k = 0; k < cnt; k++) {
             if (n >= max) return refuse(why, whyn, "more than %d descriptors", max);
-            vka_res r = {.desc = b->desc, .flags = b->flags, .dim = b->dim, .binding = b->binding, .elem = (uint16_t)k, .kind = b->kind};
+            vka_res r = {.desc = b->desc, .flags = b->flags, .dim = b->dim, .binding = b->binding, .elem = (uint16_t)k, .kind = b->kind, .reg = (int16_t)b->reg, .off = b->off};
             int reg = b->reg;
             int noslot = (b->flags & DMSH_VK_BF_NOSLOT) || reg < 0;
             switch (b->kind) {

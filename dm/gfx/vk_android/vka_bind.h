@@ -51,6 +51,7 @@ typedef struct {
     int16_t bank;                      // VKA_R_DRV
     uint8_t kind;                      // DMSH_VK_KIND_* of the binding record
     int32_t tid, sid;
+    int16_t reg; uint16_t off;   // the bind record's slot/offset (host diagnostic only: [re4-storage-v1] names them; no library/chain field)
     uint64_t addr, size;
 } vka_res;
 
