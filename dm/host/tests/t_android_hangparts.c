@@ -14,7 +14,7 @@ int main(void) {
     p.top[0] = p.top[1] = p.top[2] = 1; p.bottom[0] = p.bottom[1] = 1;
     CHECK(vkhp_stuck(&p) == 2, "stuck %d", vkhp_stuck(&p));
     vkhp_describe(&p, b, sizeof b);
-    CHECK(strstr(b, "part 3 of 5 started and did not finish") && strstr(b, "draws 200-299") && strstr(b, "2 parts finished, 2 not started"), "%s", b);
+    CHECK(strstr(b, "part 3 of 5 started and did not finish") && strstr(b, "draws 200-299 of the segment") && strstr(b, "2 parts finished, 2 not started"), "%s", b);
     // part 3's top is written while part 2 still runs (a top may precede the previous bottom): the first unfinished part is the one reported
     memset(&p.top, 0, sizeof p.top); memset(&p.bottom, 0, sizeof p.bottom);
     p.top[0] = p.top[1] = p.top[2] = 1; p.bottom[0] = 1;

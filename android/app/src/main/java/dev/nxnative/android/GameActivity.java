@@ -1032,6 +1032,63 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         if (!isDestroyed() && !isFinishing()) start();
     }
 
+    /**
+     * [re4-census-v1] A generated profile's last Prepare census in the game's log (ShaderCensus): the filtered last shaders.log run, the
+     * played library's no-slot SBUF count and the not-built shaders by key and stage, so one returned log carries what a separate
+     * shaders.log used to be asked for. Candidates are the work folder beside the dump (DumpCheck.workOf) and the remembered job
+     * (Job.remembered, PackCheck's pair), the newest shaders.log of this title winning; the shader map is the job's private generated
+     * tables. It runs on its own thread after the host started and only notes lines: Play never waits for it, and any failure is a line.
+     */
+    private void censusNote(String id, File game, File packDir, File hostLib) {
+        Profile prof = Profile.of(id);
+        if (prof == null || !prof.generated()) return;
+        Native.note(ShaderCensus.MARK + " reading the last Prepare shaders.log census, the played library's no-slot count and the not-built"
+                + " shaders in the background (Play is not blocked; the lines follow in this log)");
+        File filesDir = getFilesDir();
+        Thread t = new Thread(() -> {
+            try {
+                File work = DumpCheck.workOf(game, id);
+                File[] jobFiles = {Job.fileOf(work), Job.remembered(this)};
+                File log = null, map = null;
+                String source = "neither the work folder beside the dump nor the remembered job";
+                for (int i = 0; i < jobFiles.length; i++) {
+                    File jf = jobFiles[i];
+                    Job j = null;
+                    if (jf != null && jf.isFile()) {
+                        try { j = Job.read(jf); } catch (IOException e) { /* not a job of this app's format: its folder still names a log below */ }
+                    }
+                    if (j != null && !id.equals(j.titleId())) continue;   // another game's job: neither its log nor its tables are this game's
+                    File dir = j != null ? j.dir() : i == 0 ? new File(work, "ondevice") : null;
+                    if (dir == null) continue;
+                    File cand = new File(dir, "logs/shaders.log");
+                    if (cand.isFile() && (log == null || cand.lastModified() > log.lastModified())) {
+                        log = cand;
+                        source = i == 0 ? "the work folder beside the dump" : "the remembered job";
+                    }
+                    if (j != null && j.generated() && !j.generatedMainHash().isEmpty()) {
+                        File m = new File(GeneratedProfile.dir(GeneratedProfile.root(filesDir, id, j.version(), j.generatedMainHash()), id),
+                                "shader_map.tsv");
+                        if (m.isFile()) map = m;
+                    }
+                }
+                if (map == null) {   // the newest private generated tables of this title, when no job named them
+                    File[] roots = new File(filesDir, "generated-profiles").listFiles();
+                    if (roots != null) for (File root : roots) {
+                        if (!root.getName().startsWith(id + "-")) continue;
+                        File m = new File(GeneratedProfile.dir(root, id), "shader_map.tsv");
+                        if (m.isFile() && (map == null || m.lastModified() > map.lastModified())) map = m;
+                    }
+                }
+                File lib = hostLib != null ? hostLib : Pack.libraryOf(packDir);
+                for (String l : ShaderCensus.lines(log, source, lib, map)) Native.note(l);
+            } catch (Throwable e) {
+                Native.note(ShaderCensus.MARK + " the census could not be embedded (" + e + "); Play was not blocked");
+            }
+        }, "shader-census");
+        t.setDaemon(true);
+        t.start();
+    }
+
     private void start() {
         String id = getIntent().getStringExtra("title_id"), name = getIntent().getStringExtra("name");
         bootName = name != null && !name.isEmpty() ? name : String.valueOf(id);
@@ -1295,6 +1352,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             if (re4LowNote != null) Native.note(re4LowNote);
             for (String n : advNotes) Native.note(n);
             if (sceneNote != null) Native.note(sceneNote);
+            censusNote(id, game, packDir, hostLib);   // [re4-census-v1] a generated profile's Prepare census in this log (background; Play never waits)
             input = Native.hasInput();
             started = true;
             hostSetup();

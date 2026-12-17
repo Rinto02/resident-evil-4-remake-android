@@ -663,6 +663,11 @@ void vka_pso_trim(void);   // called by the replay thread between submissions
 void vka_rp_end(void);
 int vka_rp_split_ok(const p_set_rt *rt, int has_rt);
 void vka_draw_cb_switch(VkCommandBuffer cb);
+// [re4-hangdraw-v1] The recorded draws/dispatches ring (vka_draw.c, vka_hangdraw.h): exec names the segment at its begin and the part
+// after each cut, and at a hang asks for the stuck part's shaders. Segment and part are segment-local (a cut at a wait restarts both)
+void vka_hangdraw_segment(uint64_t segment, unsigned slot);
+void vka_hangdraw_part(uint32_t part);
+void vka_hangdraw_dump(unsigned slot, uint64_t segment, uint32_t part, uint64_t frame, uint64_t fence, uint32_t part_draws);
 void vka_compute_push_invalidate(void);
 void vka_dyn_invalidate(void);                       // the draws' dynamic state is set again in full at the next draw (another pipeline was bound)
 int vka_pass_keep(void);                             // DM_VK_PASS_KEEP=0: a SET_RT ends the pass, as before

@@ -130,6 +130,7 @@ run: $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_touch $(B)/t_gesture 
 	$(B)/t_android_pwbusy
 	$(B)/t_android_tf
 	$(B)/t_android_hangparts
+	$(B)/t_android_hangdraw
 	$(B)/t_android_crumbs
 	$(B)/t_android_auto
 	$(B)/t_nvn_dpool

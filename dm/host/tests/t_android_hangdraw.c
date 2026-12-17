@@ -1,0 +1,52 @@
+// The stuck part's shaders ([re4-hangdraw-v1], dm/gfx/vk_android/vka_hangdraw.h): the ring keeps each recorded draw/dispatch with its
+// segment and segment-local part, collect returns one part's entries oldest first, a wrapped ring leaves the old part out, and the hang
+// record's counts accumulate across a submission's segment cuts.
+#include <stdio.h>
+#include <string.h>
+#include <stddef.h>
+#include "../../gfx/vk_android/vka_hangdraw.h"
+
+static int fails;
+#define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
+
+int main(void) {
+    static vkhd_ring r;
+    vkhd_ent out[8];
+    char b[320];
+    // segment 7 part 1: two draws; part 2: a draw and a dispatch; segment 8 part 1: another draw (part numbering is segment-local)
+    vkhd_push(&r, 7, 1, 1, VKHD_DRAW, 0, 0xaa, 0xbb, 0, 0, 0, 0, 100, 1);
+    vkhd_push(&r, 7, 1, 1, VKHD_DRAW, 1, 0xaa, 0xcc, 0, 0, 0, 0, 0, 2);
+    vkhd_push(&r, 7, 1, 2, VKHD_DRAW, 0, 0, 0xdd, 0, 0xee, 0xff, 0, 64, 1);
+    vkhd_push(&r, 7, 1, 2, VKHD_DISPATCH, 0, 0, 0, 0, 0, 0, 0x99, 512, 1);
+    vkhd_push(&r, 8, 2, 1, VKHD_DRAW, 0, 0xaa, 0xbb, 0, 0, 0, 0, 3, 1);
+    CHECK(vkhd_collect(&r, 7, 1, out, 8) == 2 && out[0].fs == 0xbb && out[1].fs == 0xcc && out[1].ind,
+          "segment 7 part 1 in order");
+    CHECK(vkhd_collect(&r, 7, 2, out, 8) == 2 && out[0].mesh == 0xff && out[1].kind == VKHD_DISPATCH && out[1].cs == 0x99,
+          "segment 7 part 2 holds the mesh draw and the dispatch");
+    CHECK(vkhd_collect(&r, 8, 1, out, 8) == 1 && out[0].slot == 2, "segment 8 part 1 is its own part, not segment 7's");
+    CHECK(vkhd_collect(&r, 7, 3, out, 8) == 0, "a part with nothing recorded collects nothing");
+    // distinct keys among a part's entries (the dump's summary), zero stages not counted
+    vkhd_collect(&r, 7, 1, out, 8);
+    CHECK(vkhd_distinct(out, 2, offsetof(vkhd_ent, vs)) == 1 && vkhd_distinct(out, 2, offsetof(vkhd_ent, fs)) == 2
+          && vkhd_distinct(out, 2, offsetof(vkhd_ent, cs)) == 0, "distinct vs/fs/cs");
+    vkhd_describe(&out[1], b, sizeof b);
+    CHECK(strstr(b, "draw indirect") && strstr(b, "vs=00000000000000aa") && strstr(b, "fs=00000000000000cc")
+          && strstr(b, "count=0 inst=2") && !strstr(b, "cs="), "%s", b);
+    // a cap below the match count still reports the whole match count
+    CHECK(vkhd_collect(&r, 7, 1, out, 1) == 2 && out[0].fs == 0xbb, "capped collect counts all matches");
+    // the ring wraps: after VKHD_N more pushes the old segment is gone, the new one collects whole
+    for (uint32_t i = 0; i < VKHD_N; i++) vkhd_push(&r, 9, 0, 1, VKHD_DRAW, 0, i + 1, 0, 0, 0, 0, 0, 1, 1);
+    CHECK(vkhd_collect(&r, 7, 1, out, 8) == 0, "a wrapped ring leaves the old part out");
+    CHECK(vkhd_collect(&r, 9, 1, out, 8) == VKHD_N && out[0].vs == 1 && out[7].vs == 8, "the newest segment collects oldest first");
+    // the hang record accumulates across cuts: two segments of one submission sum, a diff is against the segment's begin
+    vkhd_sub begin = {10, 1, 2, 0, 3, 0, 0, 1, 4, 100, 5, 4, 1, 0};
+    vkhd_sub now = {25, 3, 2, 1, 9, 2, 1, 1, 4, 160, 12, 9, 2, 1};
+    vkhd_sub seg = vkhd_sub_diff(&now, &begin);
+    CHECK(seg.real_draws == 15 && seg.ub == 6 && seg.pso_ns == 60 && seg.disp_attempts == 7 && seg.disp_elided == 1,
+          "one segment's diff");
+    vkhd_sub acc = seg;
+    vkhd_sub_add(&acc, &seg);
+    CHECK(acc.real_draws == 30 && acc.disp_direct == 10 && acc.bcopy == 0, "two segments accumulated, not overwritten");
+    if (!fails) printf("t_android_hangdraw: ok\n");
+    return fails != 0;
+}

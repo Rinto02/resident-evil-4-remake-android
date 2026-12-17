@@ -23,6 +23,7 @@
 #include "vka_psogate.h"
 #include "vka_vdef.h"
 #include "vka_dsplanes.h"
+#include "vka_hangdraw.h"
 #include <math.h>
 #include <stdio.h>
 #include <stddef.h>
@@ -60,6 +61,36 @@ static _Atomic uint64_t g_sc_skip_ord, g_sc_skip_ind, g_sc_skip_mdi, g_sc_mesh, 
 static _Atomic uint64_t g_sc_storage_null, g_sc_storage_addr, g_sc_storage_other, g_sc_storage_sparse_null;   // [re4-storage-v1] the unbound split by reason (stage_writes): nothing bound there / an address not in placed guest RAM / the rest
 static _Atomic uint32_t g_sc_skip_mdi_max;
 static _Atomic uint64_t g_sc_mdi_gpu, g_sc_mdi_cpu, g_sc_mdi_fb_unres, g_sc_mdi_fb_split, g_sc_mdi_fb_count, g_sc_mdi_fb_align;
+
+// [re4-hangdraw-v1] Every recorded draw and dispatch, with its segment, part and shader keys (vka_hangdraw.h), so a GPU hang names
+// the stuck part's shaders and not only its segment-local draw range. exec sets the segment at a segment's begin and the part after
+// each cut (chunk); the push is one ring write a recorded draw, the dump runs once at a hang
+static vkhd_ring g_hd;
+static uint64_t g_hd_segment;
+static uint32_t g_hd_part = 1;
+void vka_hangdraw_segment(uint64_t segment, unsigned slot) { (void)slot; g_hd_segment = segment; g_hd_part = 1; }
+void vka_hangdraw_part(uint32_t part) { g_hd_part = part; }
+void vka_hangdraw_dump(unsigned slot, uint64_t segment, uint32_t part, uint64_t frame, uint64_t fence, uint32_t part_draws) {
+    enum { HD_MAX = 128 };
+    static vkhd_ent out[HD_MAX];
+    uint32_t found = vkhd_collect(&g_hd, segment, part, out, HD_MAX);
+    uint32_t shown = found < HD_MAX ? found : HD_MAX;
+    VRED("[re4-hangdraw-v1] slot %u segment %llu part %u (frame %llu, fence %llu): %u recorded draws/dispatches in the ring for this part"
+         " (the part held %u draw records; skipped draws and a wrapped ring leave fewer), distinct vs=%u fs=%u gs=%u task=%u mesh=%u cs=%u"
+         " among the %u shown%s",
+         slot, (unsigned long long)segment, part, (unsigned long long)frame, (unsigned long long)fence, found, part_draws,
+         vkhd_distinct(out, shown, offsetof(vkhd_ent, vs)), vkhd_distinct(out, shown, offsetof(vkhd_ent, fs)),
+         vkhd_distinct(out, shown, offsetof(vkhd_ent, gs)), vkhd_distinct(out, shown, offsetof(vkhd_ent, task)),
+         vkhd_distinct(out, shown, offsetof(vkhd_ent, mesh)), vkhd_distinct(out, shown, offsetof(vkhd_ent, cs)), shown,
+         found > shown ? " (the rest not named: set DM_VK_CHUNK=65 and DM_VK_CHUNK_PASS=65 for a short part)" : "");
+    for (uint32_t i = 0; i < shown; i++) {
+        char b[320];
+        vkhd_describe(&out[i], b, sizeof b);
+        VRED("[re4-hangdraw-v1] segment %llu part %u %u/%u: %s", (unsigned long long)segment, part, i + 1, found, b);
+    }
+    if (!found) VRED("[re4-hangdraw-v1] no ring entries for segment %llu part %u: the ring wrapped past it, or its draws were all skipped",
+                     (unsigned long long)segment, part);
+}
 static _Atomic uint64_t g_sc_mdi_resolved, g_sc_mdi_dropped, g_sc_mdi_cpu_zero, g_sc_mdi_cpu_unread, g_sc_mdi_inelig, g_sc_mdi_inelig_dropped;
 #define SC_INC(c) atomic_fetch_add_explicit(&(c), 1, memory_order_relaxed)
 // The cause of a draw or dispatch skipped for its shaders (resolve's bad): a shader the pack's library does not have (VKA_BAD_MISSING) is the pack's, not the driver's
@@ -3400,6 +3431,9 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     }
     #undef PSQ
     g_draws++; if (mesh || memu_e) SC_INC(g_sc_mesh);
+    vkhd_push(&g_hd, g_hd_segment, g_slot, g_hd_part, VKHD_DRAW, ind != 0, sh[0] ? sh[0]->key : 0, sh[1] ? sh[1]->key : 0,
+              sh[2] ? sh[2]->key : 0, sh[6] ? sh[6]->key : 0, sh[7] ? sh[7]->key : 0, 0,
+              (uint32_t)(dw ? dw->count : di->count), inst);   // [re4-hangdraw-v1]
     if (icand && !istart && !RUN.open) { if (inst_snap(&g_ia, p, i_ib, i_io, i_it, di, d)) g_ia.mark = vka_enc_total(); } else g_ia.valid = 0;   // a run may start from this draw
     PT(8);
     if (vka_nan_on() >= 2 && vka_nan_split(R.cim, R.nci)) vka_rp_end();   // DM_VK_NANSCAN=2: a scan inside the game's pass
@@ -4100,6 +4134,11 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
         for (int i = 0; i < g_wk.n[5] && m < 32; i++) if (g_wk.r[5][i].what == VKA_R_IMG && g_wk.r[5][i].tid) ims[m++] = vka_tex_id_img(g_wk.r[5][i].tid, g_cb);
         vka_nan_dispatch(g_cb, sh[5]->key, ims, m);
     }
+    vkhd_push(&g_hd, g_hd_segment, g_slot, g_hd_part, VKHD_DISPATCH, dp->ind != 0, 0, 0, 0, 0, 0, sh[5]->key,
+              dp->ind || dp->x <= 0 || dp->y <= 0 || dp->z <= 0 ? 0
+                  : (uint32_t)((uint64_t)dp->x * (uint64_t)dp->y * (uint64_t)dp->z > 0xffffffffull ? 0xffffffffull
+                                                                                                   : (uint64_t)dp->x * (uint64_t)dp->y * (uint64_t)dp->z),
+              1);   // [re4-hangdraw-v1]
     g_dispatches++;
 }
 void vka_dispatch_stats(vka_dispatch_counts *out) { *out = g_disp; }

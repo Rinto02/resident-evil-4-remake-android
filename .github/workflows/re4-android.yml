@@ -35,6 +35,11 @@ jobs:
           python3 dm/gfx/tests/test_vk_per_vertex.py -v
           python3 dm/gfx/tools/test_shader_diag_census.py -v
           python3 dm/tools/tests/test_android_shader_delta.py Repair -v
+          python3 dm/tools/tests/test_android_shader_census.py -v
+          clang -O1 -g -Wall -Werror -Wno-unused-function -o "$RUNNER_TEMP/t_hangdraw" dm/host/tests/t_android_hangdraw.c
+          "$RUNNER_TEMP/t_hangdraw"
+          clang -O1 -g -Wall -Werror -Wno-unused-function -o "$RUNNER_TEMP/t_hangparts" dm/host/tests/t_android_hangparts.c
+          "$RUNNER_TEMP/t_hangparts"
           spirv-val --version
           clang -O1 -g -Wall -Werror -Wno-unused-function -I dm/host -o "$RUNNER_TEMP/t_spv" dm/host/tests/t_android_spvpatch.c dm/gfx/vk_android/vka_spvpatch.c
           "$RUNNER_TEMP/t_spv"

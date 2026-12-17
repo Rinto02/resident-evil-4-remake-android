@@ -6,6 +6,7 @@
 #if defined(__ANDROID__)
 #include "vka.h"
 #include "vka_hangparts.h"
+#include "vka_hangdraw.h"   // [re4-hangdraw-v1] the stuck part's shaders, and the hang record's accumulated counts
 #include "../nvn/nvn_mtl.h"
 #include "../nvn/nvn_timestamp.h"
 #include "vka_present_rot.h"
@@ -666,6 +667,8 @@ void vka_exec_hang_parts(void) {
         }
         char b[220]; vkhp_describe(&in, b, sizeof b);
         VRED("GPU hang: slot %u (frame %llu, fence %llu): %s", k, (unsigned long long)g_slot_frame[k], (unsigned long long)g_slot[k].fence, b);
+        int stuck = vkhp_stuck(&in);
+        if (stuck >= 0) vka_hangdraw_dump(k, g_slot_seq[k], (uint32_t)stuck + 1, g_slot_frame[k], g_slot[k].fence, in.draws[stuck]);   // [re4-hangdraw-v1] its shaders
     }
 }
 // What each recent submission held, by fence, for the [RED] lines of a GPU hang (vka_dev.c hang_declare): every submission from the first one not done (fence) on, with
@@ -676,33 +679,38 @@ enum { NHREC = 2 * VKA_NSLOT };   // (every submission in flight, plus room for 
 // Vulkan command was recorded for, and every draw and dispatch the draw path skipped); disp is each dispatch's outcome (vka.h); pso_ns is the frame path's pipeline
 // creation inside the submission (mtl_create_ns: a submission that compiled for a second is not one the GPU ran for a second). No GPU readback: counters the replay
 // already keeps, plus the record counts in exec
-typedef struct { uint64_t real_draws, real_skipped, bcopy, bfill, ub, tcopy, reports, gbar, pushrec, pso_ns; vka_dispatch_counts disp; } sub_counts;
+typedef vkhd_sub sub_counts;   // vka_hangdraw.h: accumulated across a submission's segments (below)
 static sub_counts sub_counts_now(void) {
-    sub_counts c = {0, 0, g_n_bcopy, g_n_bfill, g_n_ub, g_n_tcopy, g_n_reports, g_n_gbar, g_n_pushrec, 0, {0, 0, 0, 0}};
+    sub_counts c = {0, 0, g_n_bcopy, g_n_bfill, g_n_ub, g_n_tcopy, g_n_reports, g_n_gbar, g_n_pushrec, 0, 0, 0, 0, 0};
     void mtl_create_ns(uint64_t *lib_ns, uint64_t *pso_ns);
-    vka_draw_stats(&c.real_draws, &c.real_skipped, NULL, NULL); vka_dispatch_stats(&c.disp); mtl_create_ns(NULL, &c.pso_ns);
+    vka_dispatch_counts dp;
+    vka_draw_stats(&c.real_draws, &c.real_skipped, NULL, NULL); vka_dispatch_stats(&dp); mtl_create_ns(NULL, &c.pso_ns);
+    c.disp_attempts = dp.attempts; c.disp_direct = dp.direct; c.disp_indirect = dp.indirect; c.disp_elided = dp.elided;
     return c;
 }
-static struct { uint64_t fence, frame, job_frame, queue, draws, ops, tex_skipped, t_ns, sub_ns; sub_counts c; } g_hrec[NHREC];
+// segments: how many segment commits (cuts at a GPU wait, one fence) the record accumulated; part and draw labels elsewhere are
+// segment-local, these totals are the whole submission's
+static struct { uint64_t fence, frame, job_frame, queue, draws, ops, tex_skipped, t_ns, sub_ns; uint32_t segments; sub_counts c; } g_hrec[NHREC];
 static uint64_t g_sub_draws0, g_sub_ops0, g_sub_skip0, g_sub_t0; static sub_counts g_sub_c0;
 void vka_exec_hang_report(uint64_t fence) {
     uint64_t t = now_ns();
     for (uint64_t f = fence; f < fence + NHREC; f++) {
         int i = (int)(f % NHREC); if (g_hrec[i].fence != f) continue;
         // sub_ns 0: its commit had not returned from the submit yet (the submit that failed is this one's), so nothing of it after its last part split went to the queue.
-        // (Printed as "-1.00 s before" until 2026-11-10.) A submission cut at a GPU wait is entered at each of its commits: these are its latest
+        // (Printed as "-1.00 s before" until 2026-11-10.) A submission cut at a GPU wait commits once per segment under one fence: the
+        // record accumulated every segment's counts (sub_commit), and sub_ns is its latest commit
         char when[96];
         if (g_hrec[i].sub_ns) snprintf(when, sizeof when, "its latest commit handed to the queue %.2f s before", (t - g_hrec[i].sub_ns) / 1e9);
         else snprintf(when, sizeof when, "its latest commit is the submit that failed (not handed to the queue)");
         const sub_counts *c = &g_hrec[i].c;
-        uint64_t dran = c->disp.direct + c->disp.indirect, dskip = c->disp.attempts > dran + c->disp.elided ? c->disp.attempts - dran - c->disp.elided : 0;
-        VRED("GPU hang: submission %llu (frame %llu, job frame %llu, queue serial %llu): %llu draw records (%llu drawn, %llu draws / dispatches skipped, %llu DrawTexture), %llu clears / copies, recorded in %.2f ms (pipeline creation %.2f ms of it), %s",
+        uint64_t dran = c->disp_direct + c->disp_indirect, dskip = c->disp_attempts > dran + c->disp_elided ? c->disp_attempts - dran - c->disp_elided : 0;
+        VRED("GPU hang: submission %llu (frame %llu, job frame %llu, queue serial %llu, %u segment%s, counts accumulated across cuts): %llu draw records (%llu drawn, %llu draws / dispatches skipped, %llu DrawTexture), %llu clears / copies, recorded in %.2f ms (pipeline creation %.2f ms of it), %s",
              (unsigned long long)g_hrec[i].fence, (unsigned long long)g_hrec[i].frame, (unsigned long long)g_hrec[i].job_frame, (unsigned long long)g_hrec[i].queue,
-             (unsigned long long)g_hrec[i].draws, (unsigned long long)c->real_draws, (unsigned long long)c->real_skipped, (unsigned long long)g_hrec[i].tex_skipped,
+             g_hrec[i].segments, g_hrec[i].segments == 1 ? "" : "s", (unsigned long long)g_hrec[i].draws, (unsigned long long)c->real_draws, (unsigned long long)c->real_skipped, (unsigned long long)g_hrec[i].tex_skipped,
              (unsigned long long)g_hrec[i].ops, g_hrec[i].t_ns / 1e6, c->pso_ns / 1e6, when);
         VRED("GPU hang: submission %llu work: dispatches %llu attempted, %llu ran (%llu direct, %llu indirect), %llu elided / replaced, %llu skipped; buffer copies %llu, fills %llu, inline updates %llu, texture copies %llu, game barriers %llu, counter reports %llu, push records %llu",
-             (unsigned long long)g_hrec[i].fence, (unsigned long long)c->disp.attempts, (unsigned long long)dran, (unsigned long long)c->disp.direct,
-             (unsigned long long)c->disp.indirect, (unsigned long long)c->disp.elided, (unsigned long long)dskip, (unsigned long long)c->bcopy,
+             (unsigned long long)g_hrec[i].fence, (unsigned long long)c->disp_attempts, (unsigned long long)dran, (unsigned long long)c->disp_direct,
+             (unsigned long long)c->disp_indirect, (unsigned long long)c->disp_elided, (unsigned long long)dskip, (unsigned long long)c->bcopy,
              (unsigned long long)c->bfill, (unsigned long long)c->ub, (unsigned long long)c->tcopy, (unsigned long long)c->gbar,
              (unsigned long long)c->reports, (unsigned long long)c->pushrec); }
     unsigned k = g_slot_k;
@@ -882,6 +890,7 @@ void vka_rp_sub_begin(void) {
     if (!cont) { uint64_t tp0 = now_ns(); vka_tex_prepare(g_cb, g_cur_fence ? g_cur_fence : vka_fence_last() + 1); g_t_prep += now_ns() - tp0;
                  vka_barrier(g_cb); }   // the re-uploads of CPU-written textures before the submission's draws read them
     vka_draw_sub_begin(g_cb, k);
+    vka_hangdraw_segment(g_n_sub, k);   // [re4-hangdraw-v1] this segment's identity for the ring (g_slot_seq[k] names it at a hang)
     { void vka_pso_pause(int on); vka_pso_pause(0); }   // the game submits: resumed (mtl_drain paused the pipeline threads)
     g_chunk_draws = VKA_ENV("DM_VK_CHUNK", 600);   // live: from the next submission
     g_nx = 0; g_chunk_d0 = g_stat_draws;
@@ -1036,6 +1045,7 @@ static void chunk(void) {
     vka_qtrace(QT_PART, S.serial, g_cur_fence, 0, part, 0, 0, 0, NULL);
     g_cb = next; vka_gbar_cb(g_cb);
     vka_draw_cb_switch(g_cb); vka_gp_part(g_cb);
+    vka_hangdraw_part((uint32_t)g_nx + 1);   // [re4-hangdraw-v1] the part now being recorded (segment-local)
     vka_crumb(g_cb, CR_PART_BEGIN, 0);
     g_chunk_d0 = g_stat_draws; g_n_chunks++;
 }
@@ -1168,12 +1178,16 @@ static uint64_t sub_commit(uint64_t reserved, int has_sig, uint64_t signal) {
     vka_gp_commit(g_cb, fence);
     VkResult r = vk.vkEndCommandBuffer(g_cb);
     g_rec_ns += now_ns() - g_sub_t0;
-    { sub_counts c = sub_counts_now(), d = {c.real_draws - g_sub_c0.real_draws, c.real_skipped - g_sub_c0.real_skipped, c.bcopy - g_sub_c0.bcopy, c.bfill - g_sub_c0.bfill,
-                                             c.ub - g_sub_c0.ub, c.tcopy - g_sub_c0.tcopy, c.reports - g_sub_c0.reports, c.gbar - g_sub_c0.gbar,
-                                             c.pushrec - g_sub_c0.pushrec, c.pso_ns - g_sub_c0.pso_ns,
-                                             {c.disp.attempts - g_sub_c0.disp.attempts, c.disp.direct - g_sub_c0.disp.direct, c.disp.indirect - g_sub_c0.disp.indirect, c.disp.elided - g_sub_c0.disp.elided}};
-      g_hrec[fence % NHREC] = (typeof(g_hrec[0])){fence, g_frame, g_job_frame_set ? g_job_frame : g_frame, S.serial, g_stat_draws - g_sub_draws0, g_stat_ops - g_sub_ops0,
-                                                  g_stat_skipped - g_sub_skip0, now_ns() - g_sub_t0, 0, d}; }
+    { sub_counts c = sub_counts_now(), d = vkhd_sub_diff(&c, &g_sub_c0);
+      // A submission cut at a GPU wait commits once per segment under the same fence: accumulate, so the hang record holds the whole
+      // submission, not only its last segment (the first segment's frame and queue stand)
+      if (g_hrec[fence % NHREC].fence == fence && g_hrec[fence % NHREC].segments) {
+          typeof(g_hrec[0]) *h = &g_hrec[fence % NHREC];
+          h->draws += g_stat_draws - g_sub_draws0; h->ops += g_stat_ops - g_sub_ops0;
+          h->tex_skipped += g_stat_skipped - g_sub_skip0; h->t_ns += now_ns() - g_sub_t0;
+          h->segments++; vkhd_sub_add(&h->c, &d);
+      } else g_hrec[fence % NHREC] = (typeof(g_hrec[0])){fence, g_frame, g_job_frame_set ? g_job_frame : g_frame, S.serial, g_stat_draws - g_sub_draws0,
+                                                  g_stat_ops - g_sub_ops0, g_stat_skipped - g_sub_skip0, now_ns() - g_sub_t0, 0, 1, d}; }
     vka_tex_gw_commit(fence);
     vka_floor_commit(tail);
     tc0 = now_ns();
