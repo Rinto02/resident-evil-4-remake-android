@@ -63,7 +63,7 @@ static int qrun(qjob *j, int n, int ordered, int fair, int *n_oldest) {
         if (ordered && !vkpg_take_oldest((uint64_t)(t - j[head].arrive), (uint64_t)fair, credit)) { pick = best; old = pick == head; }
         t += j[pick].cost; j[pick].done = t; left--;
         if (old) { credit -= j[pick].cost; (*n_oldest)++; } else credit += j[pick].cost;
-        if (credit > fair) credit = fair;
+        credit = (long)vkpg_credit_clamp(credit, (uint64_t)fair);
     }
     return t;
 }
@@ -82,6 +82,11 @@ int main(void) {
     CHECK(vkpg_cap_default(1) == 1 && vkpg_cap_default(0) == VKPG_CAP, "one compile at a time on Turnip, the cap elsewhere");
     CHECK(vkpg_slots(6430, 10616, 65530, vkpg_cap_default(1)) == 1, "Turnip with memory and maps to spare: still one");
     CHECK(!vkpg_take_oldest(1999, 2000, 0) && vkpg_take_oldest(2000, 2000, 0) && !vkpg_take_oldest(5000, 2000, -1), "the oldest's turn: waited long enough and the cheap ones had their time");
+    // The credit within one fair interval either way (vkpg_credit_clamp): a 75.8 s oldest compile leaves one interval of debt, not 73 s
+    CHECK(vkpg_credit_clamp(-75819000000ll + 2000000000ll, 2000000000ull) == -2000000000ll, "one compile of 75.8 s: the credit floored at one fair interval");
+    CHECK(vkpg_credit_clamp(9000000000ll, 2000000000ull) == 2000000000ll && vkpg_credit_clamp(-5, 2000000000ull) == -5 && vkpg_credit_clamp(5, 2000000000ull) == 5,
+          "capped above as before, and a credit inside the interval kept");
+    CHECK(vkpg_credit_clamp(-9000000000ll, (uint64_t)INT64_MAX) == -9000000000ll, "the oldest never takes a turn (fair INT64_MAX): no clamp inside it");
 
     // Ocarina of Time's Castle Town market on Turnip, cold (run2-tu, 2026-11-11), in ticks of 10 ms: 552 pipelines queued within a few seconds, 58 of their libraries slow
     // (pixel shaders of 99-130 KB, ~1.9 s each: 120 of the 125 s of library time), the ~210 others ~5 s in all; one compile at a time. In arrival order a slow one came
@@ -105,6 +110,19 @@ int main(void) {
         CHECK(Q[0].done > 0 && Q[0].done <= 200 + 190 + 1, "the slow one made after its fair wait (tick %d)", Q[0].done);
         int late = 0; for (int i = 1; i < NQ; i++) if (Q[i].done - Q[i].arrive > 190 + 200 + 2) late++;
         CHECK(!late, "no cheap one waited more than one slow compile and the fair time (%d did)", late);
+    }
+
+    // One oldest compile of 75,819 ticks (Resident Evil 4 on Turnip, a fragment shader of 75.8 s) does not starve the next oldest:
+    // the debt is one fair interval, so 2,000 ticks of cheap picks repay it and the waiting job takes its turn, cheap jobs still
+    // queued. Capped only above, it waited for about 73,000 ticks of cheap picks first
+    {
+        enum { NQ = 5002 }; static qjob Q[NQ]; int no;
+        Q[0] = (qjob){0, 75819, 0}; Q[1] = (qjob){1, 5000, 0};
+        for (int i = 2; i < NQ; i++) Q[i] = (qjob){75819, 1, 0};
+        qrun(Q, NQ, 1, 2000, &no);
+        CHECK(Q[1].done == 75819 + 2000 + 5000, "the next oldest made one fair interval after the 75.8 s compile, not after its whole debt (tick %d)", Q[1].done);
+        int undone = 0; for (int i = 0; i < NQ; i++) undone += Q[i].done < 0;
+        CHECK(!undone, "and every cheap job still made (%d not)", undone);
     }
 
     // Slots by memory and maps

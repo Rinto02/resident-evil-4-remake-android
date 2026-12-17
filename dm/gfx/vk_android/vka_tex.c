@@ -1060,13 +1060,50 @@ void vka_tex_gw_opaque(uint64_t dst, uint64_t n) { gw_add(GW_OPAQUE, dst, n, 0, 
 // log of its own, read once its submission is done; its pools (or, in an older ABI's page-hash log, its pages) become writes of unknown bytes, done (the images over them are
 // uploaded again). The log's format is the playing library's (vka_gml.h, vka_shader_lib_differs): each buffer holds either, each log is bound at its format's size
 enum { GML_N = 1024 };   // 256 until Resident Evil 4's Story (2026-12-17): more than 256 logs were in flight and later stores were not followed into textures. Each log is at most VKA_GML_MAX_BYTES (4,100), so the pool is about 4 MiB of static spans; an overflow still logs RED once and counts g_gml_none
-static struct { vka_span s; uint64_t fence; int used; unsigned differs; } g_gml[GML_N]; static int g_gml_init; static uint64_t g_gml_pages, g_gml_full, g_gml_none;
+// A bitmap log's bits are indices into the pool table the draw bound (vka_draw.c gmem_map), so each log keeps that table's ranges, not
+// the ranges of the moment it is read: before, gml_poll numbered the chunks afresh, and a segment that came or went between the draw
+// and its fence shifted every later index -- stores were followed into the wrong pools, and the pools really written were not
+// uploaded again. Tables are shared by content (one snapshot while the ranges stand, however many draws bind it) and kept by
+// reference until the last log that took one is read. vka_draw.c notes each table it builds; a log taken before its draw's table (the
+// binding order is the shader's) or after the segments changed reads the chunks itself, which are the ones that table is built from
+// unless a segment comes or goes between the two reads of the same draw (the race gmem_map's own generation check already has)
+uint64_t vka_mem_gen(void);
+typedef struct { uint64_t gen; int n, refs; uint64_t *r; } gml_snap;   // r: 2n words, each chunk's lo then hi, in table order; under g_tmu
+static gml_snap *g_gml_cur; static uint64_t g_gml_snaps, g_gml_gen_changed, g_gml_dropped;
+static void gml_snap_put(gml_snap *sn) { if (sn && !--sn->refs) { free(sn->r); free(sn); } }   // caller holds g_tmu
+static gml_snap *gml_snap_of(const uint64_t *lo, const uint64_t *hi, int n, uint64_t gen) {   // caller holds g_tmu; the current snapshot, remade only when the ranges differ
+    if (n < 0) n = 0;
+    if (g_gml_cur && g_gml_cur->n == n) {
+        int same = 1; for (int i = 0; i < n && same; i++) same = g_gml_cur->r[2 * i] == lo[i] && g_gml_cur->r[2 * i + 1] == hi[i];
+        if (same) { g_gml_cur->gen = gen; return g_gml_cur; }
+    }
+    gml_snap *sn = malloc(sizeof *sn);
+    if (!sn) return NULL;
+    sn->r = n ? malloc(2 * (size_t)n * sizeof *sn->r) : NULL;
+    if (n && !sn->r) { free(sn); return NULL; }
+    sn->gen = gen; sn->n = n; sn->refs = 1;   // the current table's reference
+    for (int i = 0; i < n; i++) { sn->r[2 * i] = lo[i]; sn->r[2 * i + 1] = hi[i]; }
+    gml_snap_put(g_gml_cur); g_gml_cur = sn; g_gml_snaps++;
+    return sn;
+}
+void vka_tex_gml_map_note(const uint64_t *lo, const uint64_t *hi, int n, uint64_t gen) {   // vka_draw.c gmem_map: the table just built
+    pthread_mutex_lock(&g_tmu); gml_snap_of(lo, hi, n, gen); pthread_mutex_unlock(&g_tmu);
+}
+static gml_snap *gml_snap_now(void) {   // caller holds g_tmu: the current snapshot, read afresh when the segments changed since it
+    uint64_t gen = vka_mem_gen();
+    if (g_gml_cur && g_gml_cur->gen == gen) return g_gml_cur;
+    static uint64_t lo[DMSH_GMEM_MAP_ENTRIES], hi[DMSH_GMEM_MAP_ENTRIES], bda[DMSH_GMEM_MAP_ENTRIES];
+    return gml_snap_of(lo, hi, vka_mem_chunks(lo, hi, bda, DMSH_GMEM_MAP_ENTRIES - 1), gen);
+}
+static struct { vka_span s; uint64_t fence; int used; unsigned differs; gml_snap *snap; } g_gml[GML_N]; static int g_gml_init; static uint64_t g_gml_pages, g_gml_full, g_gml_none;
 int vka_tex_gml_take(VkDescriptorBufferInfo *bi) {   // 0 = no log free (the caller binds an unread one)
     unsigned differs = vka_shader_lib_differs(); uint32_t n = vka_gml_bytes(differs);
     pthread_mutex_lock(&g_tmu);
     if (!g_gml_init) { g_gml_init = 1; for (int i = 0; i < GML_N; i++) if (!vka_static(VKA_GML_MAX_BYTES, V.sb_align, &g_gml[i].s)) break; }
     for (int i = 0; i < GML_N; i++) if (!g_gml[i].used && g_gml[i].s.ptr) {
         g_gml[i].used = 1; g_gml[i].fence = 0; g_gml[i].differs = differs; memset(g_gml[i].s.ptr, 0, n);
+        g_gml[i].snap = differs & VKA_ABI_LOG_PAGES ? NULL : gml_snap_now();   // the page set names pages, not table entries
+        if (g_gml[i].snap) g_gml[i].snap->refs++;
         *bi = (VkDescriptorBufferInfo){g_gml[i].s.buf, g_gml[i].s.off, n}; pthread_mutex_unlock(&g_tmu); return 1; }
     g_gml_none++; pthread_mutex_unlock(&g_tmu);
     VRED_ONCE("more than %d raw global memory write logs in flight: stores of later draws are not followed into textures", GML_N);
@@ -1074,12 +1111,11 @@ int vka_tex_gml_take(VkDescriptorBufferInfo *bi) {   // 0 = no log free (the cal
 }
 static int img_by_mem(const void *a, const void *b) { uintptr_t x = (uintptr_t)(*(vka_img *const *)a)->mem, y = (uintptr_t)(*(vka_img *const *)b)->mem; return x < y ? -1 : x > y; }
 static void gw_grow(void) { if (g_ngw == g_gwcap) { g_gwcap = g_gwcap ? 2 * g_gwcap : 256; g_gw = realloc(g_gw, (size_t)g_gwcap * sizeof *g_gw); } }
-typedef struct { uint64_t fence, lo[DMSH_GMEM_MAP_ENTRIES], hi[DMSH_GMEM_MAP_ENTRIES], bda[DMSH_GMEM_MAP_ENTRIES]; int nchunks; } gml_ctx;
-static void gml_entry(void *arg, int k) {   // the bitmap: table entry k (1 + the chunk's index, as gmem_map numbers them) was written through
+typedef struct { uint64_t fence; const gml_snap *snap; } gml_ctx;
+static void gml_entry(void *arg, int k) {   // the bitmap: table entry k (1 + the chunk's index, as the draw's own table numbered them) was written through
     gml_ctx *c = arg;
-    if (c->nchunks < 0) c->nchunks = vka_mem_chunks(c->lo, c->hi, c->bda, DMSH_GMEM_MAP_ENTRIES - 1);
-    if (k - 1 >= c->nchunks) return;
-    uint64_t a = c->lo[k - 1], b = c->hi[k - 1];
+    if (!c->snap || k - 1 >= c->snap->n) { g_gml_dropped++; return; }   // no snapshot (no host memory), or an entry past the table the draw bound: never read against another table
+    uint64_t a = c->snap->r[2 * (k - 1)], b = c->snap->r[2 * (k - 1) + 1];
     for (int j = g_ngw - 1; j >= 0 && j >= g_ngw - 32; j--) if (g_gw[j].kind == GW_OPAQUE && g_gw[j].lo <= a && g_gw[j].hi >= b) return;
     gw_grow(); g_gw[g_ngw++] = (gw_t){a, b, 0, g_gwseq++, c->fence, GW_OPAQUE, 0, NULL}; g_gml_pages += (b - a) >> 12;
 }
@@ -1089,14 +1125,23 @@ static void gml_page(void *arg, uint64_t a) {   // the page-hash set of an older
 }
 static void gml_poll(void) {   // caller holds g_tmu
     uint64_t done = vka_done();
-    static gml_ctx c; c.nchunks = -1;   // (the chunks are read once a poll, at the first entry: gmem_map's numbering of this moment)
     for (int i = 0; i < GML_N; i++) {
         if (!g_gml[i].used || !g_gml[i].fence || g_gml[i].fence > done) continue;
-        c.fence = g_gml[i].fence;
+        if (g_gml[i].snap && g_gml[i].snap->gen != vka_mem_gen()) g_gml_gen_changed++;   // segments came or went since the draw: its indices would have named other pools read afresh
+        gml_ctx c = {g_gml[i].fence, g_gml[i].snap};
         int full = vka_gml_walk((const uint32_t *)g_gml[i].s.ptr, g_gml[i].differs, gml_entry, gml_page, &c); g_gml_full += full;
         if (full) VRED_ONCE("a raw global memory write log ran out of slots: some stores are not followed into textures");
+        gml_snap_put(g_gml[i].snap); g_gml[i].snap = NULL;
         g_gml[i].used = 0;
     }
+}
+// The [re4-scene-v1] line's write-log part (vka_exec.c, every 300 frames)
+void vka_tex_scene_stats(char *out, size_t n) {
+    if (!n) return;
+    pthread_mutex_lock(&g_tmu);
+    snprintf(out, n, "wlog_snapshots=%llu wlog_gen_changed=%llu wlog_dropped=%llu wlog_none=%llu",
+             (unsigned long long)g_gml_snaps, (unsigned long long)g_gml_gen_changed, (unsigned long long)g_gml_dropped, (unsigned long long)g_gml_none);
+    pthread_mutex_unlock(&g_tmu);
 }
 // DM_VK_NANSCAN storage watch: the first 64 bytes of every tracked texture's storage, checked at each submission; a change the dirty tracker did not see (no CPU fault) is logged
 // with the compute shaders the submissions since its upload dispatched (a GPU writer)

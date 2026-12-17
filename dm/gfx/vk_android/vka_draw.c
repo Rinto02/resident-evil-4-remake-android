@@ -52,6 +52,15 @@ uint64_t vka_n_rp;   // render passes the draws opened (vka_exec.c replay statis
 static uint64_t g_draws, g_skipped, g_dispatches;
 static vka_dispatch_counts g_disp;   // each dispatch's outcome (vka.h vka_dispatch_stats), for the hang record
 static uint64_t g_skip_dev[VKS_N];   // the skips the warning counts by cause (vka_skipwarn.h: the device's, shaders missing from the pack), also counted in g_skipped; read by vka_draw_skips
+// The [re4-scene-v1] counters (vka_exec.c, every 300 frames; counts only, cumulative): graphics draws skipped for a pipeline still
+// being made, split ordinary / indirect / a multi-draw's first record (that one record stands for the whole multi-draw, its largest
+// record count kept); mesh draws recorded; storage-buffer descriptors left unbound and of those the no-slot ones; and indirect-count
+// multi-draws by path (mdi_ranges / mdi_cpu below)
+static _Atomic uint64_t g_sc_skip_ord, g_sc_skip_ind, g_sc_skip_mdi, g_sc_mesh, g_sc_storage_unbound, g_sc_storage_noslot;
+static _Atomic uint32_t g_sc_skip_mdi_max;
+static _Atomic uint64_t g_sc_mdi_gpu, g_sc_mdi_cpu, g_sc_mdi_fb_unres, g_sc_mdi_fb_split, g_sc_mdi_fb_count, g_sc_mdi_fb_align;
+static _Atomic uint64_t g_sc_mdi_resolved, g_sc_mdi_dropped, g_sc_mdi_cpu_zero, g_sc_mdi_cpu_unread, g_sc_mdi_inelig, g_sc_mdi_inelig_dropped;
+#define SC_INC(c) atomic_fetch_add_explicit(&(c), 1, memory_order_relaxed)
 // The cause of a draw or dispatch skipped for its shaders (resolve's bad): a shader the pack's library does not have (VKA_BAD_MISSING) is the pack's, not the driver's
 // What a skipped draw counts for the skipped-work notice (vka_skipwarn.h): a refused shader is the driver's; a shader the pack's library lacks is counted as missing only
 // when the run-time layer cannot supply it (DM_VK_LAYER=0 or no layer folder): with the layer on, a missing shader is requested and made while the game runs, so its draws
@@ -1503,6 +1512,7 @@ static int gmem_map(VkDescriptorBufferInfo *bi) {
         memcpy(s.ptr + (size_t)(i + 1) * DMSH_GMEM_MAP_ENTRY, e, sizeof e);
     }
     vka_gmem_hints(s.ptr, lo, hi, k);   // the 2 MiB chunks' lookup hints, none at entry 0 (the sink's words: vka_gmem.h)
+    vka_tex_gml_map_note(lo, hi, k, gen);   // a write log taken against this table keeps these ranges (vka_tex.c)
     g_gm.valid = 1; g_gm.gen = gen; g_gm.s = s;   // (a segment that came between the read of gen and the table: the next draw sees a new gen and builds it again)
     *bi = (VkDescriptorBufferInfo){s.buf, s.off, n}; return 1;
 }
@@ -1645,7 +1655,8 @@ static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const
             case VKA_R_SHARED_SPILL: ok = st == 5 && g_spill_range && g_spill.buf; if (ok) *bi = (VkDescriptorBufferInfo){g_spill.buf, g_spill.off, g_spill_range}; break;
             default: ok = 0; break;
             }
-            if (!ok) { if (V.null_desc) *bi = (VkDescriptorBufferInfo){VK_NULL_HANDLE, 0, VK_WHOLE_SIZE}; else *bi = (VkDescriptorBufferInfo){storage ? g_sink.buf : g_zero.buf, storage ? g_sink.off : g_zero.off, 65536}; }
+            if (!ok) { if (storage) { SC_INC(g_sc_storage_unbound); if (r[i].flags & DMSH_VK_BF_NOSLOT) SC_INC(g_sc_storage_noslot); }
+                       if (V.null_desc) *bi = (VkDescriptorBufferInfo){VK_NULL_HANDLE, 0, VK_WHOLE_SIZE}; else *bi = (VkDescriptorBufferInfo){storage ? g_sink.buf : g_zero.buf, storage ? g_sink.off : g_zero.off, 65536}; }
             w->pBufferInfo = bi;
             break; }
         case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: case VK_DESCRIPTOR_TYPE_SAMPLER: case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: {
@@ -2687,16 +2698,43 @@ int vka_mdi_gpu(int indexed, uint32_t n, uint32_t stride) {
     if (!n || stride < (indexed ? 20u : 16u) || (stride & 3) || n > V.props.limits.maxDrawIndirectCount) return 0;
     return indexed ? vk.vkCmdDrawIndexedIndirectCount != NULL : vk.vkCmdDrawIndirectCount != NULL;
 }
-// The multi-draw's records and its count, each in one buffer range: the GPU reads the count and at most n records from them
-static int mdi_ranges(uint64_t ind, uint64_t cnt, uint32_t n, uint32_t st, uint32_t rec, VkBuffer *b, VkDeviceSize *o, VkBuffer *cb, VkDeviceSize *co) {
-    return vka_addr(ind, (uint64_t)(n - 1) * st + rec, b, o, NULL) && !(*o & 3) && vka_addr(cnt, 4, cb, co, NULL) && !(*co & 3);
+// The multi-draw's records and its count, each in one buffer range: the GPU reads the count and at most n records from them.
+// Sparse-aware (vka_gpu_addr_run, as addr_need is for a single indirect draw): a virtual pool's pages bind their physical run, and a
+// pool no command placed yet is placed first. One VkBuffer is claimed only when the run is the whole range -- a hole, a different
+// physical run or a segment end inside it returns a part, and the multi-draw goes to mdi_cpu rather than reading past the buffer.
+// Before, vka_addr saw placed segments only, so every multi-draw in a sparse pool fell back to a CPU count read at replay (stale
+// when the GPU writes the count in this submission) and dropped each record it could not resolve, silently
+static uint64_t mdi_run(uint64_t a, uint64_t len, const char *why, VkBuffer *b, VkDeviceSize *o) {
+    uint64_t run = vka_gpu_addr_run(a, len, b, o);
+    if (run < len && a) { mtl_pool_need((const void *)(uintptr_t)a, len, why); run = vka_gpu_addr_run(a, len, b, o); }
+    return run;
 }
-// They are not: the count as the CPU reads it now (as before), a draw per record below it
+static int mdi_ranges(uint64_t ind, uint64_t cnt, uint32_t n, uint32_t st, uint32_t rec, VkBuffer *b, VkDeviceSize *o, VkBuffer *cb, VkDeviceSize *co) {
+    uint64_t len = (uint64_t)(n - 1) * st + rec, run = mdi_run(ind, len, "indirect-count multi-draw records", b, o);
+    if (run != len) { if (run) SC_INC(g_sc_mdi_fb_split); else SC_INC(g_sc_mdi_fb_unres); return 0; }
+    if (*o & 3) { SC_INC(g_sc_mdi_fb_align); return 0; }
+    if (mdi_run(cnt, 4, "an indirect-count multi-draw count", cb, co) != 4) { SC_INC(g_sc_mdi_fb_count); return 0; }
+    if (*co & 3) { SC_INC(g_sc_mdi_fb_align); return 0; }
+    SC_INC(g_sc_mdi_gpu);
+    return 1;
+}
+// They are not one buffer range each: the count as the CPU reads it now (stale when the GPU writes it in this submission: counted,
+// with the zero and unreadable cases, in the [re4-scene-v1] line), a draw per record below it, each record resolved on its own
+// (sparse-aware: records in different physical runs each bind theirs; one that resolves to no whole record is dropped and counted)
+uint64_t nvn_sparse_run(uint64_t addr, uint64_t len, uint64_t *physical);   // hle_nvn.c
 static void mdi_cpu(int indexed, uint64_t ind, uint64_t cnt, uint32_t n, uint32_t st) {
-    uint32_t c = 0; if (!cpu_read(cnt, &c, 4)) return;
+    SC_INC(g_sc_mdi_cpu);
+    uint32_t c = 0;
+    if (!cpu_read(cnt, &c, 4)) {   // a sparse virtual address is not CPU-readable: its physical page is
+        uint64_t phys = 0;
+        if (nvn_sparse_run(cnt, 4, &phys) != 4 || !cpu_read(phys, &c, 4)) { SC_INC(g_sc_mdi_cpu_unread); return; }
+    }
+    if (!c) SC_INC(g_sc_mdi_cpu_zero);
     VRED_ONCE("indirect-count multi-draw whose records or count are not one buffer range each: its count read on the CPU at replay");
     for (uint32_t i = 0; i < c && i < n; i++) {
-        VkBuffer b; VkDeviceSize o; if (!vka_addr(ind + (uint64_t)i * st, indexed ? 20 : 16, &b, &o, NULL) || (o & 3)) continue;
+        VkBuffer b; VkDeviceSize o; uint32_t rec = indexed ? 20 : 16;
+        if (mdi_run(ind + (uint64_t)i * st, rec, "indirect-count multi-draw records", &b, &o) != rec || (o & 3)) { SC_INC(g_sc_mdi_dropped); continue; }
+        SC_INC(g_sc_mdi_resolved);
         if (indexed) vk.vkCmdDrawIndexedIndirect(g_cb, b, o, 1, 20); else vk.vkCmdDrawIndirect(g_cb, b, o, 1, 16);
     }
 }
@@ -2741,7 +2779,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
         if (mdi_i) return;   // (vka_exec.c passes the later records over)
         mdi_n = dw ? dw->mdi_n : di->mdi_n; mdi_st = dw ? dw->mdi_stride : di->mdi_stride;
         static _Atomic int logged; if (!atomic_exchange(&logged, 1)) VLOG("indirect-count multi-draws: each made whole at its first record, its count read by the GPU (vkCmdDraw*IndirectCount; DM_VK_MDI_GPU=0: read on the CPU at replay)");
-    } else if (mdi) { uint32_t cnt = 0; if (!cpu_read(mdi, &cnt, 4) || (uint32_t)mdi_i >= cnt) { vka_rtlog_skip(rt, has_rt, d, "not drawn: past its multi-draw's count as the CPU reads it"); return; }   // past the multi-draw's count (read now: a count the GPU writes in this submission is not seen)
+    } else if (mdi) { SC_INC(g_sc_mdi_inelig); uint32_t cnt = 0; if (!cpu_read(mdi, &cnt, 4) || (uint32_t)mdi_i >= cnt) { SC_INC(g_sc_mdi_inelig_dropped); vka_rtlog_skip(rt, has_rt, d, "not drawn: past its multi-draw's count as the CPU reads it"); return; }   // past the multi-draw's count (read now: a count the GPU writes in this submission is not seen)
                VRED_ONCE("indirect-count multi-draws read their count on the CPU at replay (no drawIndirectCount, a stride it does not take, or DM_VK_MDI_GPU=0)"); }
     d->b.base_instance = (uint32_t)(dw ? dw->base_instance : di->base_instance);
     vka_shader *sh[VKA_NSTAGE] = {0}; unsigned bad = 0;
@@ -2991,7 +3029,13 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     int ds_w = !d->rast_discard && (((R.df != VK_FORMAT_UNDEFINED) && d->ds.dt && d->ds.dw) || ((R.sf != VK_FORMAT_UNDEFINED) && d->ds.st && (d->st_wmask[0] || d->st_wmask[1])));
     int wait_why = vkpg_draw_waits(draw_writes(sh, d), d->rast_discard != 0 || d->tf_on != 0, ds_w, opq_w, nc_w, R.full_w, R.full_h);
     VkPipeline p = vka_gfx_pipeline_wait(sh, &lay, &k, wait_why);
-    if (!p) { g_skipped++; if (vks_pipeline_counts(vka_pso_wait)) g_skip_dev[VKS_PIPELINE]++; return; }   // the driver refused it (logged when it was made); one still being made in the background is not the driver's (vka_skipwarn.h)
+    if (!p) { g_skipped++; if (vks_pipeline_counts(vka_pso_wait)) g_skip_dev[VKS_PIPELINE]++;
+              if (vka_pso_wait) {   // still being made: what this one skipped record stands for ([re4-scene-v1])
+                  if (mdi_n) { SC_INC(g_sc_skip_mdi); uint32_t m = atomic_load_explicit(&g_sc_skip_mdi_max, memory_order_relaxed);
+                               while (mdi_n > m && !atomic_compare_exchange_weak_explicit(&g_sc_skip_mdi_max, &m, mdi_n, memory_order_relaxed, memory_order_relaxed)) {} }
+                  else if (ind) SC_INC(g_sc_skip_ind); else SC_INC(g_sc_skip_ord);
+              }
+              return; }   // the driver refused it (logged when it was made); one still being made in the background is not the driver's (vka_skipwarn.h)
     if (bary_gs_draw) { static _Atomic uint64_t n; uint64_t k = atomic_fetch_add(&n, 1) + 1;
                         if (k == 1 || !(k & (k - 1))) VLOG("[re4-bary-gs-v1] %llu draws with a pipeline behind the synthetic geometry shader", (unsigned long long)k); }
     // DM_VK_INSTANCE: a direct indexed draw of one instance with only vertex and pixel shaders, their base modules and no retyped inputs may join the open run (its
@@ -3314,7 +3358,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
         }
     }
     #undef PSQ
-    g_draws++;
+    g_draws++; if (mesh || memu_e) SC_INC(g_sc_mesh);
     if (icand && !istart && !RUN.open) { if (inst_snap(&g_ia, p, i_ib, i_io, i_it, di, d)) g_ia.mark = vka_enc_total(); } else g_ia.valid = 0;   // a run may start from this draw
     PT(8);
     if (vka_nan_on() >= 2 && vka_nan_split(R.cim, R.nci)) vka_rp_end();   // DM_VK_NANSCAN=2: a scan inside the game's pass
@@ -4018,6 +4062,22 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
     g_dispatches++;
 }
 void vka_dispatch_stats(vka_dispatch_counts *out) { *out = g_disp; }
+// The [re4-scene-v1] line's draw part (vka_exec.c, every 300 frames): the cumulative counters above. skip_* are graphics draws
+// skipped for a pipeline still being made (skip_mdi_max: the most records one skipped multi-draw first record stood for);
+// mdi_fb_* why a multi-draw left the GPU path (records unresolved / not one run, its count, alignment), mdi_resolved / dropped its
+// CPU fallback's records, mdi_inelig records of multi-draws the GPU path never takes (no drawIndirectCount, a stride it does not take)
+void vka_draw_scene_stats(char *out, size_t n) {
+    if (!n) return;
+    #define SC(c) (unsigned long long)atomic_load_explicit(&(c), memory_order_relaxed)
+    snprintf(out, n, "skip_ordinary=%llu skip_indirect=%llu skip_mdi_first=%llu skip_mdi_max=%u mesh_draws=%llu storage_unbound=%llu storage_noslot=%llu "
+             "mdi_gpu=%llu mdi_cpu=%llu mdi_fb_unresolved=%llu mdi_fb_split=%llu mdi_fb_count=%llu mdi_fb_align=%llu mdi_resolved=%llu mdi_dropped=%llu "
+             "mdi_cpu_zero=%llu mdi_cpu_unreadable=%llu mdi_ineligible=%llu mdi_ineligible_dropped=%llu",
+             SC(g_sc_skip_ord), SC(g_sc_skip_ind), SC(g_sc_skip_mdi), atomic_load_explicit(&g_sc_skip_mdi_max, memory_order_relaxed),
+             SC(g_sc_mesh), SC(g_sc_storage_unbound), SC(g_sc_storage_noslot),
+             SC(g_sc_mdi_gpu), SC(g_sc_mdi_cpu), SC(g_sc_mdi_fb_unres), SC(g_sc_mdi_fb_split), SC(g_sc_mdi_fb_count), SC(g_sc_mdi_fb_align),
+             SC(g_sc_mdi_resolved), SC(g_sc_mdi_dropped), SC(g_sc_mdi_cpu_zero), SC(g_sc_mdi_cpu_unread), SC(g_sc_mdi_inelig), SC(g_sc_mdi_inelig_dropped));
+    #undef SC
+}
 void vka_draw_stats(uint64_t *draws, uint64_t *skipped, uint64_t *dispatches, uint64_t *pipelines) {
     if (draws) *draws = g_draws; if (skipped) *skipped = g_skipped; if (dispatches) *dispatches = g_dispatches; if (pipelines) *pipelines = 0;
 }

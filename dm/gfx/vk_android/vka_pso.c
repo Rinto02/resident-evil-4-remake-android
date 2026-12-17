@@ -1653,13 +1653,15 @@ static void busy_wait(gval *g) {
 // (DM_VK_CS_ASYNC, cs_obtain). Open: the cause, slow library compiles on Turnip, is not addressed. cs: a compute job (sh[5] its shader, g an entry of g_cs; len, k unused)
 int vka_pso_redrawn = 1;
 static _Atomic uint64_t g_as_kept;   // frame-path builds for passes whose targets are not drawn every frame
-typedef struct as_job { struct as_job *next; gval *g; size_t len; vka_shader *sh[VKA_NSTAGE]; vka_layout lay; vka_gkey k; uint64_t t0, cost; int cs, wait; uint64_t umask, smask; } as_job;   // umask, smask: a compute job's retyped images (cs_obtain); wait: a required draw needs it
-static as_job *g_as_head, **g_as_tail = &g_as_head; static pthread_mutex_t g_as_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_as_cv = PTHREAD_COND_INITIALIZER;
+typedef struct as_job { struct as_job *next; gval *g; size_t len; vka_shader *sh[VKA_NSTAGE]; vka_layout lay; vka_gkey k; uint64_t t0, cost; int cs, wait, why; uint64_t umask, smask; } as_job;   // umask, smask: a compute job's retyped images (cs_obtain); wait: a required draw needs it; why: its vkpg_draw_waits class (0 for compute), for the [re4-scene-v1] queue counts
+static as_job *g_as_head, **g_as_tail = &g_as_head, *g_as_flying;   // g_as_flying: jobs a thread took and has not finished (compiling, or held at the gate), so the counts and the queue-zero line see them too; all under g_as_mu
+static pthread_mutex_t g_as_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_as_cv = PTHREAD_COND_INITIALIZER;
 static _Atomic uint64_t g_as_queued, g_as_made, g_as_skips, g_as_ns, g_as_lat_max_ns; static _Atomic int g_as_depth, g_as_depth_max;
 static _Atomic int g_csw_busy, g_psow_busy;   // compiles a dispatch (DM_VK_CS_WAIT_MS, csw_wait) or a draw (DM_VK_PSO_WAIT_MS, psow_wait) waits for, on their own threads
 static _Atomic uint64_t g_csw_n, g_csw_late, g_csw_ns;   // dispatches that waited, those whose pipeline was not made in time, the frame's time waiting
 static _Atomic uint64_t g_psow_n, g_psow_late, g_psow_ns;   // graphics pipelines a draw waited for, those not made in time, the frame's time waiting
 static _Atomic uint64_t g_defer_n, g_defer_mem, g_defer_bary, g_defer_noopt;   // DM_VK_PSO_DEFER: pipelines deferred to the asynchronous threads that would have blocked the frame, of them shader-memory writes and synthetic-geometry barycentric ones, and known long linked pipelines not re-optimized that run
+static _Atomic uint64_t g_defer_mrt, g_defer_ds;   // of the deferred, by vkpg_draw_waits class: multiple colour targets, depth/stencil writes (its order: a draw that is both counts as depth/stencil)
 // The frame's wait budget (DM_VK_PSO_WAIT_FRAME_MS, live, 100; 0 = none; vkpg_wait_budget): 100 ms kept Fast Fusion's race-open frame at stock (1.12 s against 1.09 s;
 // 0 waited up to 209-224 ms a frame) and Ocarina of Time's fresh-cache pace (38-40 ms a frame), Odin 3, Qualcomm's driver, 2026-11-24. The frame (vka_frame) the waits are counted for, their time in it, the most one frame waited,
 // and the draws that would have waited but found the frame's budget spent (skipped, their pipeline queued)
@@ -1735,6 +1737,7 @@ static void *as_main(void *a) {
         }
         as_job *j = *pp; *pp = j->next;
         if (g_as_tail == &j->next) g_as_tail = pp;
+        j->next = g_as_flying; g_as_flying = j;
         pthread_mutex_unlock(&g_as_mu);
         const vka_shader *pre = j->cs ? j->sh[5] : j->sh[7] ? j->sh[7] : j->sh[0];
         uint64_t key = pre ? pre->key : (j->sh[1] ? j->sh[1]->key : 0);
@@ -1746,11 +1749,16 @@ static void *as_main(void *a) {
         gate_leave(tok);
         uint64_t t1 = now_ns(), lat = t1 - j->t0, cur = atomic_load(&g_as_lat_max_ns);
         while (lat > cur && !atomic_compare_exchange_weak(&g_as_lat_max_ns, &cur, lat)) {}
+        atomic_fetch_add(&g_as_ns, t1 - t0);
         pthread_mutex_lock(&g_as_mu);
         if (oldest) { g_as_credit -= (int64_t)(t1 - t0); g_as_old_n++; g_as_lat_old_ns += lat; } else { g_as_credit += (int64_t)(t1 - t0); g_as_cheap_n++; g_as_lat_cheap_ns += lat; }
-        if (g_as_credit > (int64_t)g_as_fair_ns) g_as_credit = (int64_t)g_as_fair_ns;   // (cheap time saved up while nothing was old does not buy a run of oldest picks later)
+        g_as_credit = vkpg_credit_clamp(g_as_credit, g_as_fair_ns);   // within one fair interval either way (vka_psogate.h): cheap time saved up buys no run of oldest picks, and one compile of tens of seconds leaves no debt the next oldest must wait out
+        for (as_job **q = &g_as_flying; *q; q = &(*q)->next) if (*q == j) { *q = j->next; break; }
+        uint64_t made = atomic_fetch_add(&g_as_made, 1) + 1; atomic_fetch_sub(&g_as_depth, 1);
+        int drained = !g_as_head && !g_as_flying;   // nothing waiting and nothing compiling, at this moment (a later miss queues again and drains again)
         pthread_mutex_unlock(&g_as_mu);
-        atomic_fetch_add(&g_as_ns, t1 - t0); atomic_fetch_add(&g_as_made, 1); atomic_fetch_sub(&g_as_depth, 1);
+        if (drained) VLOG("[re4-scene-v1] pipeline queue zero: %llu queued in all, %llu made, none waiting or compiling (a scene still dark after this line is not waiting on this queue)",
+                          (unsigned long long)atomic_load(&g_as_queued), (unsigned long long)made);
         free(j);
     }
     return NULL;
@@ -1763,14 +1771,37 @@ static void as_start(void) {
     if (v) VLOG("asynchronous pipelines: %d of %d background threads (DM_VK_PSO_ASYNC): a pipeline the cache lacks is made off the frame path and its draws are skipped until then", g_as_n, v);
 }
 static int as_threads(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, as_start); return g_as_n; }
-static void as_queue(gval *g, size_t len, vka_shader *const sh[VKA_NSTAGE], const vka_layout *lay, const vka_gkey *k, uint64_t t0, int wait) {
+static void as_queue(gval *g, size_t len, vka_shader *const sh[VKA_NSTAGE], const vka_layout *lay, const vka_gkey *k, uint64_t t0, int wait, int why) {
     as_job *j = malloc(sizeof *j);
     if (!j) { gfx_build(g, len, sh, lay, k, 0, 0, t0); return; }
-    j->next = NULL; j->g = g; j->len = len; memcpy(j->sh, sh, sizeof j->sh); j->lay = *lay; j->k = *k; j->t0 = t0; j->cost = as_cost(sh); j->cs = 0; j->wait = wait != 0;
+    j->next = NULL; j->g = g; j->len = len; memcpy(j->sh, sh, sizeof j->sh); j->lay = *lay; j->k = *k; j->t0 = t0; j->cost = as_cost(sh); j->cs = 0; j->wait = wait != 0; j->why = why; j->umask = j->smask = 0;
+    pthread_mutex_lock(&g_as_mu);   // counted and linked under the lock, so the queue-zero check in as_main never misses a job in transit
     int d = atomic_fetch_add(&g_as_depth, 1) + 1, m = atomic_load(&g_as_depth_max);
     while (d > m && !atomic_compare_exchange_weak(&g_as_depth_max, &m, d)) {}
     atomic_fetch_add(&g_as_queued, 1);
-    pthread_mutex_lock(&g_as_mu); *g_as_tail = j; g_as_tail = &j->next; pthread_cond_signal(&g_as_cv); pthread_mutex_unlock(&g_as_mu);
+    *g_as_tail = j; g_as_tail = &j->next; pthread_cond_signal(&g_as_cv); pthread_mutex_unlock(&g_as_mu);
+}
+// The [re4-scene-v1] line's pipeline-queue part (vka_exec.c, every 300 frames): counts only. Current jobs are the waiting list and the
+// ones in flight together, by vkpg_draw_waits class (a depth/stencil MRT draw counts as depth/stencil, that function's order); the
+// oldest age is over both, so a single long compile holding the lane is visible, not only what waits behind it. Credit is the
+// fairness credit in ms, within one fair interval by vkpg_credit_clamp
+void vka_pso_scene_stats(char *out, size_t n) {
+    if (!n) return;
+    uint64_t now = now_ns(), oldest = 0; int waiting = 0, flying = 0, mrt = 0, ds = 0, req = 0, cs = 0; int64_t credit;
+    pthread_mutex_lock(&g_as_mu);
+    credit = g_as_credit;
+    for (int k = 0; k < 2; k++) for (as_job *j = k ? g_as_flying : g_as_head; j; j = j->next) {
+        if (k) flying++; else waiting++;
+        if (j->why == VKPG_WAIT_MRT) mrt++; else if (j->why == VKPG_WAIT_DS) ds++;
+        req += j->wait != 0; cs += j->cs != 0;
+        if (now > j->t0 && now - j->t0 > oldest) oldest = now - j->t0;
+    }
+    pthread_mutex_unlock(&g_as_mu);
+    snprintf(out, n, "pso queued=%llu made=%llu waiting=%d compiling=%d oldest_ms=%llu credit_ms=%lld cur_mrt=%d cur_depth=%d cur_required=%d cur_compute=%d defer=%llu defer_mrt=%llu defer_depth=%llu defer_bary=%llu skips_waiting=%llu",
+             (unsigned long long)atomic_load(&g_as_queued), (unsigned long long)atomic_load(&g_as_made), waiting, flying,
+             (unsigned long long)(oldest / 1000000ull), (long long)(credit / 1000000), mrt, ds, req, cs,
+             (unsigned long long)atomic_load(&g_defer_n), (unsigned long long)atomic_load(&g_defer_mrt), (unsigned long long)atomic_load(&g_defer_ds),
+             (unsigned long long)atomic_load(&g_defer_bary), (unsigned long long)atomic_load(&g_as_skips));
 }
 // DM_VK_PSO_WAIT_MS (live; default 200; 0 = no wait: every missing graphics pipeline is queued and its draws skipped, as before): with DM_VK_PSO_ASYNC, a draw whose
 // outputs later passes or frames depend on (vkpg_draw_waits: shader memory writes, rasterizer discard, depth/stencil writes, multiple colour targets, small offscreen
@@ -1958,12 +1989,14 @@ static gval *gfx_obtain(const gkey_full *fk, uint64_t h, size_t len, vka_shader 
         if (defer) {
             uint64_t n = atomic_fetch_add(&g_defer_n, 1) + 1;
             if (wait_why == VKPG_WAIT_MEM) atomic_fetch_add(&g_defer_mem, 1);
+            if (wait_why == VKPG_WAIT_MRT) atomic_fetch_add(&g_defer_mrt, 1);
+            if (wait_why == VKPG_WAIT_DS) atomic_fetch_add(&g_defer_ds, 1);
             if (vka_shader_bary_gs(sh[1])) atomic_fetch_add(&g_defer_bary, 1);
             if (n <= 8 || !(n & (n - 1))) VLOG("[re4-pso-defer-v1] %llu pipelines deferred to the background (the latest vertex %016llx fragment %016llx, %s, redrawn %d, bary-gs %d); their draws are skipped until made, nothing drawn in their place",
                                                (unsigned long long)n, (unsigned long long)(sh[0] ? sh[0]->key : 0), (unsigned long long)(sh[1] ? sh[1]->key : 0),
                                                vkpg_wait_why(wait_why), vka_pso_redrawn, vka_shader_bary_gs(sh[1]));
         }
-        as_queue(g, len, sh, lay, k, t_make, wait_why != 0 || defer);
+        as_queue(g, len, sh, lay, k, t_make, wait_why != 0 || defer, wait_why);
         *made = 1;
         return g;
     }
@@ -2070,10 +2103,11 @@ static void cs_queue(gval *g, vka_shader *cs, const vka_layout *lay, VkShaderMod
     as_job *j = calloc(1, sizeof *j);
     if (!j) { cs_build(g, cs, lay, csm, umask, smask, 0, 0); return; }
     j->g = g; j->sh[5] = cs; j->lay = *lay; j->t0 = now_ns(); j->cost = as_cost(j->sh); j->cs = 1; j->umask = umask; j->smask = smask;
+    pthread_mutex_lock(&g_as_mu);   // (as as_queue: counted and linked under the lock)
     int d = atomic_fetch_add(&g_as_depth, 1) + 1, m = atomic_load(&g_as_depth_max);
     while (d > m && !atomic_compare_exchange_weak(&g_as_depth_max, &m, d)) {}
     atomic_fetch_add(&g_as_queued, 1);
-    pthread_mutex_lock(&g_as_mu); *g_as_tail = j; g_as_tail = &j->next; pthread_cond_signal(&g_as_cv); pthread_mutex_unlock(&g_as_mu);
+    *g_as_tail = j; g_as_tail = &j->next; pthread_cond_signal(&g_as_cv); pthread_mutex_unlock(&g_as_mu);
 }
 // DM_VK_CS_WAIT_MS (live; default 150; 0 = no wait: the dispatch is skipped at once, as before 2026-11-19): with DM_VK_CS_ASYNC, a dispatch whose compute
 // pipeline neither the map nor the pipeline cache has waits up to this long for it before it is skipped. A skipped dispatch is lost for good when the game keeps what it

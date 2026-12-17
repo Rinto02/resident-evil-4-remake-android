@@ -59,6 +59,16 @@ static inline int vkpg_cap_default(int turnip) { return turnip ? 1 : VKPG_CAP; }
 // oldest picks). A burst of cheap pipelines is made at once, and the slow ones still get at least half of the compile time while they wait.
 static inline int vkpg_take_oldest(uint64_t oldest_wait_ns, uint64_t fair_ns, int64_t credit) { return oldest_wait_ns >= fair_ns && credit >= 0; }
 
+// The credit after a pick, kept within one fair interval either way. Capping only above (as before) left the queue starvable: one oldest
+// pick that took 75.8 s on Turnip left about -73 s of credit, so the next oldest job could not take a fairness turn until the cheapest
+// picks had repaid all of it, however long it waited -- with cheap jobs still arriving, that is unbounded. The symmetric floor bounds
+// the repayment to one fair interval: after any compile, however long, the oldest waiting job takes its turn once the cheapest picks
+// have had at most fair_ns since. fair_ns is the same interval vkpg_take_oldest waits (INT64_MAX when the oldest never takes a turn)
+static inline int64_t vkpg_credit_clamp(int64_t credit, uint64_t fair_ns) {
+    int64_t f = fair_ns > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)fair_ns;
+    return credit > f ? f : credit < -f ? -f : credit;
+}
+
 // The gate's state (the caller's lock): compiles running, how many of them are of a known long shader, and the threads waiting (not counting the one asking)
 typedef struct { int busy, heavy_busy, frame_wait, frame_heavy_wait, spec_wait, spec_heavy_wait; } vkpg_state;
 
