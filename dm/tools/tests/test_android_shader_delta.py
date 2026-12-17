@@ -857,6 +857,8 @@ class Repair(unittest.TestCase):
         self.assertNotIn(keep, plan['closure']); self.assertNotIn(cs, plan['closure'])
         bare = delta.repair_keys(keys, {k: 0 for k in keys if k != ms}, stage, facts, None, {}, None, {})
         self.assertEqual((bare['changed'], bare['closure']), (set(), {ms, ps}), 'no previous tables: the failed and their partners alone')
+        noslot = delta.repair_keys(keys, {k: 0 for k in keys}, stage, facts, None, {}, None, {}, noslot={keep, 'zz'})
+        self.assertEqual((noslot['changed'], noslot['closure']), ({keep}, {keep}), '[re4-storage-v1] a noslot SBUF entry is retranslated, never reused')
 
     def test_synthetic_library_merge(self):
         source = (REPO / 'dm/gfx/tools/vk_android_build.py').read_text(encoding='utf-8')

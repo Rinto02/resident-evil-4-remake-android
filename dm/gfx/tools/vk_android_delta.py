@@ -177,6 +177,19 @@ class Library:
         if c1 + struct.unpack_from('<I', e, 48)[0] > self.blob_size: raise ValueError(f'{self.path}: invalid layer constants')
         return c1, offsets
 
+    def noslot_keys(self):
+        """Keys whose entry holds a kind-SBUF BF_NOSLOT binding [re4-storage-v1]: the slot decode failed at translation, so a repair
+        must retranslate them (and print the census histogram) instead of reusing them byte for byte forever."""
+        out=set()
+        for i in range(self.ne):
+            o=self.eo+ENTRY.size*i
+            key,b0,bc=struct.unpack_from('<Q',self.m,o)[0],struct.unpack_from('<I',self.m,o+24)[0],struct.unpack_from('<H',self.m,o+28)[0]
+            if b0+bc>self.nb: raise ValueError(f'{self.path}: entry {key:016x} out of range')
+            for j in range(b0,b0+bc):
+                b=self.m[self.bo+VK['BIND_SIZE']*j:self.bo+VK['BIND_SIZE']*(j+1)]
+                if b[0]==VK['KIND_SBUF'] and b[5]&VK['BF_NOSLOT']: out.add(f'{key:016x}'); break
+        return out
+
     def close(self):
         if self.payload is not self.m and isinstance(self.payload, mmap.mmap): self.payload.close()
         self.m.close()
@@ -364,7 +377,7 @@ def entry_as_manifest(want, got):
     return want == got or got is None and want in (None, '-')
 
 
-def repair_keys(keys, index, stage_of, facts, prev_facts, pairs, prev_pairs, vs_of):
+def repair_keys(keys, index, stage_of, facts, prev_facts, pairs, prev_pairs, vs_of, noslot=()):
     """A repair build's changed set [re4-repair-v1], pure: the shaders an older library of the same ABI does not already hold as they now are.
     keys this build's keys, index the older Library's index, stage_of key -> stage, facts / prev_facts the current and previous split's facts
     rows (prev_facts None when no previous tables were kept), pairs / prev_pairs their vertex -> pixel pair sets, vs_of pixel -> vertex.
@@ -380,6 +393,7 @@ def repair_keys(keys, index, stage_of, facts, prev_facts, pairs, prev_pairs, vs_
         changed |= {k for k in keys if facts.get(k) != prev_facts.get(k)}
     if prev_pairs is not None:
         changed |= {k for k in keys if stage_of.get(k) == 'vs' and set(pairs.get(k, ())) != set(prev_pairs.get(k, ()))}
+    changed |= {k for k in noslot if k in keys and k in index}   # [re4-storage-v1] noslot SBUF: retranslate, never reuse
     closure = failed | changed
     for k in list(closure):
         if stage_of.get(k) == 'ms':

@@ -1555,7 +1555,8 @@ if _repair_lib:
                             _ln = _ln.removeprefix('# cover: ')
                             if _ln.strip() and not _ln.startswith('#'): _v, _p = _ln.split(); _prev_pairs[_v].add(_p)
             except (OSError, ValueError) as _e: _repair_stop(f'the previous tables cannot be read ({_e})')
-        REPAIR = delta.repair_keys(keys, _L.index, STAGE_OF, FACTS, _prev_facts, PAIRS, _prev_pairs, VS_OF)
+        REPAIR = delta.repair_keys(keys, _L.index, STAGE_OF, FACTS, _prev_facts, PAIRS, _prev_pairs, VS_OF, _L.noslot_keys())
+        print(f"[re4-storage-v1] repair retranslates {len(REPAIR['changed'])} changed/noslot shaders; census histogram below names cb_slot/cb_offset", flush=True)
         if len(REPAIR['failed']) * 4 > len(keys):
             _repair_stop(f"{len(REPAIR['failed'])} of {len(keys)} shaders are not in the base library, past the quarter a repair may hold")
         if len(REPAIR['closure']) * 4 > len(keys):

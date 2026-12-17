@@ -57,7 +57,7 @@ static uint64_t g_skip_dev[VKS_N];   // the skips the warning counts by cause (v
 // record count kept); mesh draws recorded; storage-buffer descriptors left unbound and of those the no-slot ones; and indirect-count
 // multi-draws by path (mdi_ranges / mdi_cpu below)
 static _Atomic uint64_t g_sc_skip_ord, g_sc_skip_ind, g_sc_skip_mdi, g_sc_mesh, g_sc_storage_unbound, g_sc_storage_noslot;
-static _Atomic uint64_t g_sc_storage_null, g_sc_storage_addr, g_sc_storage_other;   // [re4-storage-v1] the unbound split by reason (stage_writes): nothing bound there / an address not in placed guest RAM / the rest
+static _Atomic uint64_t g_sc_storage_null, g_sc_storage_addr, g_sc_storage_other, g_sc_storage_sparse_null;   // [re4-storage-v1] the unbound split by reason (stage_writes): nothing bound there / an address not in placed guest RAM / the rest
 static _Atomic uint32_t g_sc_skip_mdi_max;
 static _Atomic uint64_t g_sc_mdi_gpu, g_sc_mdi_cpu, g_sc_mdi_fb_unres, g_sc_mdi_fb_split, g_sc_mdi_fb_count, g_sc_mdi_fb_align;
 static _Atomic uint64_t g_sc_mdi_resolved, g_sc_mdi_dropped, g_sc_mdi_cpu_zero, g_sc_mdi_cpu_unread, g_sc_mdi_inelig, g_sc_mdi_inelig_dropped;
@@ -1622,7 +1622,9 @@ static void storage_unbound_note(const vka_dstate *d, const vka_shader *sh, int 
     const char *reason; int rc;
     if (r->flags & DMSH_VK_BF_NOSLOT) { reason = "noslot"; rc = 0; SC_INC(g_sc_storage_noslot); SC_INC(g_sc_storage_null); }
     else if (r->what == VKA_R_NULL) { reason = "nothing-bound"; rc = 1; SC_INC(g_sc_storage_null); }
-    else if (r->what == VKA_R_BUF) { reason = "addr-not-placed"; rc = 2; SC_INC(g_sc_storage_addr); }
+    else if (r->what == VKA_R_BUF) { uint64_t pb, ps, run; int src = r->addr ? nvn_sparse_describe(r->addr, r->size, &pb, &ps, &run) : 0;
+        if (src == 1) { reason = "sparse-null"; rc = 7; SC_INC(g_sc_storage_sparse_null); }   // in-pool, no page: the game's dummy, reads zero by design
+        else { reason = "addr-not-placed"; rc = 2; SC_INC(g_sc_storage_addr); } }
     else if (r->what == VKA_R_GMEM_MAP || r->what == VKA_R_GMEM_LOG) { reason = "gmem-table-failed"; rc = 3; SC_INC(g_sc_storage_other); }
     else if (r->what == VKA_R_SHARED_SPILL) { reason = "spill-unavailable"; rc = 4; SC_INC(g_sc_storage_other); }
     else if (r->what == VKA_R_C1) { reason = "c1-missing"; rc = 5; SC_INC(g_sc_storage_other); }
@@ -4109,12 +4111,12 @@ void vka_draw_scene_stats(char *out, size_t n) {
     if (!n) return;
     #define SC(c) (unsigned long long)atomic_load_explicit(&(c), memory_order_relaxed)
     snprintf(out, n, "skip_ordinary=%llu skip_indirect=%llu skip_mdi_first=%llu skip_mdi_max=%u mesh_draws=%llu storage_unbound=%llu storage_noslot=%llu "
-             "storage_null=%llu storage_addr=%llu storage_other=%llu "
+             "storage_null=%llu storage_addr=%llu storage_sparse_null=%llu storage_other=%llu "
              "mdi_gpu=%llu mdi_cpu=%llu mdi_fb_unresolved=%llu mdi_fb_split=%llu mdi_fb_count=%llu mdi_fb_align=%llu mdi_resolved=%llu mdi_dropped=%llu "
              "mdi_cpu_zero=%llu mdi_cpu_unreadable=%llu mdi_ineligible=%llu mdi_ineligible_dropped=%llu draws=%llu dispatches=%llu skipped=%llu",
              SC(g_sc_skip_ord), SC(g_sc_skip_ind), SC(g_sc_skip_mdi), atomic_load_explicit(&g_sc_skip_mdi_max, memory_order_relaxed),
              SC(g_sc_mesh), SC(g_sc_storage_unbound), SC(g_sc_storage_noslot),
-             SC(g_sc_storage_null), SC(g_sc_storage_addr), SC(g_sc_storage_other),
+             SC(g_sc_storage_null), SC(g_sc_storage_addr), SC(g_sc_storage_sparse_null), SC(g_sc_storage_other),
              SC(g_sc_mdi_gpu), SC(g_sc_mdi_cpu), SC(g_sc_mdi_fb_unres), SC(g_sc_mdi_fb_split), SC(g_sc_mdi_fb_count), SC(g_sc_mdi_fb_align),
              SC(g_sc_mdi_resolved), SC(g_sc_mdi_dropped), SC(g_sc_mdi_cpu_zero), SC(g_sc_mdi_cpu_unread), SC(g_sc_mdi_inelig), SC(g_sc_mdi_inelig_dropped), (unsigned long long)g_draws, (unsigned long long)g_dispatches, (unsigned long long)g_skipped);
     #undef SC
