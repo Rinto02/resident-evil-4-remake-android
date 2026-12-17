@@ -63,7 +63,7 @@ def profile_keys(prof):
     return delta.phone_keys(mapk, seen.read_text() if seen.exists() else None, load_pairs(g, str(prof / 'shader_map.tsv')), build_keys)
 
 
-def write_lib(path, version, game=GAME, abi='', shaders=(), codec=1, inputs='5dd843bed8d1'):
+def write_lib(path, version, game=GAME, abi='', shaders=(), codec=1, inputs='5dd843bed8d1', chain='a139922bad5c'):
     """A library with shaders [(key, [SPIR-V modules], c1)], as write_library lays it out (entries sorted, then bindings, modules, the blob 16-aligned)"""
     entries, binds, mods, blob = bytearray(), bytearray(), bytearray(), bytearray()
     nb = nm = 0
@@ -79,7 +79,7 @@ def write_lib(path, version, game=GAME, abi='', shaders=(), codec=1, inputs='5dd
         entries += entry(key, nmods=len(ms), c1=c1, m0=m0, b0=b0, c1_off=c1o)
     eo = 128; bo = eo + len(entries); mo = bo + len(binds); blo = (mo + len(mods) + 15) // 16 * 16
     pad = lambda s: s.encode().ljust(16, b'\0')
-    head = delta.HEAD.pack(VK['LIB_MAGIC'], VK['LIB_VERSION'], pad('a139922bad5c'), pad(version), pad(game), pad(inputs), len(shaders), eo, nb, bo, nm, mo,
+    head = delta.HEAD.pack(VK['LIB_MAGIC'], VK['LIB_VERSION'], pad(chain), pad(version), pad(game), pad(inputs), len(shaders), eo, nb, bo, nm, mo,
                            blo, len(blob), 64, 64, abi.encode().ljust(12, b'\0'))
     data = head + entries + binds + mods
     data += b'\0' * (blo - len(data)) + blob
@@ -863,7 +863,7 @@ class Repair(unittest.TestCase):
         names = {'_write_library', 'stored_bytes', 'key_int', 'Stored', 'entry_parts'}
         nodes = [n for n in ast.parse(source).body if getattr(n, 'name', '') in names]
         ns = dict(delta=delta, re=re, os=os, sys=sys, struct=struct, VK=VK, GAME=type('Game', (), {'id': GAME})(),
-                  CHAIN='a139922bad5c', VKV='222222222222', INPUTS='5dd843bed8d1', ABI='0123456789ab', BLOB_MAX=1 << 48, KIND_NUM={},
+                  CHAIN='22222222222c', VKV='222222222222', INPUTS='5dd843bed8d1', ABI=delta.abi_digest(), BLOB_MAX=1 << 48, KIND_NUM={},
                   ANSWERS=dict(subgroup_size=64, ssbo_align=64), stage=lambda *args: None, sync_layer_directory=lambda path: None,
                   dim_byte=lambda d: 0)
         exec(compile(ast.Module(body=nodes, type_ignores=[]), 'vk_android_build.py', 'exec'), ns)
@@ -871,8 +871,10 @@ class Repair(unittest.TestCase):
             base, out = Path(d) / 'base.lib', str(Path(d) / 'dmsh_vk.lib')
             a, b, c = (f'{i:016x}' for i in (10, 11, 12))
             ma, mb, mc = spirv(12, 1), spirv(15, 2), spirv(9, 3)
-            write_lib(base, '111111111111', abi='0123456789ab', shaders=[(a, [ma], b'1234'), (b, [mb], b'')], codec=0)
+            write_lib(base, '111111111111', abi=delta.abi_digest(), shaders=[(a, [ma], b'1234'), (b, [mb], b'')], codec=0, chain='11111111111c')   # an older chain and Vulkan version, this ABI: the CI6 library a repair reuses
             old = delta.Library(str(base))
+            self.assertEqual((old.chain, old.version, old.abi), ('11111111111c', '111111111111', delta.abi_digest()))
+            self.assertNotEqual(old.chain, ns['CHAIN']); self.assertNotEqual(old.version, ns['VKV'])
             plan = delta.repair_keys([a, b, c], old.index, {a: 'cs', b: 'cs', c: 'cs'}, {}, None, {}, None, {})
             self.assertEqual(plan['closure'], {c})
             results = []
@@ -884,7 +886,7 @@ class Repair(unittest.TestCase):
             results.append((c, 'ok', '', (new, [(0, len(mc), mc, VK['CODEC_RAW'], None)])))
             ns['_write_library'](results, out, False, None)
             lib = delta.Library(out)
-            self.assertEqual((lib.version, lib.abi, lib.ne), ('222222222222', '0123456789ab', 3), 'the merged library is this version')
+            self.assertEqual((lib.chain, lib.version, lib.abi, lib.ne), ('22222222222c', '222222222222', delta.abi_digest(), 3), 'the merged library is this version')
             self.assertEqual(lib.entry(lib.index[a])[-1][0][2], ma)
             self.assertEqual(lib.entry(lib.index[a])[3], b'1234')
             self.assertEqual(lib.entry(lib.index[b])[-1][0][2], mb)
@@ -893,6 +895,9 @@ class Repair(unittest.TestCase):
             self.assertIn('never a silent full retranslation', source)
             self.assertIn('[re4-repair-v1] base=', source); self.assertIn('full:no', source)
             self.assertIn("len(REPAIR['closure']) * 4 > len(keys)", source, 'the whole closure, not only the failed set, is bounded to a quarter')
+            repair = source[source.index("if _repair_lib:"):source.index("elif MANIFEST:")]
+            self.assertIn('if _L.abi != ABI:', repair, 'a repair base is accepted by ABI')
+            self.assertNotIn('_L.chain', repair); self.assertNotIn('_L.version !=', repair)   # never by chain or Vulkan version: an older same-ABI library is the whole point
 
 
 if __name__ == '__main__':
