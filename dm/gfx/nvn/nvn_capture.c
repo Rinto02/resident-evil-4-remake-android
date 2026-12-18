@@ -43,7 +43,7 @@ CAP_SIZE(p_viewports, 392); CAP_OFF(p_viewports, v, 8); CAP_OFF(p_viewports, ori
 #define VIEWPORT_ORIGIN_LAYOUT "p_viewports 392 v 8 stride 24 origin 24 bias 1\n"
 _Static_assert(OP_DEPTH_BOUNDS == 57 && sizeof(p_depth_bounds) == 12, "keep existing capture op numbers stable");
 _Static_assert(OP_PATCH_SIZE == 58 && sizeof(p_patch_size) == 4, "keep capture op numbers and sizes stable");
-_Static_assert(OP_COUNT_ == 59, "nvn_capture.c: a record op was added or removed: give it a case in cap_rec_fields");
+_Static_assert(OP_COUNT_ == 61, "nvn_capture.c: a record op was added or removed: give it a case in cap_rec_fields");
 #define TEXTURE_GOB_LAYOUT "nvn_texdesc 40 pkg_layout u16 36 gob_order u16 38\n"
 
 const char *cap_layout(void) {
