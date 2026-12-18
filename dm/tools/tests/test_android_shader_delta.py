@@ -862,14 +862,19 @@ class Repair(unittest.TestCase):
 
     def test_noslot_keys_selects_reg_minus2(self):
         # [re4-literal-base-v1] an older library's SBUF_UBO reg -2 entry (a c[1] pair read as an address) is retranslated by a
-        # repair, beside the kind-SBUF BF_NOSLOT entries [re4-storage-v1]; an ordinary SBUF_UBO / SBUF entry is reused
+        # repair, beside the kind-SBUF BF_NOSLOT entries [re4-storage-v1] and the kind-IMG BF_NOSLOT ones [re4-imgpush-v2] (a pushed
+        # c[24] image handle the older decode left no-slot; the current decode records it IMG_UBO reg 21); an ordinary SBUF_UBO / SBUF /
+        # IMG / IMG_UBO entry is reused
         def bind_rec(kind, flags, reg):
             return struct.pack('<BBHBBHhHBBhHHI', kind, 7, 0, 0, flags, 1, reg, 0, 0, 0, -1, 0xFFFF, 0, 0)
         rows = [(f'{1:016x}', bind_rec(VK['KIND_SBUF_UBO'], VK['BF_RW'], -2)),       # the reg -2 entry: selected
                 (f'{2:016x}', bind_rec(VK['KIND_SBUF'], VK['BF_NOSLOT'], -1)),      # no-slot SBUF: selected, as before
                 (f'{3:016x}', bind_rec(VK['KIND_SBUF_UBO'], VK['BF_RW'], 2)),        # a uniform bank's address: reused
                 (f'{4:016x}', bind_rec(VK['KIND_SBUF_UBO'], 0, 21)),                 # the pushed c[24] space: reused
-                (f'{5:016x}', bind_rec(VK['KIND_SBUF'], VK['BF_RW'], 3))]            # a c0 slot: reused
+                (f'{5:016x}', bind_rec(VK['KIND_SBUF'], VK['BF_RW'], 3)),            # a c0 slot: reused
+                (f'{6:016x}', bind_rec(VK['KIND_IMG'], VK['BF_NOSLOT'] | VK['BF_RW'], -1)),  # no-slot IMG (cp_i_cb24_*): selected
+                (f'{7:016x}', bind_rec(VK['KIND_IMG'], VK['BF_RW'], 2)),             # an image slot: reused
+                (f'{8:016x}', bind_rec(VK['KIND_IMG_UBO'], VK['BF_RW'], 21))]        # the pushed handle decoded: reused
         entries, binds = bytearray(), bytearray()
         for i, (key, rec) in enumerate(rows):
             binds += rec
@@ -884,8 +889,8 @@ class Repair(unittest.TestCase):
             path.write_bytes(head + entries + binds + b'\0' * (blo - mo))
             lib = delta.Library(str(path))
             try:
-                self.assertEqual(lib.noslot_keys(), {f'{1:016x}', f'{2:016x}'},
-                                 'reg -2 and no-slot SBUF entries are retranslated, the rest reused')
+                self.assertEqual(lib.noslot_keys(), {f'{1:016x}', f'{2:016x}', f'{6:016x}'},
+                                 'reg -2, no-slot SBUF and no-slot IMG entries are retranslated, the rest reused')
             finally:
                 lib.close()
 

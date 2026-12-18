@@ -70,6 +70,16 @@ void dm_push_reg21_stats_get(dm_push_reg21_stats *out) {
         for (int c = 0; c < 3; c++) out->first[k][c] = atomic_load_explicit(&g_reg21_first[k][c], memory_order_relaxed);
     }
 }
+// The [re4-imgpush-v2] bind counters (push_blocks.h): an image handle the game pushed, by kind. Any walking thread, counts only
+static _Atomic uint64_t g_imgpush_seen[2], g_imgpush_nonzero[2], g_imgpush_zero[2], g_imgpush_oob[2];
+void dm_imgpush_stats_get(dm_imgpush_stats *out) {
+    for (int k = 0; k < 2; k++) {
+        out->seen[k] = atomic_load_explicit(&g_imgpush_seen[k], memory_order_relaxed);
+        out->nonzero[k] = atomic_load_explicit(&g_imgpush_nonzero[k], memory_order_relaxed);
+        out->zero[k] = atomic_load_explicit(&g_imgpush_zero[k], memory_order_relaxed);
+        out->oob[k] = atomic_load_explicit(&g_imgpush_oob[k], memory_order_relaxed);
+    }
+}
 // The [re4-pool-base-v1] counters (vka_bind.h): c2 fields based for a pool reader, and sampler fields no 12-bit field can hold based
 static _Atomic uint64_t g_pool_tex_based, g_pool_samp_based, g_pool_tex_overflow, g_pool_samp_overflow;
 void vka_pool_base_stats_get(vka_pool_base_stats *out) {
@@ -158,7 +168,21 @@ int vka_walk(const vka_bstate *s, int st, const dmsh_vk_entry *e, const dmsh_vk_
                 break; }
             case DMSH_VK_KIND_IMG_UBO: {   // the image handle the game keeps in its uniform buffer (Unreal Engine 5 on the Switch 2: c[3]), read at bind time as tex_ubo's
                 int one = b->flags & VKA_IMAGE_UNIFORM_INDEX;
-                uint32_t handle = noslot ? 0 : (uint32_t)ubo_word(s, st, reg, b->off + (one ? 0 : ubo_elem(b, k)), 4, rd, ctx);
+                uint32_t handle = 0;
+                if (!noslot && reg == DM_PUSH_SBUF_UBO_REG) {
+                    // [re4-imgpush-v2] The handle was pushed (c[24], push_blocks.h): the record's offset is the whole c[24] space's, its block included,
+                    // and the word there is the handle itself. Bounded by the kind's logical size, so a compute record never reads a graphics-only
+                    // block; outside it binds nothing and is counted, never a read past the state. Downstream (the texture ID, the pool base, the
+                    // uniform-index mirror) is the ordinary IMG_UBO path below, unchanged
+                    int cs = st == 5;
+                    uint32_t off = (uint32_t)b->off + (one ? 0 : ubo_elem(b, k));
+                    atomic_fetch_add_explicit(&g_imgpush_seen[cs], 1, memory_order_relaxed);
+                    if (off + 4 > dm_push_logical_size(cs)) atomic_fetch_add_explicit(&g_imgpush_oob[cs], 1, memory_order_relaxed);
+                    else {
+                        memcpy(&handle, s->push[cs] + off, 4);
+                        atomic_fetch_add_explicit(handle ? &g_imgpush_nonzero[cs] : &g_imgpush_zero[cs], 1, memory_order_relaxed);
+                    }
+                } else if (!noslot) handle = (uint32_t)ubo_word(s, st, reg, b->off + (one ? 0 : ubo_elem(b, k)), 4, rd, ctx);
                 unsigned index = handle & 0xfffff;
                 if (index >= cnt) index = cnt - 1;
                 int tid = one && k != index ? 0 : ubo_tex_id(s, handle);

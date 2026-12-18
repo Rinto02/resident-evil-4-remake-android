@@ -630,11 +630,18 @@ def sampler_half(name):
 def ubo_img(nm):
     """An image whose handle the game keeps in its own uniform buffer: <stage>_i<type>_cb<bank>_<handle> with bank 3..16 (c[3 + slot]), handle type 0 (one word,
     the low 20 bits the texture ID). Unreal Engine 5.6 on the Switch 2 keeps every image of its compute shaders there (Orbitals: cp_i_cb3_0_ … cp_i_cb3_E_, 2,820
-    compute, 50 pixel and 1 vertex shader). → (uniform slot, byte offset), or None (dmsh_build.decode_tex reads bank 2's image slots)"""
+    compute, 50 pixel and 1 vertex shader). [re4-imgpush-v2] Bank 24 is the pushed constants c[24] (DMSH_PUSH_BANK): the handle word sits in the push space
+    itself, recorded as IMG_UBO reg 21 (the same sentinel a pushed storage address takes, DM_PUSH_SBUF_UBO_REG in push_blocks.h: c[3 + 21], no uniform slot
+    is 21) at byte offset (h & 0x3fff) * 4 of the whole c[24] space, its block included, and the walker reads it there (vka_bind.c), bounded by the kind's
+    logical size. The CI32 census proved the class in this game: 21 no-slot IMG bindings in 8 compute shaders, cp_i_cb24_40/44/46/48/4A (offsets
+    0x100..0x128, inside the compute space), left unbound until now. Banks 17..23 and 25..29 are no slot and no push space: None, as any other bank outside
+    3..16 and 24. → (uniform slot, byte offset), or None (dmsh_build.decode_tex reads bank 2's image slots)"""
     mm = re.match(r'[a-z]+_i\w*?_cb(\d+)_([0-9A-F]+)', nm)
     if not mm: return None
     bank, h = int(mm.group(1)), int(mm.group(2), 16)
-    return (bank - 3, (h & 0x3fff) * 4) if 3 <= bank <= 16 and h >> 28 == 0 else None
+    if h >> 28: return None
+    if bank == 24: return (21, (h & 0x3fff) * 4)   # [re4-imgpush-v2] c[24]: reg 21, the push sentinel
+    return (bank - 3, (h & 0x3fff) * 4) if 3 <= bank <= 16 else None
 
 
 UBO_TABLE_MIN = 33   # a texture array from a uniform buffer this long or longer is read through the pools (vk_android_spv.py ubo_handle_tables); shorter ones stay descriptor arrays

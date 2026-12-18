@@ -15,7 +15,8 @@
 #define DM_PUSH_SIZE_GFX (DM_PUSH_BLOCKS_GFX * DMSH_PUSH_SIZE)   // the graphics c[24] space (0x600)
 #define DM_PUSH_SIZE_CS (DM_PUSH_BLOCKS_CS * DMSH_PUSH_SIZE)     // the compute one (0x200), the first bytes of a DM_PUSH_SIZE_GFX state
 // A storage buffer whose address the game pushed: the build records it as SBUF_UBO of uniform slot c[3 + reg], so c[24] is reg 21, and its byte offset
-// already holds the block (the translator's c[24] space). No uniform slot of a game is 21 (slots are 0..15)
+// already holds the block (the translator's c[24] space). No uniform slot of a game is 21 (slots are 0..15). [re4-imgpush-v2] A storage image whose
+// handle the game pushed takes the same sentinel as IMG_UBO reg 21 (vk_android_build.py ubo_img, bank 24): the handle word is in the push space itself
 #define DM_PUSH_SBUF_UBO_REG (DMSH_PUSH_BANK - 3)
 
 static inline int dm_push_blocks(int compute) { return compute ? DM_PUSH_BLOCKS_CS : DM_PUSH_BLOCKS_GFX; }
@@ -44,3 +45,7 @@ void dm_push_stats_get(dm_push_stats *out);
 // told from one naming live data without a line a draw
 typedef struct { uint64_t seen[2], nonzero[2], zero[2], oob[2], first[2][3]; } dm_push_reg21_stats;
 void dm_push_reg21_stats_get(dm_push_reg21_stats *out);
+// Bind side (vk_android/vka_bind.c): [re4-imgpush-v2] IMG_UBO reg DM_PUSH_SBUF_UBO_REG walks by kind (0 graphics, 1 compute), the pushed handle word
+// nonzero, zero, or the record's offset outside the kind's logical size. Counts only, never the handle
+typedef struct { uint64_t seen[2], nonzero[2], zero[2], oob[2]; } dm_imgpush_stats;
+void dm_imgpush_stats_get(dm_imgpush_stats *out);

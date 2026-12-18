@@ -505,6 +505,60 @@ static void test_push(void) {
         CHECK(after.first[0][c] - before.first[0][c] == 1, "reg21 first word class %d sampled once in 64: %llu", c,
               (unsigned long long)(after.first[0][c] - before.first[0][c]));
     }
+    // [re4-imgpush-v2] Image handles the game pushed (IMG_UBO reg 21, cp_i_cb24_*): the handle word in the push space itself, bounded by the kind's
+    // logical size, then the ordinary IMG_UBO downstream (texture ID with the pool base). A zero, an offset outside the kind, and a no-slot record
+    // bind nothing; only the first two are counted
+    {
+        uint32_t ih;
+        s.tex_base = 100;
+        ih = 17 | 4u << 20; memcpy(s.push[1] + 0x100, &ih, 4);   // cp_i_cb24_40
+        ih = 0; memcpy(s.push[1] + 0x110, &ih, 4);                // cp_i_cb24_44, pushed zero
+        ih = 23; memcpy(s.push[1] + 0x1fc, &ih, 4);               // the compute space's last word
+        ih = 29; memcpy(s.push[1] + 0x200, &ih, 4);               // a graphics-only block a compute record must never read
+        ih = 31; memcpy(s.push[0] + 0x510, &ih, 4);
+        ih = 37; memcpy(s.push[0] + 0x5fc, &ih, 4);               // the graphics space's last word
+        dm_imgpush_stats ib, ia; dm_imgpush_stats_get(&ib);
+        dmsh_vk_bind icb[] = {
+            {.kind = DMSH_VK_KIND_IMG_UBO, .desc = 3, .binding = 0, .count = 1, .reg = DM_PUSH_SBUF_UBO_REG, .off = 0x100, .flags = DMSH_VK_BF_RW, .dim = 2},
+            {.kind = DMSH_VK_KIND_IMG_UBO, .desc = 3, .binding = 1, .count = 1, .reg = DM_PUSH_SBUF_UBO_REG, .off = 0x110, .flags = DMSH_VK_BF_RW, .dim = 2},
+            {.kind = DMSH_VK_KIND_IMG_UBO, .desc = 3, .binding = 2, .count = 1, .reg = DM_PUSH_SBUF_UBO_REG, .off = 0x1fc, .flags = DMSH_VK_BF_RW, .dim = 2},
+            {.kind = DMSH_VK_KIND_IMG_UBO, .desc = 3, .binding = 3, .count = 1, .reg = DM_PUSH_SBUF_UBO_REG, .off = 0x200, .flags = DMSH_VK_BF_RW, .dim = 2},
+            {.kind = DMSH_VK_KIND_IMG_UBO, .desc = 3, .binding = 4, .count = 1, .reg = DM_PUSH_SBUF_UBO_REG, .off = 0x100, .flags = DMSH_VK_BF_RW | DMSH_VK_BF_NOSLOT, .dim = 2},
+        };
+        dmsh_vk_entry ice = {.stage = DMSH_VK_STAGE_CS, .bind_count = sizeof icb / sizeof *icb};
+        n = vka_walk(&s, 5, &ice, icb, DMSH_VK_SSBO_ALIGN, 64, rd, NULL, r, 16, NULL, why, sizeof why);
+        CHECK(n == 5 && r[0].what == VKA_R_IMG && r[0].tid == 117 && r[1].what == VKA_R_NULL && r[2].what == VKA_R_IMG && r[2].tid == 123
+              && r[3].what == VKA_R_NULL && r[4].what == VKA_R_NULL,
+              "imgpush compute: pushed handle with pool base, zero, last word, graphics block refused, no-slot: %d %d/%d %d %d/%d %d %d (%s)",
+              n, r[0].what, r[0].tid, r[1].what, r[2].what, r[2].tid, r[3].what, r[4].what, why);
+        dmsh_vk_bind igb[] = {
+            {.kind = DMSH_VK_KIND_IMG_UBO, .desc = 3, .binding = 256, .count = 1, .reg = DM_PUSH_SBUF_UBO_REG, .off = 0x510, .flags = DMSH_VK_BF_RW, .dim = 2},
+            {.kind = DMSH_VK_KIND_IMG_UBO, .desc = 3, .binding = 257, .count = 1, .reg = DM_PUSH_SBUF_UBO_REG, .off = 0x5fc, .flags = DMSH_VK_BF_RW, .dim = 2},
+            {.kind = DMSH_VK_KIND_IMG_UBO, .desc = 3, .binding = 258, .count = 1, .reg = DM_PUSH_SBUF_UBO_REG, .off = 0x600, .flags = DMSH_VK_BF_RW, .dim = 2},
+        };
+        dmsh_vk_entry ige = {.stage = DMSH_VK_STAGE_FS, .bind_count = sizeof igb / sizeof *igb};
+        n = vka_walk(&s, 1, &ige, igb, DMSH_VK_SSBO_ALIGN, 64, rd, NULL, r, 16, NULL, why, sizeof why);
+        CHECK(n == 3 && r[0].what == VKA_R_IMG && r[0].tid == 131 && r[1].what == VKA_R_IMG && r[1].tid == 137 && r[2].what == VKA_R_NULL,
+              "imgpush graphics: block 5, the last word, past the space binds nothing: %d %d/%d %d/%d %d (%s)",
+              n, r[0].what, r[0].tid, r[1].what, r[1].tid, r[2].what, why);
+        // An array's elements keep the ordinary IMG_UBO stride (ubo_elem: 8 bytes), each bounded and counted on its own
+        ih = 41; memcpy(s.push[1] + 0x120, &ih, 4);
+        ih = 43; memcpy(s.push[1] + 0x128, &ih, 4);
+        dmsh_vk_bind iab = {.kind = DMSH_VK_KIND_IMG_UBO, .desc = 3, .binding = 0, .count = 2, .reg = DM_PUSH_SBUF_UBO_REG, .off = 0x120, .flags = DMSH_VK_BF_RW, .dim = 2};
+        dmsh_vk_entry iae = {.stage = DMSH_VK_STAGE_CS, .bind_count = 1};
+        n = vka_walk(&s, 5, &iae, &iab, DMSH_VK_SSBO_ALIGN, 64, rd, NULL, r, 16, NULL, why, sizeof why);
+        CHECK(n == 2 && r[0].what == VKA_R_IMG && r[0].tid == 141 && r[1].what == VKA_R_IMG && r[1].tid == 143,
+              "imgpush array elements at the IMG_UBO stride: %d %d/%d %d/%d (%s)", n, r[0].what, r[0].tid, r[1].what, r[1].tid, why);
+        dm_imgpush_stats_get(&ia);
+        CHECK(ia.seen[0] - ib.seen[0] == 3 && ia.nonzero[0] - ib.nonzero[0] == 2 && ia.zero[0] - ib.zero[0] == 0 && ia.oob[0] - ib.oob[0] == 1
+              && ia.seen[1] - ib.seen[1] == 6 && ia.nonzero[1] - ib.nonzero[1] == 4 && ia.zero[1] - ib.zero[1] == 1 && ia.oob[1] - ib.oob[1] == 1,
+              "the imgpush proof counters by kind: gfx %llu/%llu/%llu/%llu cs %llu/%llu/%llu/%llu",
+              (unsigned long long)(ia.seen[0] - ib.seen[0]), (unsigned long long)(ia.nonzero[0] - ib.nonzero[0]),
+              (unsigned long long)(ia.zero[0] - ib.zero[0]), (unsigned long long)(ia.oob[0] - ib.oob[0]),
+              (unsigned long long)(ia.seen[1] - ib.seen[1]), (unsigned long long)(ia.nonzero[1] - ib.nonzero[1]),
+              (unsigned long long)(ia.zero[1] - ib.zero[1]), (unsigned long long)(ia.oob[1] - ib.oob[1]));
+        s.tex_base = 0;
+    }
     CHECK(VKA_BF_ATOMIC64 == 32 && !(VKA_BF_ATOMIC64 & (DMSH_VK_BF_RW | DMSH_VK_BF_ATOMIC | DMSH_VK_BF_FETCH1D | DMSH_VK_BF_NOSLOT | DMSH_VK_BF_SAMP_RAW | VKA_IMAGE_UNIFORM_INDEX)),
           "the atomic64 binding bit is 32 and free");
 }

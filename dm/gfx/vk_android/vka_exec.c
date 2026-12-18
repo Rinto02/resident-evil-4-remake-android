@@ -102,10 +102,12 @@ extern uint64_t vka_n_rp, vka_n_bar, vka_n_sbar; static uint64_t g_n_ub, g_n_sub
 static uint64_t g_n_bcopy, g_n_bfill, g_n_tcopy, g_n_reports, g_n_gbar, g_n_pushrec;   // records replayed, for the hang record (exec: buffer copy / fill, texture copies, counter reports, the game's own barriers, push constants; g_n_ub is the inline updates). g_stat_ops counts clears and copies together and g_stat_skipped only DrawTexture, so neither could say what a stuck submission held
 // The [re4-push-v1] proof (push_blocks.h): pushes accepted by kind and block and the invalid ones dropped (hle_nvn.c), and the storage buffer addresses read back out of
 // c[24] at a walk (vka_bind.c reg 21). Counts only, no addresses; every 300 frames while anything was pushed, and with a GPU hang, so a run says whether the further
-// blocks landed and were read without a line a push
+// blocks landed and were read without a line a push. [re4-imgpush-v2] The image handles read back out of c[24] (IMG_UBO reg 21) get their own line on the same
+// cadence, only while any was seen: seen/nonzero/zero/oob by kind, so a run says whether the pushed handles landed and bound
 static void push_proof_log(const char *when) {
-    dm_push_stats a; dm_push_reg21_stats r; dm_push_stats_get(&a); dm_push_reg21_stats_get(&r);
-    uint64_t any = a.invalid[0] + a.invalid[1] + r.seen[0] + r.seen[1];
+    dm_push_stats a; dm_push_reg21_stats r; dm_imgpush_stats im;
+    dm_push_stats_get(&a); dm_push_reg21_stats_get(&r); dm_imgpush_stats_get(&im);
+    uint64_t any = a.invalid[0] + a.invalid[1] + r.seen[0] + r.seen[1] + im.seen[0] + im.seen[1];
     for (int k = 0; k < 2; k++) for (int b = 0; b < DM_PUSH_BLOCKS_GFX; b++) any += a.accepted[k][b];
     if (!any) return;
     VLOG("[re4-push-v1] %s: graphics blocks %llu/%llu/%llu/%llu/%llu/%llu invalid %llu, compute blocks %llu/%llu invalid %llu; reg21 graphics seen %llu nonzero %llu zero %llu oob %llu first unreadable/zero/nonzero %llu/%llu/%llu, compute seen %llu nonzero %llu zero %llu oob %llu first %llu/%llu/%llu (first word sampled 1 in 64)",
@@ -116,6 +118,10 @@ static void push_proof_log(const char *when) {
          (unsigned long long)r.first[0][0], (unsigned long long)r.first[0][1], (unsigned long long)r.first[0][2],
          (unsigned long long)r.seen[1], (unsigned long long)r.nonzero[1], (unsigned long long)r.zero[1], (unsigned long long)r.oob[1],
          (unsigned long long)r.first[1][0], (unsigned long long)r.first[1][1], (unsigned long long)r.first[1][2]);
+    if (im.seen[0] || im.seen[1])
+        VLOG("[re4-imgpush-v2] %s: graphics seen %llu nonzero %llu zero %llu oob %llu, compute seen %llu nonzero %llu zero %llu oob %llu",
+             when, (unsigned long long)im.seen[0], (unsigned long long)im.nonzero[0], (unsigned long long)im.zero[0], (unsigned long long)im.oob[0],
+             (unsigned long long)im.seen[1], (unsigned long long)im.nonzero[1], (unsigned long long)im.zero[1], (unsigned long long)im.oob[1]);
 }
 static _Atomic uint64_t g_fstart[64], g_fstart_f[64];   // when the replay began recording each frame's first submission (its number mod 64): the adaptive floor's spans
 static uint64_t g_job_frame; static int g_job_frame_set;   // the frame of the submission the worker replays (vka_exec_sub_frame)

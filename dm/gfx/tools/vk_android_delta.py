@@ -178,9 +178,11 @@ class Library:
         return c1, offsets
 
     def noslot_keys(self):
-        """Keys whose entry holds a kind-SBUF BF_NOSLOT binding [re4-storage-v1], or a kind-SBUF_UBO reg -2 binding: the slot decode
-        failed at translation, or the entry is an older library's c[1]-pair storage ([re4-literal-base-v1]: c[1] is a literal segment,
-        never a base, and the host no longer reads a reg -2 pair), so a repair must retranslate them (and print the census) instead of
+        """Keys whose entry holds a kind-SBUF BF_NOSLOT binding [re4-storage-v1], a kind-SBUF_UBO reg -2 binding, or a kind-IMG
+        BF_NOSLOT binding [re4-imgpush-v2]: the slot decode failed at translation, or the entry is an older library's c[1]-pair storage
+        ([re4-literal-base-v1]: c[1] is a literal segment, never a base, and the host no longer reads a reg -2 pair), or its image handle
+        sits in the pushed constants c[24] and the older decode left it no-slot (the CI32 census: 21 such bindings in 8 compute shaders,
+        cp_i_cb24_*; the current decode records them IMG_UBO reg 21), so a repair must retranslate them (and print the census) instead of
         reusing them byte for byte forever. The bind record's reg is the int16 at byte 8 (dmsh_abi_vk.h dmsh_vk_bind)"""
         out=set()
         for i in range(self.ne):
@@ -189,7 +191,7 @@ class Library:
             if b0+bc>self.nb: raise ValueError(f'{self.path}: entry {key:016x} out of range')
             for j in range(b0,b0+bc):
                 b=self.m[self.bo+VK['BIND_SIZE']*j:self.bo+VK['BIND_SIZE']*(j+1)]
-                if (b[0]==VK['KIND_SBUF'] and b[5]&VK['BF_NOSLOT']) or \
+                if (b[0] in (VK['KIND_SBUF'], VK['KIND_IMG']) and b[5]&VK['BF_NOSLOT']) or \
                         (b[0]==VK['KIND_SBUF_UBO'] and struct.unpack_from('<h',b,8)[0]==-2): out.add(f'{key:016x}'); break
         return out
 
