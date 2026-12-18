@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <math.h>
 #include "../../gfx/vk_android/vka_dlss_tm.h"
+#include "../../gfx/vk_android/gsr2/gsr2_ycocg.h"   // [re4-gsr2-range-v1]: the shaders' own encode/decode
 
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -28,6 +29,20 @@ int main(void) {
             float back = m / (1.0f - m) / e;                     // RCAS: inverse tonemap, then unscale
             CHECK(fabsf(back - c) <= 0.001f * (1.0f + c), "round trip c %g e %g -> %g", c, e, back);
         }
+    // GSR2's YCoCg round trip ([re4-gsr2-range-v1]): exact past 1, where convert's old 0..1 chroma clamp and
+    // upscale's old 0..1 scene clamp truncated an LDR float picture (e.g. (4, 2, 0) came back (1, 1, 1) after
+    // both clamps: desaturated, dark). Stored chroma is Co/Cg - 0.5, as the RGBA16F images hold it
+    CHECK(gsr2_scene_hi(1) == 1.0f && gsr2_scene_hi(0) == 65504.0f, "scene hi: tonemapped 1, LDR 65504 (RCAS's clamp)");
+    static const float rgb[][3] = {{0, 0, 0}, {0.2f, 0.4f, 0.9f}, {1, 1, 1}, {4, 2, 0}, {0.2f, 3, 0.1f}, {10, 0.5f, 8},
+                                   {5, 5, 5}, {0, 0, 7}, {64, 32, 1}, {1000, 2, 900}, {65504, 0, 0}, {0, 65504, 0}};
+    for (unsigned i = 0; i < sizeof rgb / sizeof *rgb; i++) {
+        float r = rgb[i][0], g = rgb[i][1], b = rgb[i][2];
+        float y = gsr2_y(r, g, b), co = gsr2_co(r, g, b) - 0.5f, cg = gsr2_cg(r, g, b) - 0.5f;
+        float tol = 0.001f * (1.0f + r + g + b);
+        CHECK(fabsf(gsr2_dec_r(y, co, cg) - r) <= tol && fabsf(gsr2_dec_g(y, co, cg) - g) <= tol && fabsf(gsr2_dec_b(y, co, cg) - b) <= tol,
+              "YCoCg round trip (%g, %g, %g) -> (%g, %g, %g)", r, g, b, gsr2_dec_r(y, co, cg), gsr2_dec_g(y, co, cg), gsr2_dec_b(y, co, cg));
+        CHECK(fabsf(co) <= 32752.5f && fabsf(cg) <= 32752.5f, "stored chroma of (%g, %g, %g) inside half's range: %g %g", r, g, b, co, cg);
+    }
     if (fails) { printf("t_android_dlsstm: %d failures\n", fails); return 1; }
     printf("t_android_dlsstm: ok\n");
     return 0;

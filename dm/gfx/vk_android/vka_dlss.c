@@ -5,7 +5,8 @@
 //       (vka_dlss_tm.h; DM_VK_DLSS_TM overrides the flag). An LDR input is not tonemapped. EASU's sampling position follows the frame's sub-pixel jitter (nvnDlssParametersSetJitterOffset; DM_VK_DLSS_UNJITTER,
 //       default 1), so a still edge lands on the same output pixels every frame instead of crawling.
 //   3 = Snapdragon GSR2 3-pass (the default; BSD-3-Clause shaders in gsr2/, LICENSE there): convert, activate (depth clip, luma history), upscale (history
-//       accumulation: the temporal anti-aliasing DLSS did), then RCAS and the tonemap undone. DM_VK_GSR2_CLARITY 0..4 (default 2) picks the row c0..c4 of G_TUNES (c2 is m2),
+//       accumulation: the temporal anti-aliasing DLSS did), then RCAS and the tonemap undone. Its YCoCg chroma and scene colour keep the input's range
+//       ([re4-gsr2-range-v1], gsr2/gsr2_ycocg.h), as FSR 1/RCAS do: an LDR float picture past 1 is not clamped to 0..1. DM_VK_GSR2_CLARITY 0..4 (default 2) picks the row c0..c4 of G_TUNES (c2 is m2),
 //       from more history (steadier) to less ghosting; DM_VK_GSR2_TUNE (0..7) forces a row; DM_VK_GSR2_VREJ / _VLO / _VK / _SFCAP / _MVNEAR / _BOXMOTW / _BSMOV override fields.
 // The colour is read through the input texture's own view format (sfmt; vka_exec.c dlss_eval takes it from the texture, as an image may be shared by a texture and
 // its sRGB twin), so an sRGB input arrives linear; RCAS sRGB-encodes for an sRGB output (enc), which the replay stores as its UNORM twin.
@@ -27,6 +28,9 @@
 
 static const uint32_t vka_gsr2_convert[] =
 #include "gsr2_convert_words.h"
+;
+static const uint32_t vka_gsr2_upscale[] =   // gsr2/gsr2_upscale.comp, likewise ([re4-gsr2-range-v1]: no longer precompiled in vka_gsr2_spv.h)
+#include "gsr2_upscale_words.h"
 ;
 static const uint32_t vka_dlss_prep[] =   // fsr/dlss_prep.comp, compiled at build time (gsr2/convert_shader.cmake)
 #include "dlss_prep_words.h"
@@ -89,7 +93,7 @@ static int dl_ready(void) {
     if (r) { VRED("DLSS stand-in: pipelines %d: the bilinear blit instead", r); return 0; }
     VkFormatProperties fp; vk.vkGetPhysicalDeviceFormatProperties(V.pd, VK_FORMAT_R16G16B16A16_SFLOAT, &fp);
     if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) || !(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT)) { VRED("DLSS stand-in: RGBA16F is no storage image / blit source here: the bilinear blit instead"); return 0; }
-    VLOG("DLSS stand-in: FSR 1 and Snapdragon GSR2 3-pass pipelines ready (GSR2: BSD-3-Clause, dm/gfx/vk_android/gsr2/LICENSE)");
+    VLOG("[re4-gsr2-range-v1] DLSS stand-in: FSR 1 and Snapdragon GSR2 3-pass pipelines ready (GSR2 chroma/scene range preserved, gsr2_ycocg.h; BSD-3-Clause, dm/gfx/vk_android/gsr2/LICENSE)");
     D.state = 1; return 1;
 }
 static void wimg_free(void *p) { wimg *w = p; vk.vkDestroyImageView(V.dev, w->view, NULL); vk.vkDestroyImage(V.dev, w->img, NULL); vk.vkFreeMemory(V.dev, w->mem, NULL); free(p); }
@@ -225,6 +229,8 @@ int vka_dlss_run(VkCommandBuffer cb, const p_dlss *o, int mode, vka_img *s, uint
             vka_barrier(cb);
             if (D.lmode != 3) VLOG("DLSS stand-in: GSR2 depth VkFormat %d %ux%u, motion VkFormat %d %ux%u, colour VkFormat %d %ux%u, mv scale %.1f %.1f, flags %#x",
                                     di->f.vk, di->w, di->h, mi->f.vk, mi->w, mi->h, s->f.vk, s->w, s->h, o->mv[0], o->mv[1], o->flags);
+            if (D.lmode != 3)   // proof the range fix is the path running, sparse (first GSR2 evaluation / switch back): the scene hi RCAS also uses
+                VLOG("[re4-gsr2-range-v1] GSR2 range preserved: tm %d, scene hi %.0f, chroma unclamped (evaluations %llu)", tm.tm, tm.tm ? 1.0 : 65504.0, (unsigned long long)D.n);
             // The tune: DM_VK_GSR2_TUNE when set (0..7, dev A/B), else the clarity step (the launcher's Motion clarity slider, DM_VK_GSR2_CLARITY 0..4, default 2 = m2)
             int ti = VKA_ENV("DM_VK_GSR2_TUNE", -1), cl = VKA_ENV("DM_VK_GSR2_CLARITY", 2); cl = cl < 0 ? 0 : cl > 4 ? 4 : cl;
             if (ti < 0 || ti >= G_NT) ti = G_CLARITY0 + cl;
