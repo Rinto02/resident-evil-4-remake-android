@@ -200,6 +200,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
                     context.Store(StorageKind.SharedMemory, mesh.PrimitiveMemoryId, context.BitwiseAnd(address, Const(mesh.PrimitiveWords - 1)), context.BitwiseAnd(value, Const(0xff)));
                     break;
             }
+        }
+
         // [re4-mesh5-v1] A mesh program's AoS vertex-record address (0xb8) as its SoA plane word, after InstEmitAmpereMem.cs
         // AosToSoa: vertex v's n per-vertex components at aos + 4n*v + 4c, aos the end of the SoA area (PlaneWords words in
         // this layout: vertex chunks then per-primitive chunks), n = Planes.Length. An address outside the records passes
