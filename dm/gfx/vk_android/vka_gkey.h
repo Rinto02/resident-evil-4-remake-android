@@ -15,7 +15,7 @@ typedef struct {   // what a graphics pipeline is made from beyond its shaders a
     uint16_t adv[8];                  // [re4-batch2-v1] advanced blend per attachment: NVN mode (6 bits) | adv_npm<<6 | adv_ovl<<7; 0 = ordinary
     uint32_t sample_mask;             // [re4-batch2-v1] NVN SetSampleMask (0xffffffff = all)
     uint32_t cons_dilate_bits;        // [re4-batch2-v1] conservative dilate float bits
-    uint8_t conservative, pad_b2[3];  // 0 off, 1 overestimate, 2 underestimate
+    uint8_t conservative, provoking, float_clamp, pad_b2;  // conservative 0 off, 1 overestimate, 2 underestimate; [re4-batch4-v1] provoking 0 first / 1 last, float_clamp the game's SetFloatBlendClamp (in the old padding: offsets unchanged)
     uint32_t vin_static;              // no vertex input dynamic state: the attributes and bindings below are part of the pipeline
     struct { uint32_t fmt, offset; uint8_t binding, used, pad[2]; } va[32];   // by location
     struct { uint32_t stride, divisor; uint8_t used, pad[3]; } vb[33];         // by binding (stream; VI.zb = the default buffer of inputs no attribute feeds, vka_vdef.h)

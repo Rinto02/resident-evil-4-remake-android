@@ -2,8 +2,10 @@
 """[re4-iface-v1] Ampere indexed attributes and derivative masks through the offline translator (arch sm86):
 a physical ALD / AST of four components addresses Ra + index * 4 - 0x80, imm11 dropped ([re4-batch2-v1]:
 CI35 component 0 correct proved Ra already carries the whole address; adding imm11 shifted every component),
-and FSWZADD masks 0x66 / 0x5a over a quad shuffle fold to DPdx / DPdy (the
-Maxwell masks 0x99 / 0xa5 already did; the Ampere complements ran unfolded). Synthetic instructions only.
+and FSWZADD over a quad shuffle never folds to DPdx / DPdy on Ampere ([re4-batch4-v1]:
+the complement masks 0x66 / 0x5a folded by [re4-iface-v1] are the exact negation of the
+Maxwell masks through the swizzle-add coefficients, so the fold flipped the sign; the
+unfolded shuffle + FSWZADD is what the hardware computes). Synthetic instructions only.
 Set DMSH_TEST_XLATE to the offline translator."""
 import json, os, struct, subprocess, tempfile, unittest
 from pathlib import Path
@@ -119,12 +121,14 @@ class IfaceV1(unittest.TestCase):
                 code = PS_HEADER + inst(hi, lo) + inst(*stg(6)) + inst(*EXIT)
                 self.assertEqual(133 in opcodes(self.translate(code, 'ps')), want_mul)
 
-    def test_fswzadd_ampere_masks_fold(self):
-        for lane, mask, op in ((1, 0x66, 207), (2, 0x5a, 208)):   # OpDPdx / OpDPdy
+    def test_fswzadd_ampere_never_folds(self):
+        for lane, mask in ((1, 0x66), (2, 0x5a), (1, 0x99), (2, 0xa5)):
             with self.subTest(mask=hex(mask)):
                 code = PS_HEADER + inst(*IPA_R9) + inst(*shfl_bfly(1, 9, lane))
                 code += inst(*fswzadd(6, 1, mask, 9)) + inst(*stg(6)) + inst(*EXIT)
-                self.assertIn(op, opcodes(self.translate(code, 'ps')))
+                ops = opcodes(self.translate(code, 'ps'))
+                self.assertNotIn(207, ops)   # OpDPdx
+                self.assertNotIn(208, ops)   # OpDPdy
 
 
 if __name__ == '__main__':

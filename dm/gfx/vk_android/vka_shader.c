@@ -679,9 +679,12 @@ void vka_iface_census_stats(char *out, size_t n) {
         static const char *bn[VKA_B2_N] = {"fcomp_half", "fcomp_failopen", "desc_repeat_b2", "samp_repeat", "border_custom", "border_fallback", "mirror_border",
             "clear_masked_color", "clear_masked_tex", "clear_masked_skip", "adv_ext", "adv_fallback", "sample_mask", "sample_mask_fallback",
             "conservative", "conservative_fallback", "tiled_queued", "tiled_recorded", "tiled_skip_unsafe", "tiled_skip_shape",
-            "tiled_image_comp", "tiled_store", "tiled_copy", "push_deferred", "mesh_seen", "clear_masked_stencil"};
+            "tiled_image_comp", "tiled_store", "tiled_copy", "push_deferred", "mesh_seen", "clear_masked_stencil",
+            "mirror_mode2", "adv_zero_src", "provoking_first", "provoking_last", "provoking_fallback",
+            "float_clamp", "float_clamp_draw"};   // [re4-batch4-v1] the last seven
         IF_PUT(" [re4-batch2-v1]");
         for (int i = 0; i < VKA_B2_N; i++) {
+            if (i == VKA_B4_MIRROR_MODE2) IF_PUT(" [re4-batch4-v1]");
             unsigned long long v = i == VKA_B2_PUSH_DEFERRED ? (unsigned long long)dm_push_deferred_count() : IF_GET(vka_batch2_counts[i]);
             IF_PUT(" %s=%llu", bn[i], v);
         }

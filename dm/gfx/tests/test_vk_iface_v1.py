@@ -224,9 +224,40 @@ class Batch2Split(unittest.TestCase):
         data, _ = vs_array_output()
         m = spv.Module(data)
         m.ins.insert(3, ins(spv.OP_NAME, 99, *spv.lit_string('dm_pv0'))); m.names[99] = 'dm_pv0'
-        self.assertEqual(spv.split_array_io(m), (0, 1), 'dm_pv present: refused')
+        self.assertEqual(spv.split_array_io(m), (1, 0), '[re4-batch4-v1] dm_pv present: still splits')
         self.assertIn('nonvec', delta.spv_batch2_classes(self.mutated(nonvec)))
         self.assertIn('vec4_32', delta.spv_batch2_classes(data))
+
+    def test_opposite_direction_io_splits(self):
+        # [re4-batch4-v1] a vertex input at location 0 against the output array at 0..31 is not an overlap
+        # (batch2 refused nearly every split on it); a same-direction output at 5 still refuses (above)
+        m = spv.Module(self.vs_dynamic_opposite())
+        self.assertEqual(spv.split_array_io(m), (1, 0))
+        self.assertEqual(m.io_locations(spv.SC_OUTPUT), set(range(32)) | {40})
+        validate(self, m.data())
+
+    def vs_dynamic_opposite(self):
+        data = SplitArrayIo().vs_dynamic()
+        w = list(struct.unpack(f'<{len(data) // 4}I', data))
+        for i in range(5, len(w)):   # the input's Location 41 -> 0, opposite the output array
+            if w[i] & 0xffff == 71 and w[i + 3] == 41:
+                w[i + 3] = 0
+        return struct.pack(f'<{len(w)}I', *w)
+
+    def test_deriv_class_and_tranche(self):
+        # [re4-batch4-v1] a folded OpDPdx is the deriv repair class; the tranche caps at the quarter
+        data, _ = vs_array_output()
+        w = list(struct.unpack(f'<{len(data) // 4}I', data))
+        w += [4 << 16 | 207, 4, 30, 30]   # OpDPdx (synthetic: the scan reads opcodes only)
+        self.assertIn('deriv', delta.spv_batch2_classes(struct.pack(f'<{len(w)}I', *w)))
+        self.assertNotIn('deriv', delta.spv_batch2_classes(data))
+        closure = {f'{i:016x}' for i in range(8451)}   # CI48's closure of 42,313 (quarter 10,578)
+        deriv = {f'{i:016x}' for i in range(8000, 14000)}
+        take, deferred = delta.deriv_tranche(closure, deriv, 42313)
+        self.assertEqual(len(closure | take), 10578)
+        self.assertEqual(deferred, len(deriv - closure) - len(take))
+        take, deferred = delta.deriv_tranche(closure, deriv & closure, 42313)
+        self.assertEqual((take, deferred), (set(), 0))
 
     def test_alpha_half_class(self):
         half = ps_colour([ins(spv.OP_TYPE_FLOAT, 10, 16), ins(spv.OP_TYPE_VECTOR, 11, 10, 4)], 11, caps=(9,))

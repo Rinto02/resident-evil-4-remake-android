@@ -195,6 +195,22 @@ class Library:
                         (b[0]==VK['KIND_SBUF_UBO'] and struct.unpack_from('<h',b,8)[0]==-2): out.add(f'{key:016x}'); break
         return out
 
+    def batch4_keys(self, zstd, progress=None):
+        """[re4-batch4-v1] Repair classes in the base library for the batch4 repair: 'vec4_32' unsplit exact
+        indexed IO in a stage the split runs on (vertex/geometry/pixel; a mesh array is per-vertex and never
+        splits, so selecting it would only waste the quarter), 'deriv' a pixel shader whose base module
+        carries OpDPdx/OpDPdy (207/208: the folded Ampere derivative, sign-flipped against the unfolded
+        shuffle + FSWZADD; Optimizer.cs no longer folds Ampere), plus the batch2 classes for the census
+        line. The build selects vec4_32 whole and deriv up to the quarter budget (deriv_tranche)."""
+        out = self.batch2_keys(zstd, progress=progress)
+        stage = {}
+        for i in range(self.ne):
+            o = self.eo + ENTRY.size * i
+            stage[f"{struct.unpack_from('<Q', self.m, o)[0]:016x}"] = self.m[o + 16]
+        out['vec4_32'] = {k for k in out['vec4_32'] if stage.get(k) in (VK['STAGE_VS'], VK['STAGE_GS'], VK['STAGE_FS'])}
+        out['deriv'] = {k for k in out.get('deriv', set()) if stage.get(k) == VK['STAGE_FS']}
+        return out
+
     def batch2_keys(self, zstd, progress=None):
         """[re4-batch2-v1] Repair classes in the base library, by signature: 'vec4_32' unsplit indexed IO,
         'split' dm_io variables from the previous split (their phys ALD/AST delta and split shape change),
@@ -203,7 +219,7 @@ class Library:
         indexed form is the same array IO); a module already carrying the alpha test is not reselected.
         [re4-batch3-v1] Scanned in parallel with progress: serially decompressing every VS/GS/PS/MS base
         module took minutes with no line out, so the card stood at the shader step's start (CI47, 18%)."""
-        out = {'vec4_32': set(), 'split': set(), 'nonvec': set(), 'alpha_half': set()}
+        out = {'vec4_32': set(), 'split': set(), 'nonvec': set(), 'alpha_half': set(), 'deriv': set()}   # [re4-batch4-v1] deriv
         idx = [i for i in range(self.ne)
                if self.m[self.eo + ENTRY.size * i + 16] in (VK['STAGE_VS'], VK['STAGE_GS'], VK['STAGE_FS'], VK['STAGE_MS'])]
         def scan(i):
@@ -297,6 +313,12 @@ def spv_batch2_classes(data):
         i += n
     out = set()
     if any(re.fullmatch(r'dm_io\d+', nm) for nm in names.values()): out.add('split')
+    i = 5
+    while i < len(w):   # [re4-batch4-v1] a folded derivative (OpDPdx 207 / OpDPdy 208) anywhere in the module
+        n, op = w[i] >> 16, w[i] & 0xffff
+        if not n or i + n > len(w): break
+        if op in (207, 208): out.add('deriv'); break
+        i += n
     for vid, (ptr, sc) in vars_.items():
         if sc not in (1, 3) or vid not in loc: continue
         p = types.get(ptr)
@@ -496,6 +518,21 @@ def entry_as_manifest(want, got):
     """Whether a library entry's hash (got; None when the library has no entry for the key) is what the manifest has (want: a hash, "-" for a shader that did not build
     in the Mac's build, None when the manifest does not have the key)"""
     return want == got or got is None and want in (None, '-')
+
+
+def deriv_tranche(closure_without, deriv, total):
+    """[re4-batch4-v1] How much of the derivative class a repair may also retranslate without passing the
+    quarter a repair may hold (closure * 4 <= total), pure: the derivative keys not already in the closure,
+    in key order, up to the budget the closure without them leaves. -> (selected set, deferred count). A
+    deferred shader keeps its folded derivative in the repaired library and is selected again by the next
+    repair (its signature is still there; a retranslated one has no OpDPdx left), so the class drains over
+    repairs instead of failing this one past the quarter. The vec4_32 closure it rides on is a subset of
+    CI48's (changed 7,924, closure 8,451 of 42,313, quarter 10,578), so the budget is at least the 2,127
+    CI48 left, before the split/nonvec/alpha reselection batch4 drops is counted."""
+    budget = total // 4 - len(set(closure_without))
+    rest = sorted(set(deriv) - set(closure_without))
+    take = rest[:max(budget, 0)]
+    return set(take), len(rest) - len(take)
 
 
 def repair_keys(keys, index, stage_of, facts, prev_facts, pairs, prev_pairs, vs_of, noslot=(), iface_partners=()):

@@ -132,6 +132,7 @@ typedef struct {
     int barycentric;   // VK_KHR_fragment_shader_barycentric's fragmentShaderBarycentric: pixel shaders with PerVertexKHR inputs or the barycentric built-ins (DMSH_VK_F_BARYCENTRIC) are refused without it (vka_shader.c refusal)
     int image_atomic64, image_atomic64_sparse;   // 64-bit image atomics (VKA_BF_ATOMIC64): VK_EXT_shader_image_atomic_int64 with shaderImageInt64Atomics, shaderInt64 and R64_UINT optimal storage atomics, each logged apart (vka_dev.c); sparse: R64_UINT also has a sparse 2D storage form, without which a sparse image takes no R64 view (vka_tex.c)
     int custom_border, adv_blend, conservative, mirror_clamp_edge;   // [re4-batch2-v1] VK_EXT_custom_border_color / blend_operation_advanced / conservative_rasterization, samplerMirrorClampToEdge
+    int provoking_ext, provoking_last;   // [re4-batch4-v1] VK_EXT_provoking_vertex present / its provokingVertexLast feature
     int gpl;                                        // graphics pipeline libraries with fast linking (VK_EXT_graphics_pipeline_library): a pipeline the cache lacks is linked from stage libraries at once, the optimized one made in the background (vka_pso.c)
     uint32_t max_push, max_vin_bindings, subgroup_size, subgroup_min, subgroup_max, subgroup_stages;   // subgroup_stages: VkShaderStageFlags with subgroup operations
     uint32_t subgroup_ops;   // VkSubgroupFeatureFlags (subgroupSupportedOperations)
@@ -647,6 +648,7 @@ typedef struct {
     p_prim_restart restart; int rast_discard, tf_on;
     int patch_size;
     uint32_t sample_mask; int conservative; float cons_dilate;   // [re4-batch2-v1] SetSampleMask / SetConservativeRaster*
+    int provoking_last, float_blend_clamp;   // [re4-batch4-v1] SetProvokingVertexMode (default last) / SetFloatBlendClamp
     p_tf_bind tf[4];                   // the transform feedback buffers bound (OP_TF_BIND), for vka_tf.c's captures
     int inited;
     uint32_t bind_gen;                 // raised by every state record but a uniform buffer bind (vka_draw.c's instanced runs: a draw that joins without its walk)

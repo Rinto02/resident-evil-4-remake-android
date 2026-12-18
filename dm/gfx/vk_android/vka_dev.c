@@ -246,6 +246,8 @@ static int init_once(void) {
     if (x_adv) dext[ndext++] = VK_EXT_BLEND_OPERATION_ADVANCED_EXTENSION_NAME;
     int x_cons = has_ext(de, nde, VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME);
     if (x_cons) dext[ndext++] = VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME;
+    int x_prov = has_ext(de, nde, VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);   // [re4-batch4-v1] NVN's provoking vertex (default last; Vulkan's is first)
+    if (x_prov) dext[ndext++] = VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME;
     free(de);
 
     // Every feature the device has, but robustness and capture-replay (they cost and nothing needs them); the shader side takes what it needs from the same device
@@ -264,10 +266,11 @@ static int init_once(void) {
     VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT fa64 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT};
     VkPhysicalDeviceCustomBorderColorFeaturesEXT fcb = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
     VkPhysicalDeviceBlendOperationAdvancedFeaturesEXT fadv = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BLEND_OPERATION_ADVANCED_FEATURES_EXT};
+    VkPhysicalDeviceProvokingVertexFeaturesEXT fprov = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT};   // [re4-batch4-v1]
     void *chain = placed ? &fmp : NULL;
 #define LINK(on, st) if (on) { (st).pNext = chain; chain = &(st); }
     struct { VkStructureType sType; void *pNext; VkBool32 queuePerfHint; } fph = {(VkStructureType)1000302001};   // VkPhysicalDeviceQueuePerfHintFeaturesQCOM (not in the NDK's headers yet)
-    LINK(x_vin, fvin) LINK(x_rob, frob) LINK(x_i8, fi8) LINK(x_div, fdiv) LINK(x_ph, fph) LINK(x_gpl, fgpl) LINK(x_mesh, fmesh) LINK(x_fault, ffault) LINK(x_vrs, fvrs) LINK(x_pexec, fpexec) LINK(x_xfb, fxfb) LINK(x_bary, fbary) LINK(x_a64, fa64) LINK(x_cb, fcb) LINK(x_adv, fadv)
+    LINK(x_vin, fvin) LINK(x_rob, frob) LINK(x_i8, fi8) LINK(x_div, fdiv) LINK(x_ph, fph) LINK(x_gpl, fgpl) LINK(x_mesh, fmesh) LINK(x_fault, ffault) LINK(x_vrs, fvrs) LINK(x_pexec, fpexec) LINK(x_xfb, fxfb) LINK(x_bary, fbary) LINK(x_a64, fa64) LINK(x_cb, fcb) LINK(x_adv, fadv) LINK(x_prov, fprov)
 #undef LINK
     VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .pNext = chain};
     VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &f13};
@@ -298,7 +301,10 @@ static int init_once(void) {
     V.barycentric = x_bary && fbary.fragmentShaderBarycentric;
     V.custom_border = x_cb && fcb.customBorderColors && fcb.customBorderColorWithoutFormat;   // samplers are made without a format
     V.adv_blend = x_adv; V.conservative = x_cons; V.mirror_clamp_edge = f12.samplerMirrorClampToEdge;   // Vulkan 1.2 core feature, enabled with f12
+    fprov.transformFeedbackPreservesProvokingVertex = VK_FALSE;   // [re4-batch4-v1] only the mode is needed
+    V.provoking_ext = x_prov; V.provoking_last = x_prov && fprov.provokingVertexLast;
     VLOG("[re4-batch2-v1] custom_border=%d adv_blend=%d (coherent %d) conservative=%d mirror_clamp_edge=%d", V.custom_border, V.adv_blend, (int)fadv.advancedBlendCoherentOperations, V.conservative, V.mirror_clamp_edge);
+    VLOG("[re4-batch4-v1] provoking_vertex ext=%d last_feature=%d (NVN default last, Vulkan default first)", V.provoking_ext, V.provoking_last);
     VLOG("fragment shader barycentric (VK_KHR_fragment_shader_barycentric): extension %d, fragmentShaderBarycentric %d; PerVertexKHR / barycentric pixel shaders %s (components: pixel in %u, geometry in %u, out %u, total %u)",
          x_bary, (int)fbary.fragmentShaderBarycentric,
          V.barycentric ? "run" : V.geom ? "run behind a synthetic geometry shader (DM_VK_BARY_GS; DM_VK_BARY_FLAT=1: a diagnostic Flat approximation, not fixed)" : "are refused (no geometry shaders either)",

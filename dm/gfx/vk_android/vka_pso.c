@@ -403,6 +403,7 @@ typedef struct {
     VkPipelineViewportStateCreateInfo vp; VkPipelineRasterizationStateCreateInfo rs; VkPipelineMultisampleStateCreateInfo ms; VkPipelineDepthStencilStateCreateInfo ds;
     VkPipelineColorBlendAttachmentState cb[8]; VkPipelineColorBlendStateCreateInfo bs; VkDynamicState dyn[24]; VkPipelineDynamicStateCreateInfo dy;
     VkPipelineColorBlendAdvancedStateCreateInfoEXT adv_bs; VkPipelineRasterizationConservativeStateCreateInfoEXT cons_rs; VkSampleMask sample_mask_word;   // [re4-batch2-v1]
+    VkPipelineRasterizationProvokingVertexStateCreateInfoEXT prov_rs;   // [re4-batch4-v1]
     VkFormat cf[8]; VkPipelineRenderingCreateInfo ri; VkGraphicsPipelineCreateInfo ci; int tess, mesh;   // mesh: a task / mesh pipeline (pstate_fill)
     VkDescriptorSetLayout set0;   // the layout's set 0 (the library probe's independent-sets layout)
     vka_shader *sh[VKA_NSTAGE];
@@ -531,6 +532,11 @@ static int pstate_fill(pstate *P, vka_shader *const sh[VKA_NSTAGE], const vka_la
             .conservativeRasterizationMode = k->conservative == 2 ? VK_CONSERVATIVE_RASTERIZATION_MODE_UNDERESTIMATE_EXT : VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT,
             .extraPrimitiveOverestimationSize = dil};
         P->rs.pNext = &P->cons_rs; }
+    if (V.provoking_ext) {   // [re4-batch4-v1] the game's provoking vertex; last needs the feature, else first (counted at the draw)
+        P->prov_rs = (VkPipelineRasterizationProvokingVertexStateCreateInfoEXT){VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT,
+            .pNext = (void *)P->rs.pNext,
+            .provokingVertexMode = k->provoking && V.provoking_last ? VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT : VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT};
+        P->rs.pNext = &P->prov_rs; }
     P->sample_mask_word = k->sample_mask;
     P->ms = (VkPipelineMultisampleStateCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = (VkSampleCountFlagBits)(k->samples ? k->samples : 1), .alphaToCoverageEnable = k->a2c,
         .pSampleMask = k->sample_mask != 0xffffffffu ? &P->sample_mask_word : NULL};
@@ -816,7 +822,7 @@ enum { L_VI, L_PRE, L_FS, L_FO, L_PREFS, NLIB };
 typedef struct { uint8_t topo; uint32_t vin_static; uint8_t va[sizeof(((vka_gkey *)0)->va)], vb[sizeof(((vka_gkey *)0)->vb)]; } vikey;
 // rp: with classic render passes (DM_VK_CLASSIC_RP) the shader parts are made against the pipeline's render pass (vka_rp_compat), which must be the same for every part
 // of one link; the fragment output's key holds the formats and samples that pick it
-typedef struct { VkShaderModule mod[4]; VkShaderStageFlagBits stage[4]; uint32_t pin[4]; uint8_t gl[4]; VkPipelineLayout layout; VkRenderPass rp; uint8_t depth_clamp, poly_mode, tess, vin_static, conservative; uint32_t cons_dilate_bits; } prekey;   // [re4-batch2-v1] conservative
+typedef struct { VkShaderModule mod[4]; VkShaderStageFlagBits stage[4]; uint32_t pin[4]; uint8_t gl[4]; VkPipelineLayout layout; VkRenderPass rp; uint8_t depth_clamp, poly_mode, tess, vin_static, conservative, provoking; uint32_t cons_dilate_bits; } prekey;   // [re4-batch2-v1] conservative; [re4-batch4-v1] provoking
 typedef struct { VkShaderModule mod; uint32_t pin, afunc, sample_mask; VkPipelineLayout layout; VkRenderPass rp; uint8_t samples, a2c, vin_static; } fskey;   // [re4-batch2-v1] sample mask
 typedef struct { uint32_t cfmt[8], dfmt, sfmt, sample_mask; uint16_t adv[8]; uint8_t ncolor, samples, a2c, logic_en, logic_op, vin_static, att[8][8]; } fokey;   // [re4-batch2-v1] adv + sample mask
 typedef struct { prekey pre; fskey fs; } prefskey;
@@ -971,7 +977,7 @@ static VkPipeline gpl_link_parts(pstate *P, const vka_gkey *k) {
                                           pk.pin[i] = pre[i].pNext ? ((const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo *)pre[i].pNext)->requiredSubgroupSize : 0; }
     VkRenderPass rp = P->ci.renderPass;   // (VK_NULL_HANDLE with dynamic rendering; pstate_fill sets it for classic render passes)
     pk.layout = P->ci.layout; pk.rp = rp; pk.depth_clamp = (uint8_t)P->rs.depthClampEnable; pk.poly_mode = (uint8_t)P->rs.polygonMode; pk.tess = k->patch_cp; pk.vin_static = (uint8_t)k->vin_static;
-    pk.conservative = k->conservative; pk.cons_dilate_bits = k->cons_dilate_bits;
+    pk.conservative = k->conservative; pk.cons_dilate_bits = k->cons_dilate_bits; pk.provoking = k->provoking;   // [re4-batch4-v1]
     fskey fk; memset(&fk, 0, sizeof fk);
     if (fs) { fk.mod = fs->module; fk.afunc = fs->pSpecializationInfo ? P->afunc : 0; fk.pin = fs->pNext ? ((const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo *)fs->pNext)->requiredSubgroupSize : 0; }
     fk.layout = P->ci.layout; fk.rp = rp; fk.samples = (uint8_t)P->ms.rasterizationSamples; fk.a2c = (uint8_t)P->ms.alphaToCoverageEnable; fk.vin_static = (uint8_t)k->vin_static; fk.sample_mask = k->sample_mask;

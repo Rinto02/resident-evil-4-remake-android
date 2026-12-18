@@ -178,6 +178,7 @@ void vka_dstate_reset(vka_dstate *d) {   // NVN's defaults (nvn_mtl.m state_rese
     memset(d, 0, sizeof *d); d->inited = 1;
     d->patch_size = 3;   // NVN default
     d->sample_mask = 0xffffffffu; d->conservative = 0; d->cons_dilate = 0;
+    d->provoking_last = 1; d->float_blend_clamp = 0;   // [re4-batch4-v1] NVN's initial provoking vertex is the last
     for (int i = 0; i < 8; i++) d->blend[i] = (blend_st){i, NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_ZERO, NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_ZERO, NVN_BLEND_EQUATION_ADD, NVN_BLEND_EQUATION_ADD};
     d->color = (color_st){0, NVN_LOGIC_OP_COPY, NVN_ALPHA_FUNC_ALWAYS}; d->chmask.mask = 0xffffffffu;
     d->poly = (poly_st){NVN_FACE_NONE, NVN_FRONT_FACE_CCW, NVN_POLYGON_MODE_FILL, 0};
@@ -263,6 +264,8 @@ int vka_state_op(vka_dstate *d, uint32_t op, const void *a) {
     case OP_PATCH_SIZE: d->patch_size = ((const p_patch_size *)a)->size; break;
     case OP_SAMPLE_MASK: d->sample_mask = ((const p_sample_mask *)a)->mask; break;   // [re4-batch2-v1]
     case OP_CONSERVATIVE: { const p_conservative *b = a; if (b->mode >= 0) d->conservative = b->mode; if (b->dilate >= 0) d->cons_dilate = b->dilate; break; }
+    case OP_PROVOKING: d->provoking_last = ((const p_state_int *)a)->v != 0; break;   // [re4-batch4-v1]
+    case OP_FLOAT_BLEND_CLAMP: d->float_blend_clamp = ((const p_state_int *)a)->v; vka_b2_inc(VKA_B4_FLOAT_CLAMP); break;   // recorded + counted; no Vulkan clamp (hle_nvn.c)
     case OP_RAST_DISCARD: d->rast_discard = ((const p_rast_discard *)a)->on; break;
     default: return 0;
     }
@@ -1122,6 +1125,16 @@ static int is_src1(int f) { return f >= NVN_BLEND_FUNC_SRC1_COLOR && f <= NVN_BL
 static int zero_src1(int f) { return f == NVN_BLEND_FUNC_SRC1_COLOR || f == NVN_BLEND_FUNC_SRC1_ALPHA ? NVN_BLEND_FUNC_ZERO : f == NVN_BLEND_FUNC_ONE_MINUS_SRC1_COLOR || f == NVN_BLEND_FUNC_ONE_MINUS_SRC1_ALPHA ? NVN_BLEND_FUNC_ONE : f; }
 // An advanced blend mode as fixed-function factors where one exists (nvn_mtl.m adv_blend: the Porter-Duff modes with uncorrelated overlap)
 static blend_st adv_blend(blend_st b) {
+    // [re4-batch4-v1] A blend state the game only set an advanced mode on (never SetDefaults/SetBlendFunc)
+    // carries func 0, which is no NVN blend func (the enum starts at ZERO=1): bfac(0) read as ONE for the
+    // destination too, so the fallback added src+dst. Zero src/dst take NVN's defaults, ONE / ZERO, counted.
+    if (!b.src_rgb || !b.dst_rgb || !b.src_a || !b.dst_a) {
+        vka_b2_inc(VKA_B4_ADV_ZERO_SRC);
+        if (!b.src_rgb) b.src_rgb = NVN_BLEND_FUNC_ONE;
+        if (!b.dst_rgb) b.dst_rgb = NVN_BLEND_FUNC_ZERO;
+        if (!b.src_a) b.src_a = NVN_BLEND_FUNC_ONE;
+        if (!b.dst_a) b.dst_a = NVN_BLEND_FUNC_ZERO;
+    }
     if (!b.adv) return b;
     enum { Z = NVN_BLEND_FUNC_ZERO, O = NVN_BLEND_FUNC_ONE, SA = NVN_BLEND_FUNC_SRC_ALPHA, ISA = NVN_BLEND_FUNC_ONE_MINUS_SRC_ALPHA, DA = NVN_BLEND_FUNC_DST_ALPHA, IDA = NVN_BLEND_FUNC_ONE_MINUS_DST_ALPHA };
     static const uint8_t pd[][4] = {
@@ -3185,6 +3198,10 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     if (d->sample_mask != 0xffffffffu) vka_b2_inc(VKA_B2_SAMPLE_MASK);
     if (d->conservative && V.conservative) { k.conservative = (uint8_t)d->conservative; memcpy(&k.cons_dilate_bits, &d->cons_dilate, 4); vka_b2_inc(VKA_B2_CONSERVATIVE); }
     else if (d->conservative) vka_b2_inc(VKA_B2_CONSERVATIVE_FALLBACK);
+    k.provoking = d->provoking_last ? 1 : 0; k.float_clamp = d->float_blend_clamp ? 1 : 0;   // [re4-batch4-v1]
+    vka_b2_inc(d->provoking_last ? VKA_B4_PROVOKING_LAST : VKA_B4_PROVOKING_FIRST);
+    if (d->provoking_last && !V.provoking_last) vka_b2_inc(VKA_B4_PROVOKING_FALLBACK);
+    if (d->float_blend_clamp) vka_b2_inc(VKA_B4_FLOAT_CLAMP_DRAW);
     k.patch_cp = k.topo == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST ? (uint8_t)d->patch_size : 0;
     if (k.patch_cp && d->bst[4]) {
         k.tess_mode = (uint8_t)vka_tess_mode(vka_program_tess_decl(d->bst[4], 4),

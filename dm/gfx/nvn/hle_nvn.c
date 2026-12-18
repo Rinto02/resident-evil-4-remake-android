@@ -4376,6 +4376,13 @@ NVN(nvnCommandBufferSetSampleMask, void, NVNcommandBuffer *c, int m) { REC(c, OP
 NVN(nvnCommandBufferSetConservativeRasterEnable, void, NVNcommandBuffer *c, uint32_t en) { *REC(c, OP_CONSERVATIVE, p_conservative) = (p_conservative){(en & 0xff) ? 1 : 0, -1.0f}; }
 NVN(nvnCommandBufferSetConservativeRasterDilate, void, NVNcommandBuffer *c, float d) { *REC(c, OP_CONSERVATIVE, p_conservative) = (p_conservative){-1, d}; }
 NVN_NOPROTO(nvnCommandBufferSetConservativeRasterMode, void, NVNcommandBuffer *c, int mode) { *REC(c, OP_CONSERVATIVE, p_conservative) = (p_conservative){mode == 2 ? 2 : mode == 1 ? 1 : 0, -1.0f}; }
+// [re4-batch4-v1] NVN2 state the game sets (CI48: ProvokingVertex x10, FloatBlendClamp x1, both [RED] unimplemented before).
+// ProvokingVertexMode: 0 = first vertex, 1 = last (the SDK's initial state is last; Vulkan's default without
+// VK_EXT_provoking_vertex is first, so the replay must carry it into the pipeline, vka_pso.c). FloatBlendClamp:
+// clamp a float blend's result on overflow instead of letting it become infinity; Vulkan has no fixed-function
+// equivalent, so it is recorded and counted at replay, never silently dropped or claimed clamped.
+NVN_NOPROTO(nvnCommandBufferSetProvokingVertexMode, void, NVNcommandBuffer *c, int mode) { REC(c, OP_PROVOKING, p_state_int)->v = mode == 0 ? 0 : 1; }
+NVN_NOPROTO(nvnCommandBufferSetFloatBlendClamp, void, NVNcommandBuffer *c, int on) { REC(c, OP_FLOAT_BLEND_CLAMP, p_state_int)->v = on; }
 NVN(nvnCommandBufferSetTiledCacheAction, void, NVNcommandBuffer *c, NVNtiledCacheAction a) { (void)c; (void)a; }        // Tegra tiled cache hint, no Metal equivalent
 // A bound target's contents may be discarded: they are undefined afterwards, so keeping them is correct (The Great Ace Attorney Chronicles discards colour target 0)
 NVN(nvnCommandBufferDiscardColor, void, NVNcommandBuffer *c, int i) { (void)c; (void)i; }

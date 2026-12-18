@@ -182,6 +182,7 @@ enum {
     OP_DEPTH_BOUNDS,   // SetDepthBounds (p_depth_bounds; nvn_dbnd.h)
     OP_PATCH_SIZE,   // SetPatchSize (p_patch_size)
     OP_SAMPLE_MASK, OP_CONSERVATIVE,   // [re4-batch2-v1] SetSampleMask / SetConservativeRaster* (p_sample_mask / p_conservative)
+    OP_PROVOKING, OP_FLOAT_BLEND_CLAMP,   // [re4-batch4-v1] SetProvokingVertexMode / SetFloatBlendClamp (p_state_int)
     OP_COUNT_
 };
 // Payload (immediately follows op_hdr)
@@ -204,6 +205,7 @@ typedef struct { uint32_t on, index; } p_prim_restart;
 typedef struct { int32_t size; } p_patch_size;
 typedef struct { uint32_t mask; } p_sample_mask;   // [re4-batch2-v1]
 typedef struct { int32_t mode; float dilate; } p_conservative;   // mode 0 off, 1 overestimate, 2 underestimate; dilate = extra size
+typedef struct { int32_t v; } p_state_int;   // [re4-batch4-v1] OP_PROVOKING: 0 first vertex, 1 last; OP_FLOAT_BLEND_CLAMP: the game's value
 typedef struct { int32_t on; float lo, hi; } p_depth_bounds;   // SetDepthBounds: the enable and the bounds as the game passed them (clamped and checked at replay, nvn_dbnd.h)
 typedef struct { int32_t on; } p_depth_clamp;   // SetDepthClamp: depth outside [near, far] is clamped instead of clipped (Metal's depth clip mode)
 typedef struct { int32_t first, n; uint8_t sw[16][4]; } p_vp_swizzle;   // SetViewportSwizzles: per viewport the source of clip x, y, z, w (NVNviewportSwizzle) XOR the identity (0, 2, 4, 6), so 0 = unchanged

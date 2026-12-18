@@ -316,22 +316,24 @@ def split_array_io(m, classes=(SC_INPUT, SC_OUTPUT)):
         elem = m.types[t][2]
         decos = m.decos.get(vid, {})
         # [re4-batch2-v1] Exact shape only: f32 vec4[32] at location 0. Anything else (another length, element,
-        # base, a dm_pv module, another IO footprint overlapping 0..31 or another array IO, an unsafe decoration,
-        # a vertex input past the location bound) is refused whole, never split into a guessed interface.
+        # base, a same-direction IO footprint overlapping 0..31 or another same-direction array IO, an unsafe
+        # decoration, a vertex input past the location bound) is refused whole, never split into a guessed
+        # interface. [re4-batch4-v1] Opposite-direction IO at 0..31 is not an overlap (a vertex shader's inputs
+        # against its output array, a pixel shader's colour outputs against its input array: batch2 refused
+        # nearly every split on that), and dm_pv per-vertex inputs (locations past the attributes, rewritten
+        # by per_vertex_inputs after this) do not block the split either.
         scalar = m.scalar_of(elem)
         exact = (loc == 0 and n == 32 and m.op(elem) == OP_TYPE_VECTOR and m.types[elem][3] == 4
                  and m.op(scalar) == OP_TYPE_FLOAT and m.types[scalar][2] == 32)
         safe_decos = set(decos) <= {DEC_LOCATION, 13, 14, 16, 17, 18, 0}   # Location, NoPerspective, Flat, Centroid, Sample, Invariant, RelaxedPrecision
-        dm_pv = any(name.startswith('dm_pv') for name in m.names.values())
         other_bad = False
-        for sc2 in (SC_INPUT, SC_OUTPUT):
-            for loc2, (vid2, t2) in m.io(sc2).items():
-                if vid2 == vid: continue
-                if m.op(t2) == OP_TYPE_ARRAY or (loc2 < 32 and loc2 + m.array_len(t2) > 0):
-                    other_bad = True
-                if m.model == 'vs' and sc == SC_INPUT and sc2 == SC_INPUT and loc2 >= 64:
-                    other_bad = True   # vertex input bounds
-        if not exact or not safe_decos or dm_pv or other_bad:
+        for loc2, (vid2, t2) in m.io(sc).items():   # same direction only
+            if vid2 == vid: continue
+            if loc2 < 32 and loc2 + m.array_len(t2) > 0:
+                other_bad = True
+            if m.model == 'vs' and sc == SC_INPUT and loc2 >= 64:
+                other_bad = True   # vertex input bounds
+        if not exact or not safe_decos or other_bad:
             refused += 1; continue
         # every use: access chains into it, whole loads/stores, its name/decorations/interface entry
         chains = {}   # chain id -> (index id, component id or None)

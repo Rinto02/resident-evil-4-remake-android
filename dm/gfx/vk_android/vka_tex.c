@@ -3641,8 +3641,11 @@ static VkSamplerAddressMode wrap(int w) {
     switch (w) {
     case NVN_WRAP_MODE_REPEAT: return VK_SAMPLER_ADDRESS_MODE_REPEAT; case NVN_WRAP_MODE_MIRRORED_REPEAT: return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
     case NVN_WRAP_MODE_CLAMP_TO_BORDER: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
-    case NVN_WRAP_MODE_MIRROR_CLAMP: case NVN_WRAP_MODE_MIRROR_CLAMP_TO_BORDER:   // [re4-batch2-v1] approx: clamp to border (was mirror-clamp-to-edge)
+    case NVN_WRAP_MODE_MIRROR_CLAMP_TO_BORDER:   // no Vulkan mirror-clamp-to-border: clamp to border, counted
         vka_b2_inc(VKA_B2_MIRROR_BORDER); return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+    case NVN_WRAP_MODE_MIRROR_CLAMP:   // [re4-batch4-v1] mode 2 is mirror-clamp-to-edge (nvn_mtl.m wrapm: 2 and 3 both); batch2 sent it to the border
+        vka_b2_inc(VKA_B4_MIRROR_MODE2);
+        /* fall through */
     case NVN_WRAP_MODE_MIRROR_CLAMP_TO_EDGE:
         if (V.mirror_clamp_edge) return VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
         vka_b2_inc(VKA_B2_BORDER_FALLBACK); return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;

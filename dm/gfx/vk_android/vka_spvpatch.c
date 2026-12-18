@@ -1211,6 +1211,10 @@ int vka_spv_fout_comps(const uint32_t *w, size_t nw, uint8_t comp[8]) {
         i += len;
     }
     (void)var_of;
+    // [re4-batch4-v1] A declared vec3 (or vec2/vec1) colour output that is written also writes the components
+    // it does not have, with the (0,0,0,1) fill: masking alpha off for a vec3 preserved the target's stale
+    // alpha instead of writing 1. Only a written output fills; an unwritten one still masks nothing.
+    for (int l = 0; l < 8; l++) if (comp[l] && ncomp_of[l] >= 1 && ncomp_of[l] < 4) comp[l] |= (uint8_t)(0xf & ~((1u << ncomp_of[l]) - 1));
     rc = 0;
 out:
     free(loc); free(ty); free(ptee); free(cval); free(isc); free(var);

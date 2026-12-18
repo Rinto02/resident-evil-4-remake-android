@@ -618,6 +618,11 @@ int main(void) {
             for (size_t i = 5; i < sizeof half / 4; i += half[i] >> 16) if ((half[i] & 0xffff) == 22) half[i + 2] = 64;
             CHECK(!vka_spv_fout_comps(half, sizeof half / 4, m) && m[0] == 0xc, "double output z/w mask %x", m[0]);
         }
+        {   // [re4-batch4-v1] a written vec3 output also writes alpha (the (0,0,0,1) fill): mask 0xf, not 0x7
+            uint32_t v3[sizeof zw / 4]; memcpy(v3, zw, sizeof zw);
+            for (size_t i = 5; i < sizeof v3 / 4; i += v3[i] >> 16) if ((v3[i] & 0xffff) == 23) v3[i + 3] = 3;
+            CHECK(!vka_spv_fout_comps(v3, sizeof v3 / 4, m) && m[0] == 0xf, "vec3 output mask %x", m[0]);
+        }
     }
     {   // Dual-source blending (vka_spv_dual_source): a pixel shader writing vec4 outputs at locations 0 and 1 gets output 1 at Location 0 Index 1
         // ids: 1 float, 2 vec4, 3 ptr Output vec4, 4 / 5 the outputs, 6 void, 7 fn type, 8 main, 9 label, 10 const 1.0, 11 vec4 of it

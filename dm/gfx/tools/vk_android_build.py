@@ -1615,16 +1615,26 @@ if _repair_lib:
                             if _ln.strip() and not _ln.startswith('#'): _v, _p = _ln.split(); _prev_pairs[_v].add(_p)
             except (OSError, ValueError) as _e: _repair_stop(f'the previous tables cannot be read ({_e})')
         stage('reading the older shader library')   # [re4-batch3-v1] the scan below was minutes of silence at 18% (CI47)
-        _b2 = _L.batch2_keys(zstd, progress=lambda n, of: stage(f'reading the older shader library: {n:,} of {of:,}', every=0.5))
-        _iface = set().union(*_b2.values()) if _b2 else set()   # [re4-batch2-v1] repair classes (vk_android_delta.py)
-        print('[re4-batch2-v1] repair classes ' + ' '.join(f'{c}={len(s & set(keys))}' for c, s in sorted(_b2.items())), flush=True)
-        # [re4-batch3-v1] only split/vec4_32 pixel shaders move interface locations, so only they close over VS partners
+        _b2 = _L.batch4_keys(zstd, progress=lambda n, of: stage(f'reading the older shader library: {n:,} of {of:,}', every=0.5))
+        print('[re4-batch4-v1] repair classes ' + ' '.join(f'{c}={len(s & set(keys))}' for c, s in sorted(_b2.items())), flush=True)
+        # [re4-batch4-v1] Select vec4_32 whole (its split now runs: opposite-direction IO and dm_pv no longer
+        # refuse it, vk_android_spv.py) and close over its pixel shaders' vertex partners (interface locations
+        # move). split/nonvec/alpha_half are not reselected: in the CI48 base a split module is already split,
+        # a nonvec array is still refused whole by the exact-shape rule, and an alpha_half module without the
+        # test was already retranslated once and refused it for its shape; reselecting them only spent the
+        # quarter CI48 used (changed 7,924, closure 8,451 of 42,313). The derivative class (folded OpDPdx/DPdy,
+        # sign-flipped) rides in the budget that leaves, capped by delta.deriv_tranche so this repair cannot
+        # pass the quarter and fail; any deferred count is printed and drains on the next repair.
+        _noslot = _L.noslot_keys()
+        _base = delta.repair_keys(keys, _L.index, STAGE_OF, FACTS, _prev_facts, PAIRS, _prev_pairs, VS_OF,
+                                  _noslot | _b2['vec4_32'], iface_partners=_b2['vec4_32'])
+        _deriv, _deferred = delta.deriv_tranche(_base['closure'], _b2['deriv'] & set(keys), len(keys))
         REPAIR = delta.repair_keys(keys, _L.index, STAGE_OF, FACTS, _prev_facts, PAIRS, _prev_pairs, VS_OF,
-                                   _L.noslot_keys() | _iface, iface_partners=_b2['split'] | _b2['vec4_32'])
-        print(f"[re4-batch3-v1] repair closure={len(REPAIR['closure'])} of {len(keys)} (quarter {len(keys) // 4}); "
-              f"nonvec/alpha pixel shaders reuse their vertex partners byte for byte", flush=True)
+                                   _noslot | _b2['vec4_32'] | _deriv, iface_partners=_b2['vec4_32'])
+        print(f"[re4-batch4-v1] repair closure={len(REPAIR['closure'])} of {len(keys)} (quarter {len(keys) // 4}) "
+              f"vec4_32={len(_b2['vec4_32'] & set(keys))} deriv={len(_b2['deriv'] & set(keys))} deriv_selected={len(_deriv)} deriv_deferred={_deferred}; "
+              f"split/nonvec/alpha not reselected, derivative pixel shaders reuse their vertex partners byte for byte", flush=True)
         print(f"[re4-storage-v1] repair retranslates {len(REPAIR['changed'])} changed/noslot shaders; census histogram below names cb_slot/cb_offset", flush=True)
-        print(f"[re4-iface-v1] repair indexed-IO shaders in the base library: {len(_iface & set(keys))} (vec4[32] array IO, retranslated for the phys ALD/AST offset)", flush=True)
         if len(REPAIR['failed']) * 4 > len(keys):
             _repair_stop(f"{len(REPAIR['failed'])} of {len(keys)} shaders are not in the base library, past the quarter a repair may hold")
         if len(REPAIR['closure']) * 4 > len(keys):

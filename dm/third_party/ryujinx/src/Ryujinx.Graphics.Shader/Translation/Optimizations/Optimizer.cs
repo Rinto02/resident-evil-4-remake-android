@@ -18,18 +18,18 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 XmadOptimizer.RunPass(context.Blocks[blkIndex]);
             }
 
-            RunOptimizationPasses(context.Blocks, context.ResourceManager);
+            RunOptimizationPasses(context.Blocks, context.ResourceManager, context.Ampere);
 
             // nxnative: a hull shader's stores into the stage's circular buffer become its outputs, once the header words are constants and the addresses are folded
             if (context.UsedFeatures.HasFlag(FeatureFlags.DirectCbe))
             {
                 if (DirectCbeWrites.AnswerHeader(context.Blocks, context.Definitions))
                 {
-                    RunOptimizationPasses(context.Blocks, context.ResourceManager);
+                    RunOptimizationPasses(context.Blocks, context.ResourceManager, context.Ampere);
                 }
 
                 DirectCbeWrites.RunPass(context.Blocks, context.Definitions, context.GpuAccessor);
-                RunOptimizationPasses(context.Blocks, context.ResourceManager);
+                RunOptimizationPasses(context.Blocks, context.ResourceManager, context.Ampere);
             }
 
             // TODO: Some of those are not optimizations and shouldn't be here.
@@ -72,10 +72,10 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             }
 
             // Run optimizations one last time to remove any code that is now optimizable after above passes.
-            RunOptimizationPasses(context.Blocks, context.ResourceManager);
+            RunOptimizationPasses(context.Blocks, context.ResourceManager, context.Ampere);
         }
 
-        private static void RunOptimizationPasses(BasicBlock[] blocks, ResourceManager resourceManager)
+        private static void RunOptimizationPasses(BasicBlock[] blocks, ResourceManager resourceManager, bool ampere)
         {
             bool modified;
 
@@ -128,7 +128,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                                 modified = true;
                             }
                             else if ((operation.Inst == Instruction.PackHalf2x16 && PropagatePack(operation)) ||
-                                     (operation.Inst == Instruction.ShuffleXor && MatchDdxOrDdy(operation)))
+                                     (operation.Inst == Instruction.ShuffleXor && MatchDdxOrDdy(operation, ampere)))
                             {
                                 if (DestHasNoUses(operation))
                                 {
@@ -235,11 +235,16 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             return modified;
         }
 
-        public static bool MatchDdxOrDdy(Operation operation)
+        public static bool MatchDdxOrDdy(Operation operation, bool ampere = false)
         {
             // It's assumed that "operation.Inst" is ShuffleXor,
             // that should be checked before calling this method.
             Debug.Assert(operation.Inst == Instruction.ShuffleXor);
+
+            if (ampere)
+            {
+                return false;   // [re4-batch4-v1] see above: no derivative fold on Ampere
+            }
 
             bool modified = false;
 
@@ -262,11 +267,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             // We can replace any use by a FSWZADD with DDX/DDY, when
             // the following conditions are true:
             // - The mask should be 0b10100101 for DDY, or 0b10011001 for DDX (Maxwell).
-            // - [re4-iface-v1] Ampere's masks are the complements, 0x5a for DDY and 0x66 for DDX: read through
-            //   GenerateSwizzleAdd's per-lane coefficients (mask field 2 = +a -b, 1 = -a +b, a the shuffled
-            //   neighbour and b the lane itself), 0x66 over an x shuffle gives right - left in every lane of
-            //   the quad and 0x5a over a y shuffle gives bottom - top, which is the assignment folded here.
-            //   The shuffle amount already fixes the axis, so a mask of the other axis never folds.
+            // - [re4-batch4-v1] Ampere never folds: [re4-iface-v1] also folded the complement masks 0x5a / 0x66
+            //   to DPdy / DPdx, but through GenerateSwizzleAdd's per-lane coefficients a complement mask is the
+            //   exact negation of the Maxwell mask over the same shuffle, so the fold flipped the derivative's
+            //   sign against the unfolded shuffle + FSWZADD the hardware computes. Ampere keeps the unfolded
+            //   form (the pre-iface behaviour); only Maxwell masks fold, and only off Ampere.
             // - The first source operand must be the shuffle output.
             // - The second source operand must be the shuffle first source operand.
             INode[] uses = operation.Dest.UseOps.ToArray();
@@ -304,8 +309,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                 int mask = fswzaddSrc3.Value;
 
-                if ((isDdx && mask != 0b10011001 && mask != 0x66) ||
-                    (isDdy && mask != 0b10100101 && mask != 0x5a))
+                if ((isDdx && mask != 0b10011001) ||
+                    (isDdy && mask != 0b10100101))
                 {
                     continue;
                 }
