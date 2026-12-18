@@ -1032,6 +1032,13 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         if (!isDestroyed() && !isFinishing()) start();
     }
 
+    /** [re4-imgpush-v1] DM_VK_IMGPUSH_CENSUS in the run's environment lines (the last one wins, as for the host): 0 skips the census's SPIR-V scan */
+    private static boolean imgpushCensus(List<String> user) {
+        boolean on = true;
+        for (String l : user) if (l.startsWith("DM_VK_IMGPUSH_CENSUS=")) on = !"0".equals(l.substring("DM_VK_IMGPUSH_CENSUS=".length()).trim());
+        return on;
+    }
+
     /**
      * [re4-census-v1] A generated profile's last Prepare census in the game's log (ShaderCensus): the filtered last shaders.log run, the
      * played library's no-slot SBUF count and the not-built shaders by key and stage, so one returned log carries what a separate
@@ -1039,7 +1046,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
      * (Job.remembered, PackCheck's pair), the newest shaders.log of this title winning; the shader map is the job's private generated
      * tables. It runs on its own thread after the host started and only notes lines: Play never waits for it, and any failure is a line.
      */
-    private void censusNote(String id, File game, File packDir, File hostLib) {
+    private void censusNote(String id, File game, File packDir, File hostLib, boolean imgpush) {
         Profile prof = Profile.of(id);
         if (prof == null || !prof.generated()) return;
         Native.note(ShaderCensus.MARK + " reading the last Prepare shaders.log census, the played library's no-slot count and the not-built"
@@ -1080,7 +1087,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                     }
                 }
                 File lib = hostLib != null ? hostLib : Pack.libraryOf(packDir);
-                for (String l : ShaderCensus.lines(log, source, lib, map)) Native.note(l);
+                for (String l : ShaderCensus.lines(log, source, lib, map, imgpush)) Native.note(l);
             } catch (Throwable e) {
                 Native.note(ShaderCensus.MARK + " the census could not be embedded (" + e + "); Play was not blocked");
             }
@@ -1352,7 +1359,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             if (re4LowNote != null) Native.note(re4LowNote);
             for (String n : advNotes) Native.note(n);
             if (sceneNote != null) Native.note(sceneNote);
-            censusNote(id, game, packDir, hostLib);   // [re4-census-v1] a generated profile's Prepare census in this log (background; Play never waits)
+            censusNote(id, game, packDir, hostLib, imgpushCensus(user));   // [re4-census-v1] a generated profile's Prepare census in this log (background; Play never waits)
             input = Native.hasInput();
             started = true;
             hostSetup();

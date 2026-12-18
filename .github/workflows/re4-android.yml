@@ -55,6 +55,8 @@ jobs:
           "$RUNNER_TEMP/t_pstats"
           clang -O1 -g -Wall -Werror -Wno-unused-function -o "$RUNNER_TEMP/t_dlsstm" dm/host/tests/t_android_dlsstm.c -lm
           "$RUNNER_TEMP/t_dlsstm"
+          clang -O1 -g -Wall -Werror -Wno-unused-function -o "$RUNNER_TEMP/t_texcontent" dm/host/tests/t_android_texcontent.c
+          "$RUNNER_TEMP/t_texcontent"
       - name: Stable signing key
         env:
           KS: ${{ secrets.RE4_KEYSTORE_BASE64 }}

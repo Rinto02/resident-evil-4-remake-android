@@ -208,6 +208,7 @@ typedef struct view_ent { struct view_ent *next; VkImageView v; VkFormat f; VkIm
 #include "vka_smap.h"
 static vksm g_smap;   // (under g_tmu) texture serial -> image; the entry's im NULL = a texture that has no image (format refused)
 static vka_img **g_live; static int g_nlive, g_livecap; static uint64_t g_live_gen;   // g_live_gen: raised when an image joins or leaves g_live (vka_tex_prepare's sorted list)
+static int g_pt_pending;   // [re4-pooltex-v1] armed images whose sampled-hit recontent waits for the next prepare (unref_locked gives one back)
 // Live images (2026-11-10): the list (g_live), each image's place in it and chains by storage address (vka_livemap.h). A new texture looked for an image of its storage and
 // shape (vka_tex_get, same_shape) and for a GPU-written image over its storage (gpu_image_over) by walking every live image, and an image that went was looked for in the list
 // the same way: Mario Kart World's race starts make 750-1,100 textures in one frame beside 2,600 live images, 2-6 million image reads, in frames where the replay thread
@@ -357,6 +358,7 @@ static void unref_locked(vka_img *im) {
     atomic_fetch_add_explicit(&g_tgen, 1, memory_order_release);
     if (--im->refs) return;
     if (g_park_ok && !im->par && !im->nkids && !im->holds && !im->is_video && park_add(im)) { map_del_im(im); return; }
+    if (im->pooltex_pending) { im->pooltex_pending = 0; g_pt_pending--; }   // [re4-pooltex-v1] evicted before its recontent: the prepare scan is not held open for it
     if (g_lrz_prev == im) g_lrz_prev = NULL;   // (vka_lrz_touch)
     map_del_im(im);
     if (im->par) {   // a level child: destroyed after its last use, then its reference on the parent let go (the parent's image outlives the child's views' use)
@@ -814,6 +816,30 @@ enum { ST_ZERO, ST_FILL, ST_TRACK, ST_SPARSE };
 int nvn_flushed(const void *p, uint64_t n);   // hle_nvn.c
 static int mem_any(const uint8_t *p, uint64_t n) { uint64_t i = 0, v; for (; i + 8 <= n; i += 8) { memcpy(&v, p + i, 8); if (v) return 1; } for (; i < n; i++) if (p[i]) return 1; return 0; }
 static uint64_t g_st_up[4], g_reup;
+// [re4-pooltex-v1] cumulative, in the [re4-scene-v1] line (vka_tex_scene_stats): COMPRESSIBLE sampled textures tracked because their storage held data,
+// empty ones armed as tracked zeros, armed ones recontented by a sampled hit / the prepare's dirty scan / a GPU write into the storage, sampled hits on
+// armed images and the ones still empty, recontents waiting for a prepare, and the sparse-pool shapes this rule does not reach (a sampled COMPRESSIBLE
+// texture of a sparse pool made as zeros, a GPU-written sparse texture's tiles bound with nothing uploaded: counters only, no sparse force-refresh)
+static uint64_t g_pt_track_data, g_pt_armed, g_pt_re_sampled, g_pt_re_prepare, g_pt_re_gw, g_pt_hits, g_pt_hits_empty, g_pt_pending_n;
+static uint64_t g_pt_sparse_comp, g_pt_sparse_vbind, g_pt_disarm_gpu;
+// An armed image's fill reached it (caller holds g_tmu, and has recorded or is recording the upload): no longer armed, counted by how, first samples named
+static void pooltex_recontented(vka_img *im, uint64_t *counter, const char *how) {
+    if (!im->pooltex_arm) return;
+    im->pooltex_arm = 0;
+    if (im->pooltex_pending) { im->pooltex_pending = 0; g_pt_pending--; }
+    im->from_mem = 1;
+    im->mode = im->track ? ST_TRACK : ST_FILL;
+    uint64_t k = (*counter)++;
+    if (k < 8) VLOG("[re4-pooltex-v1] armed texture serial %llu %ux%u format %#x flags %#x: storage fill uploaded (%s, %llu so far)",
+                    (unsigned long long)im->serial, im->d.width, im->d.height, im->d.format, im->d.flags, how, (unsigned long long)k + 1);
+}
+// An armed image the GPU wrote (or whose pool went): its content is no longer the storage's to give
+static void pooltex_disarm(vka_img *im) {
+    if (!im->pooltex_arm) return;
+    im->pooltex_arm = 0;
+    if (im->pooltex_pending) { im->pooltex_pending = 0; g_pt_pending--; }
+    g_pt_disarm_gpu++;
+}
 // Time and bytes of uploads from guest memory (deswizzle / row copy into scratch and the copy commands), on the replay thread: the [longframe] line's "texture uploads ... MB / ms"
 // (hle_nvn.c mtl_upload_ns_take, mtl_upload_bytes; stubs that said 0 until 2026-11-03)
 static _Atomic uint64_t g_up_ns, g_up_bytes;
@@ -852,24 +878,45 @@ static int gpu_image_over(const uint8_t *mem) {   // caller holds g_tmu; images 
     int k; for (vka_img *im = mem ? live_first(mem, &k) : NULL; im; im = live_next(im, mem, &k)) if (im->mem == mem && im->gpu_owned && !img_pool_dead(im)) return 1;
     return 0;
 }
-static int storage_sampled_content(const tex_t *t, const vka_fmt *f, unsigned pf, int sampled, const uint8_t *content) {
+// [re4-pooltex-v1] DM_VK_POOLTEX (live, default 1): a sampled COMPRESSIBLE texture on NVN2 is taken from its pool storage when the storage holds data,
+// and armed for tracking when it is still empty (vka_texcontent.h); 0 is the old rule (COMPRESSIBLE kept out, zero image, nothing tracked)
+static int pooltex_on(void) { return VKA_ENV("DM_VK_POOLTEX", 1) != 0; }
+static int storage_sampled_content(const tex_t *t, const vka_fmt *f, unsigned pf, int sampled, const uint8_t *content, int *comp_data) {
+    *comp_data = 0;
     if (!VKA_ENV("DM_VK_STORAGE_FIRST_USE", 1) || !t->pool) return 0;
-    int nvn2 = vka_nvn2();
-    if (!vka_tc_sampled_content(nvn2, t->d.flags, pf, t->has_layout, compressed(f), f->kind, sampled, 1) || gpu_image_over(t->mem)) return 0;
-    return nvn2 || mem_any_mapped(content, t);
+    int nvn2 = vka_nvn2(), comp = (t->d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) != 0;
+    // The real has_data only for a COMPRESSIBLE texture (the scan over its storage); the rest of NVN2 needs no data, and DM_VK_POOLTEX=0 passes 0 for
+    // one, which is the old rule. On NVN1 a non-COMPRESSIBLE texture's data is checked below, as before
+    int has_data = comp ? (nvn2 && !pooltex_on() ? 0 : mem_any_mapped(content, t)) : 1;
+    if (!vka_tc_sampled_content(nvn2, t->d.flags, pf, t->has_layout, compressed(f), f->kind, sampled, has_data) || gpu_image_over(t->mem)) return 0;
+    if (!nvn2 && !comp && !mem_any_mapped(content, t)) return 0;
+    *comp_data = nvn2 && comp && has_data;
+    return 1;
 }
 static uint64_t g_storage_first[2];
-static int storage_mode(const tex_t *t, const uint8_t *c, const vka_fmt *f, int cpuw, int sampled) {   // c: the storage's content as the GPU will see it (t->mem or gw_content's copy)
+// *arm ([re4-pooltex-v1]): the image is ST_ZERO but an empty COMPRESSIBLE sampled texture whose storage is tracked for a later fill (img_first_use)
+static int storage_mode(const tex_t *t, const uint8_t *c, const vka_fmt *f, int cpuw, int sampled, int *arm) {   // c: the storage's content as the GPU will see it (t->mem or gw_content's copy)
     const nvn_texdesc *d = &t->d;
+    *arm = 0;
     if (!t->mem || d->samples > 1 || f->kind >= 3 || d->target == NVN_TEXTURE_TARGET_BUFFER) return ST_ZERO;
     // A sparse virtual pool's texture (nvn_mtl.m tex_from_storage): a sampled one holds what the CPU wrote into the physical pages mapped behind it (streamed textures), read
     // through the page table and uploaded again when its mappings or those pages change (ST_SPARSE); render targets and images are GPU content. Its address is reserved, inaccessible
     // memory where nothing is mapped (no host alias on Android), so mem_any and the other checks below must not read it
     int sp = 0; unsigned pf = 0; if (t->pool && !nvn_pool_live(t->pool, &pf, &sp)) return ST_ZERO;   // a finalized pool: its memory may be unmapped (treg_dead)
-    if (sp) return sparse_sampled(t, f) ? ST_SPARSE : ST_ZERO;
+    if (sp) {
+        // [re4-pooltex-v1] counters only here: a sampled COMPRESSIBLE texture of a sparse pool is still made as zeros (sparse_sampled excludes the
+        // flag, sparse_gpu binds tiles and uploads nothing). Forcing its bands through the sparse refresh would need the base-level, residency and
+        // dense-cap decisions audited for this shape first; the count and the first samples say whether that work is owed
+        if (sampled && (d->flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) && !(d->flags & NVN_TEXTURE_FLAGS_IMAGE) && !sparse_sampled(t, f)) {
+            uint64_t k = g_pt_sparse_comp++;
+            if (k < 8) VLOG("[re4-pooltex-v1] sparse COMPRESSIBLE sampled texture serial %llu %ux%ux%u levels %u format %#x flags %#x pool flags %#x: made as zeros, content not uploaded (%llu so far)",
+                            (unsigned long long)t->serial, d->width, d->height, d->depth, d->levels, d->format, d->flags, pf, (unsigned long long)k + 1);
+        }
+        return sparse_sampled(t, f) ? ST_SPARSE : ST_ZERO;
+    }
     int linear = (d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) != 0, comp = compressed(f);
     int is_vid = t->mem && dm_codec_is_video_mem(t->mem, t->L.size, NULL);
-    int want = ST_ZERO;
+    int want = ST_ZERO, comp_data = 0;
     if (cpuw || t->has_layout) want = ST_TRACK;
     else if (linear && t->pool) want = ST_TRACK;
     else if (is_vid) want = ST_TRACK;
@@ -884,8 +931,13 @@ static int storage_mode(const tex_t *t, const uint8_t *c, const vka_fmt *f, int 
         if (k < 4) VLOG("texture serial %llu %ux%ux%u format %#x pool flags %#x: sparse layout in an ordinary pool, block-compressed: tracked from its storage (%llu so far)",
                         (unsigned long long)t->serial, d->width, d->height, d->depth, d->format, pf, (unsigned long long)k + 1);
     }
-    else if (storage_sampled_content(t, f, pf, sampled, c)) {
-        int any = mem_any_mapped(c, t); uint64_t k = g_storage_first[!any]++; want = ST_TRACK;
+    else if (storage_sampled_content(t, f, pf, sampled, c, &comp_data)) {
+        int any = comp_data || mem_any_mapped(c, t); uint64_t k = g_storage_first[!any]++; want = ST_TRACK;
+        if (comp_data) {   // [re4-pooltex-v1] the shape the old rule made as zeros: COMPRESSIBLE, sampled, data in its pool storage
+            uint64_t pk = g_pt_track_data++;
+            if (pk < 8) VLOG("[re4-pooltex-v1] COMPRESSIBLE sampled texture serial %llu %ux%ux%u levels %u format %#x flags %#x pool flags %#x: storage holds data, tracked from it (%llu so far)",
+                             (unsigned long long)t->serial, d->width, d->height, d->depth, d->levels, d->format, d->flags, pf, (unsigned long long)pk + 1);
+        }
         if (any && k < 4) VLOG("texture serial %llu %ux%ux%u format %#x pool flags %#x: written by the CPU before its first use, a sample: uploaded from its storage, re-uploaded when it changes (%llu so far, %llu more with empty storage)",
                                (unsigned long long)t->serial, d->width, d->height, d->depth, d->format, pf, (unsigned long long)k + 1, (unsigned long long)g_storage_first[1]);
     }
@@ -901,6 +953,12 @@ static int storage_mode(const tex_t *t, const uint8_t *c, const vka_fmt *f, int 
       if (zl > 0 && want == ST_ZERO && !(pf & NVN_MEMORY_POOL_FLAGS_VIRTUAL) && atomic_load(&nz) < zl && mem_any_mapped(c, t) && atomic_fetch_add(&nz, 1) < zl)
           VLOG("zero image over data: serial %llu %ux%ux%u levels %u format %#x target %d flags %#x pool flags %#x layout %d sampled %d cpuw %d gpu over %d",
                (unsigned long long)t->serial, d->width, d->height, d->depth, d->levels, d->format, d->target, d->flags, pf, t->has_layout, sampled, cpuw, gpu_image_over(t->mem)); }
+    // [re4-pooltex-v1] still ST_ZERO and the empty COMPRESSIBLE sampled shape: arm it (the storage scan last, after every cheap refusal; data here
+    // would have been tracked above unless a GPU-written image lies over it or DM_VK_STORAGE_FIRST_USE is off, and then it is not armed either)
+    if (want == ST_ZERO && t->pool && VKA_ENV("DM_VK_STORAGE_FIRST_USE", 1)
+        && vka_tc_pooltex_arm(vka_nvn2(), pooltex_on(), d->flags, pf, t->has_layout, f->kind, sampled, 0, gpu_image_over(t->mem))
+        && !mem_any_mapped(c, t))
+        *arm = 1;
     return want;
 }
 static uint64_t mem_hash(const uint8_t *p, uint64_t n) { uint64_t h = 1469598103934665603ull, v; uint64_t i = 0; for (; i + 8 <= n; i += 8) { memcpy(&v, p + i, 8); h = (h ^ v) * 1099511628211ull; } for (; i < n; i++) h = (h ^ p[i]) * 1099511628211ull; return h; }
@@ -1135,12 +1193,17 @@ static void gml_poll(void) {   // caller holds g_tmu
         g_gml[i].used = 0;
     }
 }
-// The [re4-scene-v1] line's write-log part (vka_exec.c, every 300 frames)
+// The [re4-scene-v1] line's write-log and [re4-pooltex-v1] part (vka_exec.c, every 300 frames)
 void vka_tex_scene_stats(char *out, size_t n) {
     if (!n) return;
     pthread_mutex_lock(&g_tmu);
-    snprintf(out, n, "wlog_snapshots=%llu wlog_gen_changed=%llu wlog_dropped=%llu wlog_none=%llu",
-             (unsigned long long)g_gml_snaps, (unsigned long long)g_gml_gen_changed, (unsigned long long)g_gml_dropped, (unsigned long long)g_gml_none);
+    snprintf(out, n, "wlog_snapshots=%llu wlog_gen_changed=%llu wlog_dropped=%llu wlog_none=%llu "
+             "pooltex_track_data=%llu pooltex_armed=%llu pooltex_recontent_sampled=%llu pooltex_recontent_prepare=%llu pooltex_recontent_gw=%llu "
+             "pooltex_sampled_hits=%llu pooltex_hits_empty=%llu pooltex_pending=%llu pooltex_sparse_comp=%llu pooltex_sparse_vbind=%llu pooltex_disarm_gpu=%llu",
+             (unsigned long long)g_gml_snaps, (unsigned long long)g_gml_gen_changed, (unsigned long long)g_gml_dropped, (unsigned long long)g_gml_none,
+             (unsigned long long)g_pt_track_data, (unsigned long long)g_pt_armed, (unsigned long long)g_pt_re_sampled, (unsigned long long)g_pt_re_prepare,
+             (unsigned long long)g_pt_re_gw, (unsigned long long)g_pt_hits, (unsigned long long)g_pt_hits_empty, (unsigned long long)g_pt_pending_n,
+             (unsigned long long)g_pt_sparse_comp, (unsigned long long)g_pt_sparse_vbind, (unsigned long long)g_pt_disarm_gpu);
     pthread_mutex_unlock(&g_tmu);
 }
 // DM_VK_NANSCAN storage watch: the first 64 bytes of every tracked texture's storage, checked at each submission; a change the dirty tracker did not see (no CPU fault) is logged
@@ -2057,14 +2120,15 @@ static void bc_sync_queue_locked(vka_img *src) {
     src->refs++;
     g_bc_sync[g_nbc_sync++] = src;
 }
-static int first_mode(const tex_t *t, const vka_fmt *f, int cpu) {
+static int first_mode(const tex_t *t, const vka_fmt *f, int cpu, int *arm, uint64_t *gw_seen) {
     int samples = t->d.samples > 1 ? t->d.samples : 1, vpool = t->pool && pool_sparse(t->pool);
-    uint64_t seen; uint8_t *c = samples == 1 && t->mem && !vpool ? gw_content(t->mem, t->L.size, &seen) : NULL;   // the content the mode's "holds data" checks look at
-    int mode = samples == 1 ? storage_mode(t, c ? c : t->mem, f, cpu, g_first_sampled) : ST_ZERO;
+    uint64_t seen = g_gwseq - 1; uint8_t *c = samples == 1 && t->mem && !vpool ? gw_content(t->mem, t->L.size, &seen) : NULL;   // the content the mode's "holds data" checks look at
+    *arm = 0; *gw_seen = seen;   // [re4-pooltex-v1] an armed image's GPU-write log starts here: a pending opaque write over it re-uploads it when done
+    int mode = samples == 1 ? storage_mode(t, c ? c : t->mem, f, cpu, g_first_sampled, arm) : ST_ZERO;
     free(c);
     return mode;
 }
-static void img_first_use(vka_img *im, const tex_t *t, VkCommandBuffer cb, int mode) {
+static void img_first_use(vka_img *im, const tex_t *t, VkCommandBuffer cb, int mode, int arm, uint64_t gw_seen) {
     if (im->m.z == VKA_ZSHARE_LINEAR) {
         // The global dependency orders earlier reads and layout transitions through all aliases of the backing.
         vka_barrier(cb);
@@ -2083,7 +2147,7 @@ static void img_first_use(vka_img *im, const tex_t *t, VkCommandBuffer cb, int m
     im->inited = 1;
     if (mode != ST_ZERO) im->from_mem = 1;
     im->mode = (uint8_t)mode;
-    if (im->rs && mode == ST_ZERO && sparse_gpu(t, &im->f)) { im->vbind = 1; sparse_bind(im, cb, 1); }   // (a GPU-written sparse texture: its tiles bound before the clear below)
+    if (im->rs && mode == ST_ZERO && sparse_gpu(t, &im->f)) { im->vbind = 1; g_pt_sparse_vbind++; sparse_bind(im, cb, 1); }   // (a GPU-written sparse texture: its tiles bound before the clear below; [re4-pooltex-v1] counted)
     // (an upload into the upload batch may send it and go on in the next one: vka_up_cur is where it ended; NULL: none could be begun after a GPU hang)
     if (mode == ST_TRACK) { im->track = 1; im->span = nvn_dirty_span(t->mem, t->L.size); upload_tracked(im, t, cb); g_st_up[mode]++; if ((cb = vka_up_cur(cb))) vka_barrier(cb); return; }
     if (mode == ST_SPARSE) { im->vtrack = 1; upload_sparse(im, cb, 1); g_st_up[mode]++; if ((cb = vka_up_cur(cb))) vka_barrier(cb); return; }
@@ -2094,6 +2158,18 @@ static void img_first_use(vka_img *im, const tex_t *t, VkCommandBuffer cb, int m
     else if (!compressed(&im->f)) { VkClearColorValue z = {{0}}; vk.vkCmdClearColorImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &rg); }
     else if (t->mem) { im->from_mem = 1; upload_fill(im, t, cb); cb = vka_up_cur(cb); }   // a compressed texture with no data yet: its storage (zeros) is a valid block pattern; Vulkan cannot clear it
     if (cb) vka_barrier(cb);
+    if (arm && t->mem) {   // [re4-pooltex-v1] zeros now, storage tracked: a later CPU fill faults into the prepare's re-upload, a GPU write into the
+                           // storage re-uploads through the write log (from_mem, gw_seen), and a sampled hit recontents what neither saw
+        im->pooltex_arm = 1; im->from_mem = 1; im->gw_seen = gw_seen;
+        im->span = nvn_dirty_span(t->mem, t->L.size);
+        im->track = im->span && VKA_ENV("DM_VK_TEX_TRACK", 1) != 0;
+        im->stamp = nvn_dirty_now();
+        if (im->track) nvn_dirty_protect(t->mem, t->L.size);
+        im->pooltex_stamp = im->stamp; im->pooltex_gw = g_gwseq - 1; im->pooltex_frame = vka_frame();
+        uint64_t k = g_pt_armed++;
+        if (k < 8) VLOG("[re4-pooltex-v1] empty COMPRESSIBLE sampled texture serial %llu %ux%ux%u levels %u format %#x flags %#x pool flags %#x: zero image armed, storage tracked (%llu so far)",
+                        (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.levels, t->d.format, t->d.flags, pool_flags(t->pool), (unsigned long long)k + 1);
+    }
 }
 
 static void img_let_go_locked(vka_img *im) {   // an eviction after its map entries are gone: off the parking list or its references, then the image goes
@@ -2487,6 +2563,37 @@ static vka_img *level_child(const tex_t *t, const vka_fmt *f) {
     return NULL;
 }
 
+// [re4-pooltex-v1] A sampled hit on an armed image (caller holds g_tmu and nvn_pool_use, g_first_sampled set: id_view / write_tex): its storage now
+// holds data the dirty tracking and the GPU-write log did not re-upload (a fill through a path neither saw, or one recorded since the last prepare).
+// The storage is scanned only when the dirty clock or the write log moved since the last scan, or every 60 frames (the missed-fill fallback), so an
+// armed texture sampled every frame does not pay a whole-storage scan every frame. Inside a render pass the upload waits for the next prepare
+// (pooltex_pending): a copy recorded into the pass would be invalid, and the upload batch runs before the whole submission, out of order with the
+// draws before this one (vka_dev.c "Upload batches": only a new image is safe there)
+static void pooltex_sampled_hit(vka_img *im, VkCommandBuffer cb) {
+    if (!im || !im->pooltex_arm || im->par || im->vpool || !im->mem) return;
+    g_pt_hits++;
+    if (im->gpu_owned || img_pool_dead(im)) { pooltex_disarm(im); return; }
+    uint64_t now = nvn_dirty_now(), gw = g_gwseq - 1, frame = vka_frame();
+    if (now == im->pooltex_stamp && gw == im->pooltex_gw && frame - im->pooltex_frame < 60) return;
+    im->pooltex_stamp = now; im->pooltex_gw = gw; im->pooltex_frame = frame;
+    tex_t t = {0}; t.serial = im->serial; t.d = im->d; t.L = im->L; t.mem = (uint8_t *)im->mem;
+    uint64_t seen; uint8_t *c = NULL;
+    uint64_t a = (uint64_t)(uintptr_t)im->mem;
+    if (g_gw_ivl_full || gw_ivl_overlaps_locked(a, im->L.size)) c = gw_content(im->mem, im->L.size, &seen);   // a pending known GPU write is part of the content
+    int has_data = mem_any_mapped(c ? c : im->mem, &t);
+    free(c);
+    if (!vka_tc_pooltex_recontent(im->pooltex_arm, pooltex_on(), im->gpu_owned, im->pdead, 1, has_data)) { g_pt_hits_empty++; return; }
+    if (!cb || vka_rp_is_open()) {
+        if (!im->pooltex_pending) { im->pooltex_pending = 1; g_pt_pending++; g_pt_pending_n++; }
+        return;
+    }
+    if (!im->span) im->span = nvn_dirty_span(im->mem, im->L.size);
+    im->track = im->span && VKA_ENV("DM_VK_TEX_TRACK", 1) != 0;
+    if (im->track) upload_tracked(im, &t, cb); else upload_fill(im, &t, cb);
+    vka_barrier(cb);   // the copy before the draw that samples it
+    pooltex_recontented(im, &g_pt_re_sampled, "sampled hit");
+}
+
 vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
     if (!t || !t->serial || !vka_ok()) return NULL;
     pthread_mutex_lock(&g_tmu);
@@ -2494,6 +2601,7 @@ vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
     if (e) {
         vka_img *im = e->im;
         if (im) { im->last_frame = vka_frame(); touch_fence_locked(im); }
+        if (g_first_sampled) pooltex_sampled_hit(im, cb);   // [re4-pooltex-v1]
         uint64_t vep = im && !im->is_video && im->mem ? dm_codec_video_epoch() : 0;
         if (vep && im->vep != vep) {   // (checked again only after a video pool came or went: "Live images" above)
             uint32_t vs = 0; im->vep = vep;
@@ -2542,15 +2650,15 @@ vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
         if (!im) im = level_child(t, &f);   // (a texture over mip levels of a live image: that image)
         if (im && !im->par) big_share(im, t);   // (another texture object of the same storage and shape: DM_VK_BIGIMG_MB diagnostic)
         uint32_t vmin = 0, base = sparse_sampled(t, &f) ? sparse_base(t->pool, t->mem, &t->d, &t->L, &vmin) : 0;
-        int mode = 0;
+        int mode = 0, arm = 0;
         int soft = 0;
-        uint64_t t_new = 0;
+        uint64_t t_new = 0, gw_seen = 0;
         if (!im) {
             t_new = now_ns();
             vka_tex_prune_locked();
-            mode = first_mode(t, &f, cpuw_take(t->serial, 0));
+            mode = first_mode(t, &f, cpuw_take(t->serial, 0), &arm, &gw_seen);
             soft = !base && soft_want(t, &f, mode);
-            g_zwant = mode == ST_ZERO && !(t->d.flags & NVN_TEXTURE_FLAGS_IMAGE);   // (size: vkz_candidate)
+            g_zwant = mode == ST_ZERO && !arm && !(t->d.flags & NVN_TEXTURE_FLAGS_IMAGE);   // (size: vkz_candidate; an armed image gets memory of its own: its fill is uploaded into it)
             im = img_create(t, &f, soft ? soft_levels(d_levels_of(t)) : base);
             g_zwant = 0;
             if (im && soft) soft_note(im, t);   // (a soft texture: from level 1, "Soft textures" above)
@@ -2573,10 +2681,10 @@ vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
             }
             // Its first content through the upload batch when cb is the replay's (vka_dev.c "Upload batches"): staging that retires on the batch's own completion
             VkCommandBuffer ucb = !ds_here(im, cb) && cb && cb == vka_rp_cb() && vka_up_on() ? vka_up_begin() : VK_NULL_HANDLE;
-            img_first_use(im, t, ucb ? ucb : cb, mode);
+            img_first_use(im, t, ucb ? ucb : cb, mode, arm, gw_seen);
             if (ucb) { vka_up_point(vka_up_cur(ucb)); vka_up_end(); }   // (an upload of many pieces, upload_mt, checks the batch budget only here)
             throttle = ucb != VK_NULL_HANDLE;
-        }
+        } else if (g_first_sampled) pooltex_sampled_hit(im, cb);   // [re4-pooltex-v1] a shared image sampled through a new texture object
         if (t_new) { atomic_fetch_add_explicit(&g_new_ns, now_ns() - t_new, memory_order_relaxed); atomic_fetch_add_explicit(&g_new_n, 1, memory_order_relaxed); }
     }
     if (im) { im->last_frame = vka_frame(); touch_fence_locked(im); }
@@ -4265,12 +4373,13 @@ void vka_tex_prepare(VkCommandBuffer cb, uint64_t fence) {
             continue;
         }
         im->cpu_dirty = 0;
-        if (im->gpu_owned || img_pool_dead(im)) continue;
+        if (im->gpu_owned || img_pool_dead(im)) { pooltex_disarm(im); continue; }
         tex_t t = {0}; t.serial = im->serial; t.d = im->d; t.L = im->L; t.mem = (uint8_t *)im->mem;
         nvn_tex_layout(&t.d, &t.L);
         if (im->vtrack) { sparse_refresh(im, cb); g_reup++; n_up++; continue; }
         if (!im->wt && !im->track && (im->span = nvn_dirty_span(t.mem, t.L.size))) im->track = 1;
         if (im->track) upload_tracked(im, &t, cb); else upload_fill(im, &t, cb);
+        pooltex_recontented(im, &g_pt_re_prepare, "prepare, WriteTexels");   // [re4-pooltex-v1]
         g_reup++; n_up++;
     }
     g_nredo = redo_pending;
@@ -4360,6 +4469,7 @@ void vka_tex_prepare(VkCommandBuffer cb, uint64_t fence) {
                 if (keep && !GW_TAKES(im)) continue;
                 tex_t t = {0}; t.serial = im->serial; t.d = im->d; t.L = im->L; t.mem = (uint8_t *)im->mem;
                 if (im->track) upload_tracked(im, &t, cb); else upload_fill(im, &t, cb);
+                pooltex_recontented(im, &g_pt_re_gw, "GPU write into its storage");   // [re4-pooltex-v1]
                 g_gw_late++; if (g_gw_late <= 8 || !(g_gw_late & (g_gw_late - 1))) VLOG("textures re-uploaded after a GPU write into their storage: %llu (uploads that applied pending GPU writes: %llu; pages raw global memory stores wrote: %llu)", (unsigned long long)g_gw_late, (unsigned long long)g_gw_over, (unsigned long long)g_gml_pages);
                 if (g_gw_late <= 8) VLOG("texture serial %llu %ux%u format %#x: a GPU write into its storage (%s %#llx+%#llx) is done, re-uploaded", (unsigned long long)im->serial, im->w, im->h, im->d.format,
                                           w->kind == GW_COPY ? "copy" : w->kind == GW_FILL ? "fill" : w->kind == GW_UPDATE ? "inline update" : "store", (unsigned long long)w->lo, (unsigned long long)(w->hi - w->lo));
@@ -4378,14 +4488,14 @@ void vka_tex_prepare(VkCommandBuffer cb, uint64_t fence) {
     static uint64_t seen, vseen, vw_seen, ve_seen; uint64_t now = nvn_dirty_now(), vnow = nvn_sparse_gen(), vw = dm_codec_video_writes(), ve = dm_codec_video_epoch();
     int vid_new = vw != vw_seen || ve != ve_seen;
     static int g_wbf_wait; static uint64_t g_wbf_up, g_wbf_waits, g_lvf_up; int g_wbf_on = VKA_ENV("DM_VK_WB_FOLLOW", 1) != 0; uint64_t done = vka_done();   // g_wbf_wait: a GPU-written linear texture waited for its copy-back in the last scan
-    int full_scan = now != seen || vnow != vseen || vid_new;   // (else the scan runs only for the images that waited for a copy-back: vka_wbfollow.h wbf_visit)
+    int full_scan = now != seen || vnow != vseen || vid_new || g_pt_pending > 0;   // (else the scan runs only for the images that waited for a copy-back: vka_wbfollow.h wbf_visit; [re4-pooltex-v1] a pending recontent runs it too)
     if (full_scan || g_wbf_wait) {
         seen = now; vseen = vnow; vw_seen = vw; ve_seen = ve; g_wbf_wait = 0;
         for (int i = 0; i < g_nlive; i++) {
             vka_img *im = g_live[i];
             if (!wbf_visit(full_scan, im->wbf_waiting)) continue;
             im->wbf_waiting = 0;   // (set again below while it still waits)
-            if (img_pool_dead(im)) continue;
+            if (img_pool_dead(im)) { pooltex_disarm(im); continue; }
             if (!im->is_video && im->mem && im->vep != ve) {
                 uint32_t vs = 0; im->vep = ve;
                 if (dm_codec_is_video_mem(im->mem, im->L.size, &vs)) {
@@ -4421,6 +4531,18 @@ void vka_tex_prepare(VkCommandBuffer cb, uint64_t fence) {
                 if (g_reup++ < 8) VLOG("sparse texture serial %llu %ux%u format %#x: its mappings or pages changed, re-uploaded", (unsigned long long)im->serial, im->w, im->h, im->d.format);
                 continue;
             }
+            if (im->pooltex_pending && im->mem) {   // [re4-pooltex-v1] a sampled hit inside a pass found the fill: uploaded whole here, before this submission's draws
+                if (im->gpu_owned) { pooltex_disarm(im); continue; }
+                tex_t t = {0}; t.serial = im->serial; t.d = im->d; t.L = im->L; t.mem = (uint8_t *)im->mem;
+                if (!im->span) im->span = nvn_dirty_span(im->mem, im->L.size);
+                im->track = im->span && VKA_ENV("DM_VK_TEX_TRACK", 1) != 0;
+                if (im->track) upload_tracked(im, &t, cb); else upload_fill(im, &t, cb);
+                vka_barrier(cb);
+                pooltex_recontented(im, &g_pt_re_prepare, "prepare, sampled hit in a pass");
+                g_reup++;
+                continue;
+            }
+            if (im->pooltex_arm && im->gpu_owned) pooltex_disarm(im);   // [re4-pooltex-v1] the GPU wrote it: tracking below still follows the levels it did not
             if (!im->track || !im->mem) continue;
             // A GPU-written image's content is the GPU's, except a linear one's once its copy-back has run: then the CPU's later writes to the storage are uploaded (vka_wbfollow.h:
             // Mario Tennis Fever clears its 8192x2048 R8 glyph cache on the GPU and rasterizes glyphs into it on the CPU; skipped, every text box was blank). While the copy-back
@@ -4448,6 +4570,7 @@ void vka_tex_prepare(VkCommandBuffer cb, uint64_t fence) {
                          (unsigned long long)im->serial, im->w, im->h, im->d.format, im->gpu_lv, im->levels, (unsigned long long)k); }
                 continue;
             }
+            pooltex_recontented(im, &g_pt_re_prepare, "prepare, dirty pages");   // [re4-pooltex-v1] the fill faulted into the tracking
             int rows = VKA_ENV("DM_VK_ROWS", 1);
             if (rows && upload_rows_tracked(im, &t, cb, lo, hi)) continue;
             if (upload_bands_tracked(im, &t, cb, lo, hi, im->stamp, 0)) { if (g_reup++ < 8) VLOG("texture serial %llu %ux%u format %#x: the bands of its storage that changed re-uploaded", (unsigned long long)im->serial, im->w, im->h, im->d.format); continue; }

@@ -334,6 +334,11 @@ typedef struct vka_img {
     // Content from guest storage (vka_tex.c storage_mode): track = re-uploaded when the CPU writes its pages (write-protected after each upload, nvn_dirty.c),
     // stamp = the dirty-page generation taken before the last upload, span = the tracked pool range that holds the storage
     int track, wb_pending; uint64_t stamp; const void *span;
+    // [re4-pooltex-v1] an empty COMPRESSIBLE sampled texture made as zeros with its storage tracked (vka_texcontent.h vka_tc_pooltex_arm): pooltex_arm
+    // until a fill is uploaded (the dirty tracking, a GPU write into the storage, or a sampled hit), pooltex_pending when a sampled hit found the data
+    // inside a render pass and the re-upload waits for the next prepare; pooltex_stamp / pooltex_gw: the dirty clock and GPU-write sequence at the last
+    // sampled-hit scan of its storage, so an armed texture sampled every frame is not scanned whole every frame
+    int pooltex_arm, pooltex_pending; uint64_t pooltex_stamp, pooltex_gw, pooltex_frame;
     uint32_t tiled_wb_levels;   // render-written mips pending block-linear write-back
     int wb_gob;              // the queued copy-back is a block-linear one of one GOB (decided when it was queued, img_wb_kind: vka_tex_writeback copies it so even if DM_VK_TILED_WB changed since)
     uint64_t wb_fence;       // the fence of the submission that holds the last copy of its GPU content back into its storage (vka_tex_writeback; 0: none): vka_wbfollow.h
