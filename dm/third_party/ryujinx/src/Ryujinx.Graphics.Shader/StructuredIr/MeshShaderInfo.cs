@@ -58,7 +58,6 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
         public int GlDepthSpecId { get; init; } = -1;
 
         public int PayloadMemoryId { get; private set; } = -1;
-        public int WritebackMemoryId { get; private set; } = -1;   // [re4-mesh5-v1] a mesh program's task-memory writes (0x927/0xb800): Vulkan's payload is read-only in mesh, so they land in workgroup memory seeded from the payload
         public int PlaneMemoryId { get; private set; } = -1;
         public int PrimitiveMemoryId { get; private set; } = -1;
 
@@ -164,14 +163,6 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
             {
                 PlaneMemoryId = properties.AddSharedMemory(new MemoryDefinition("mesh_vertex_planes", AggregateType.Array | AggregateType.U32, 1));
                 PrimitiveMemoryId = properties.AddSharedMemory(new MemoryDefinition("mesh_primitives", AggregateType.Array | AggregateType.U32, PrimitiveWords));
-            }
-        }
-
-        public void DeclareWriteback(ShaderProperties properties)
-        {
-            if (WritebackMemoryId < 0)
-            {
-                WritebackMemoryId = properties.AddSharedMemory(new MemoryDefinition("mesh_payload_writeback", AggregateType.Array | AggregateType.U32, PayloadWords));
             }
         }
 

@@ -224,18 +224,19 @@ class Mesh(unittest.TestCase):
         self.refused(program(stage(STAGE_STORE, PLANES, rb=0)), 'in a task program', stage='ts', local=[32, 1, 1], mesh=[0, 0, 64])
         self.refused(program(stage(STAGE_LOAD, PLANES, rd=1)), 'in a task program', stage='ts', local=[32, 1, 1], mesh=[0, 0, 64])
 
-    # [re4-mesh5-v1] RE4's last 5 mesh shaders: a mesh program stores the task memory (0x927/0xb800, writeback copy seeded
-    # from the payload), reads it back (0x923/0xb800) and reads a plane word back (0x923/0xf800, the plane copy)
-    WRITEBACK = program(stage(STAGE_LOAD, TASK_READ, rd=1), stage(STAGE_STORE, PLANES, rb=1),
-                        stage(STAGE_LOAD, PLANES, rd=2), stage(STAGE_STORE, TASK_WRITE, rb=2, imm=0x10),
-                        stage(STAGE_LOAD, TASK_WRITE, rd=3, imm=0x10), stage(STAGE_STORE, PLANES, rb=3, imm=0x80),
-                        stage(STAGE_STORE, COUNTS, rb=1, imm=3))
+    # [re4-mesh5-v1] RE4's last 5 mesh shaders: a mesh program stores a vertex record (0x927/0xb800, AoS: vertex v's
+    # components at aos + 4n*v + 4c, aos = PlaneWords*4 = 512 here, n = 4), reads it back (0x923/0xb800) and reads a
+    # plane word back (0x923/0xf800, the plane copy)
+    AOS = program(stage(STAGE_LOAD, TASK_READ, rd=1), stage(STAGE_STORE, PLANES, rb=1),
+                  stage(STAGE_LOAD, PLANES, rd=2), stage(STAGE_STORE, TASK_WRITE, rb=2, imm=512 + 4),
+                  stage(STAGE_LOAD, TASK_WRITE, rd=3, imm=512 + 4), stage(STAGE_STORE, PLANES, rb=3, imm=0x80),
+                  stage(STAGE_STORE, COUNTS, rb=1, imm=3))
 
-    def test_mesh_writeback_and_plane_readback(self):
-        (_, ops), res = self.translate(self.WRITEBACK, stage='ms', local=[32, 1, 1], mesh=[32, 16, 128, 0, 1, 2, 3])
+    def test_mesh_aos_and_plane_readback(self):
+        (_, ops), res = self.translate(self.AOS, stage='ms', local=[32, 1, 1], mesh=[32, 16, 128, 0, 1, 2, 3])
         self.assertEqual([e[0] for e in ops[OP_ENTRY_POINT]], [MODEL_MESH])
         payload = [v for v in ops[OP_VARIABLE] if v[2] == SC_TASK_PAYLOAD]
-        self.assertEqual(len(payload), 1)   # declared (seed + task read), never stored to in mesh
+        self.assertEqual(len(payload), 1)   # the task read declares it; the AoS store never touches it
 
     def test_refused_outside_task_and_mesh(self):
         self.refused(program(stage(STAGE_STORE, PLANES, rb=0)), 'outside a task / mesh program', stage='vs')

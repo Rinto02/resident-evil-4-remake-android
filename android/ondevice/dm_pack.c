@@ -178,9 +178,9 @@ static void unstrings(char **v) { for (char **p = v; p && *p; p++) free(*p); fre
 
 #ifdef __ANDROID__
 // Preparation runs as a foreground service in :pack, and without an affinity mask Android leaves the work on the little cores:
-// the shader translation (about eleven thousand shaders) then takes an hour instead of minutes. Pin the process -- CPython and
-// the translator's threads inherit it -- to the cores at 75 % of the top clock or more (the big cluster: A78 + X1 on a 888,
-// never the A55s). The same rule as the launcher's "Use fast cores" (android/app/src/main/cpp/nxlaunch.c).
+// the shader translation then takes an hour instead of minutes. [re4-fast-repair-v1] Pin the process -- CPython and the
+// translator's threads inherit it -- to every core: a repair is short foreground work with a 5-minute target, and the old
+// big/mid-only pin (75 % of top clock) left half an 8-core phone idle while 8 workers queued on 4 cores.
 static long cpu_max_khz(int c) {
     char path[96]; snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", c);
     FILE *f = fopen(path, "r"); long v = 0; if (f) { if (fscanf(f, "%ld", &v) != 1) v = 0; fclose(f); }
@@ -192,10 +192,10 @@ static void pin_fast_cores(void) {
     for (int c = 0; c < n; c++) { long k = cpu_max_khz(c); if (k > top) top = k; }
     if (!top) return;   // no cpufreq: leave the scheduler alone
     cpu_set_t cs; CPU_ZERO(&cs); int cnt = 0;
-    for (int c = 0; c < n; c++) { long k = cpu_max_khz(c); if (k * 4 >= top * 3) { CPU_SET(c, &cs); cnt++; } }
+    for (int c = 0; c < n; c++) { CPU_SET(c, &cs); cnt++; }   // [re4-fast-repair-v1] every core
     if (!cnt) return;
     if (sched_setaffinity(0, sizeof cs, &cs)) fprintf(stderr, "[pack] thread placement: sched_setaffinity failed, errno %d\n", errno);
-    else fprintf(stderr, "[pack] thread placement: %d of %d cores (%ld MHz or more): the little cores stay with the system\n", cnt, n, top * 3 / 4000);
+    else fprintf(stderr, "[pack] [re4-fast-repair-v1] thread placement: %d of %d cores (every core)\n", cnt, n);
 }
 #endif
 

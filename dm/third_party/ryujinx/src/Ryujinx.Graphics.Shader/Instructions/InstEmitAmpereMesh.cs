@@ -97,8 +97,9 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 throw AFail(context, "stage memory form");
             }
 
-            // [re4-mesh5-v1] RE4's last 5 mesh shaders: 3 store 0x927/0xb800 in a mesh program (task-memory writeback) and 2 load
-            // 0x923/0xf800 (plane readback). The task-memory windows are therefore both stages'; planes/indices/counts stay mesh-only.
+            // [re4-mesh5-v1] RE4's last 5 mesh shaders: 3 store 0x927/0xb800 in a mesh program and 2 load 0x923/0xf800 (plane
+            // readback). In a mesh program 0xb8 is .O.ATTR.32 through vertex records (AoS, InstEmitAmpereMem.cs AosToSoa), not
+            // the task payload; in a task program it stays the payload. Planes/indices/counts stay mesh-only.
             bool taskWindow = false;
             bool meshWindow = window is AStageWindow.TaskMemoryRead or AStageWindow.VertexPlanes or AStageWindow.VertexPlanesRead or AStageWindow.PrimitiveIndices or AStageWindow.PrimitiveHeader;
 
@@ -150,17 +151,13 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
                 case AStageWindow.TaskMemoryReadBack:
                     // Mode 0xb8 on a load (ISBERD in task shaders: Ocarina of Time's 5d3a096025e375a1): reads back a word the task shader wrote to its own payload.
-                    // [re4-mesh5-v1] In a mesh program it reads the writeback copy (seeded from the payload, SpirvMeshEntry)
+                    // [re4-mesh5-v1] In a mesh program it is the AoS vertex-record read: the same plane word its 0xb8 store wrote
                     if (x.Rd != RegisterConsts.RegisterZeroIndex)
                     {
-                        if (mesh.IsMesh)
-                        {
-                            mesh.DeclarePayload(context.ResourceManager.Properties);
-                            mesh.DeclareWriteback(context.ResourceManager.Properties);
-                        }
-
-                        Operand word = context.ShiftRightU32(context.BitwiseAnd(address, Const(mesh.PayloadWords * 4 - 1)), Const(2));
-                        Operand loaded = context.Load(StorageKind.SharedMemory, mesh.IsMesh ? mesh.WritebackMemoryId : mesh.PayloadMemoryId, word);
+                        Operand loaded = mesh.IsMesh
+                            ? context.Load(StorageKind.SharedMemory, mesh.PlaneMemoryId, AosPlaneWord(context, mesh, address))
+                            : context.Load(StorageKind.SharedMemory, mesh.PayloadMemoryId,
+                                context.ShiftRightU32(context.BitwiseAnd(address, Const(mesh.PayloadWords * 4 - 1)), Const(2)));
                         ASet(context, x, loaded);
                     }
 
@@ -182,11 +179,9 @@ namespace Ryujinx.Graphics.Shader.Instructions
             switch (window)
             {
                 case AStageWindow.TaskMemoryWrite:
-                    if (mesh.IsMesh)   // [re4-mesh5-v1] writeback copy, never the read-only Vulkan payload
+                    if (mesh.IsMesh)   // [re4-mesh5-v1] AoS vertex record -> its SoA plane word (AosPlaneWord)
                     {
-                        mesh.DeclarePayload(context.ResourceManager.Properties);
-                        mesh.DeclareWriteback(context.ResourceManager.Properties);
-                        context.Store(StorageKind.SharedMemory, mesh.WritebackMemoryId, context.ShiftRightU32(context.BitwiseAnd(address, Const(mesh.PayloadWords * 4 - 1)), Const(2)), value);
+                        context.Store(StorageKind.SharedMemory, mesh.PlaneMemoryId, AosPlaneWord(context, mesh, address), value);
                     }
                     else
                     {
@@ -205,6 +200,40 @@ namespace Ryujinx.Graphics.Shader.Instructions
                     context.Store(StorageKind.SharedMemory, mesh.PrimitiveMemoryId, context.BitwiseAnd(address, Const(mesh.PrimitiveWords - 1)), context.BitwiseAnd(value, Const(0xff)));
                     break;
             }
+        // [re4-mesh5-v1] A mesh program's AoS vertex-record address (0xb8) as its SoA plane word, after InstEmitAmpereMem.cs
+        // AosToSoa: vertex v's n per-vertex components at aos + 4n*v + 4c, aos the end of the SoA area (PlaneWords words in
+        // this layout: vertex chunks then per-primitive chunks), n = Planes.Length. An address outside the records passes
+        // through as a plane word (the store drops it / the load defaults, SpirvMeshEntry), as upstream passes it through.
+        private static Operand AosPlaneWord(EmitterContext context, MeshShaderInfo mesh, Operand address)
+        {
+            int n = System.Math.Max(mesh.Planes.Length, 1);
+            int aos = mesh.PlaneWords * 4;
+            int records = mesh.MaxVertices * 4 * n;
+            Operand rel = context.ISubtract(address, Const(aos));
+            Operand inside = context.ICompareLessUnsigned(rel, Const(records));
+            Operand w = context.ShiftRightU32(rel, Const(2));
+            Operand v = AosVertex(context, w, n, (uint)System.Math.Max(records, 0) / 4);
+            Operand c = context.ISubtract(w, context.IMultiply(v, Const(n)));
+            Operand soa = context.IAdd(context.IAdd(context.IMultiply(context.ShiftRightU32(v, Const(5)), Const(n * 32)),
+                context.BitwiseAnd(v, Const(31))), context.IMultiply(c, Const(32)));
+            return context.ConditionalSelect(inside, soa, context.ShiftRightU32(address, Const(2)));
+        }
+
+        // w / n for every w below words: reciprocal when exact for all of them, else division (InstEmitAmpereMem.cs AosVertex)
+        private static Operand AosVertex(EmitterContext context, Operand w, int n, uint words)
+        {
+            uint m = ((1u << 18) + (uint)n - 1) / (uint)n;
+            bool exact = (ulong)words * m < (1ul << 32);
+
+            for (uint k = 0; exact && k < words; k++)
+            {
+                exact = (k * m) >> 18 == k / (uint)n;
+            }
+
+            return exact ? context.ShiftRightU32(context.IMultiply(w, Const((int)m)), Const(18))
+                : context.Add(IntermediateRepresentation.Instruction.Divide, Local(), w, Const(n));
+        }
+
         }
     }
 }

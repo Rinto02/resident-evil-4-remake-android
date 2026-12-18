@@ -345,15 +345,6 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 }
             }
 
-            if (mesh.IsMesh && mesh.WritebackMemoryId >= 0 && payload != null)
-            {
-                // [re4-mesh5-v1] The writeback copy starts as the task payload the program was launched with
-                SpvInstruction writeback = context.SharedMemories[mesh.WritebackMemoryId];
-                ForEach(lid, mesh.PayloadWords, i =>
-                    context.Store(context.AccessChain(pWg, writeback, i), context.Load(tU32, context.AccessChain(pPayload, payload, i))));
-                Barrier();
-            }
-
             Barrier();
             context.FunctionCall(tVoid, body);
             Barrier();
