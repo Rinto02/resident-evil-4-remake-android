@@ -235,7 +235,5 @@ namespace Ryujinx.Graphics.Shader.Instructions
             return exact ? context.ShiftRightU32(context.IMultiply(w, Const((int)m)), Const(18))
                 : context.Add(IntermediateRepresentation.Instruction.Divide, Local(), w, Const(n));
         }
-
-        }
     }
 }
