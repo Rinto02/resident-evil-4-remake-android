@@ -162,7 +162,7 @@ public final class ShaderCensusJvmTest {
         List<String> lines = ShaderCensus.lines(log, "the work folder beside the dump", libFile, map);
         String all = String.join("\n", lines);
         check(lines.stream().allMatch(l -> l.startsWith(ShaderCensus.MARK)), "every line carries the marker");
-        check(!all.contains("994"), "the earlier run's census is not embedded: " + all);
+        check(!all.contains("994 shaders"), "the earlier run's census is not embedded: " + all);   // not bare 994: the temp path can hold it (CI67 flake)
         check(!all.contains("progress"), "progress lines are filtered out");
         check(!all.contains("unrelated"), "unrelated lines are filtered out");
         check(all.contains("2 step runs"), "both runs counted, the last embedded");
