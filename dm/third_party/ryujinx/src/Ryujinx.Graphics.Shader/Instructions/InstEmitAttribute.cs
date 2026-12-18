@@ -181,7 +181,13 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 Operand elemIndex = context.BitwiseAnd(context.ShiftRightU32(offset, Const(2)), Const(3));
 
                 res = context.Load(StorageKind.Input, IoVariable.UserDefined, null, vecIndex, elemIndex);
-                res = context.FPMultiply(res, context.Load(StorageKind.Input, IoVariable.FragmentCoord, null, Const(3)));
+                // [re4-iface-v1] IPA.IDX.CONSTANT reads a flat attribute: no perspective divide to undo, so no
+                // multiply by w (the fixed form's Constant path below never multiplies either). PASS keeps it:
+                // a perspective attribute is read divided by w and the shader multiplies by 1 / a[0x7c] itself
+                if (ipaOp != IpaOp.Constant)
+                {
+                    res = context.FPMultiply(res, context.Load(StorageKind.Input, IoVariable.FragmentCoord, null, Const(3)));
+                }
             }
             else
             {

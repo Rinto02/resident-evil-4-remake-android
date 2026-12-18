@@ -283,6 +283,184 @@ def init_outputs(m, extra_locations=()):
     return added
 
 
+def split_array_io(m, classes=(SC_INPUT, SC_OUTPUT)):
+    """[re4-iface-v1] An array Input/Output variable (the indexed attributes' vec4[32] at one location) split into
+    one variable per location, its loads and stores dispatched by the index: a constant index goes straight to its
+    location, a dynamic index loads every location and selects (an out-of-range index reads location 0, as the
+    clamped array read did) or stores under a branch per location (out of range stores nothing). The paired stage
+    declares per-location variables (fixed ALD/AST/IPA) or the same array; either way the interface then matches
+    location by location, which an array against scalars does not. A variable whose pointer escapes a load/store
+    (a call, a copy, a phi) or carries Component/Index decorations is left as it is and counted refused.
+    → (split, refused) variable counts"""
+    split = refused = 0
+    entries = [(loc, vid, t) for sc_ in (SC_INPUT, SC_OUTPUT) for loc, (vid, t) in sorted(m.io(sc_).items())]
+    for loc, vid, t in entries:
+        if vid not in m.vars: continue   # split already under the other class's entry
+        ptr, sc = m.vars[vid]
+        if sc not in classes or m.op(t) != OP_TYPE_ARRAY:
+            continue
+        n = m.array_len(t)
+        elem = m.types[t][2]
+        decos = m.decos.get(vid, {})
+        if not 2 <= n <= 32 or loc + n > 64 or m.op(elem) == OP_TYPE_ARRAY or 31 in decos or 32 in decos:
+            refused += 1; continue   # Component (31) / Index (32): a split would move them
+        # every use: access chains into it, whole loads/stores, its name/decorations/interface entry
+        chains = {}   # chain id -> (index id, component id or None)
+        ok = True
+        for x in m.ins:
+            op = x[0] & 0xffff
+            if op in (OP_ACCESS_CHAIN, OP_IN_BOUNDS_ACCESS_CHAIN) and len(x) >= 5 and x[3] == vid:
+                if len(x) > 6:
+                    ok = False; break
+                chains[x[2]] = (x[4], x[5] if len(x) == 6 else None)
+            elif vid in x[1:] and op not in (OP_NAME, OP_DECORATE, OP_ENTRY_POINT, OP_VARIABLE, OP_LOAD, OP_STORE):
+                ok = False; break
+        if ok:
+            for cid in chains:
+                for x in m.ins:
+                    if cid in x[1:] and (x[0] & 0xffff) not in (OP_LOAD, OP_STORE, OP_ACCESS_CHAIN, OP_IN_BOUNDS_ACCESS_CHAIN):
+                        ok = False; break
+        if not ok:
+            refused += 1; continue
+        # the per-location variables, with the array's interpolation decorations
+        eptr = m.add_type(OP_TYPE_POINTER, sc, elem)
+        boolean = m.add_type(OP_TYPE_BOOL)
+        vars_ = []
+        for i in range(n):
+            v = m.new_id()
+            m._insert_decl([4 << 16 | OP_VARIABLE, eptr, v, sc]); m.vars[v] = (eptr, sc)
+            at = next(k for k, y in enumerate(m.ins) if y[0] & 0xffff == OP_DECORATE)
+            name = lit_string(f'dm_io{loc + i}')
+            m.ins.insert(at, [(2 + len(name)) << 16 | OP_NAME, v, *name])
+            for d, vals in sorted(decos.items()):
+                if d == DEC_LOCATION:
+                    vals = [loc + i]
+                m.ins.insert(at, [(3 + len(vals)) << 16 | OP_DECORATE, v, d, *vals])
+            m.decos[v] = {d: ([loc + i] if d == DEC_LOCATION else vals) for d, vals in decos.items()}
+            m.names[v] = f'dm_io{loc + i}'
+            vars_.append(v)
+        ep = m.entry
+        ep[ep.index(vid):ep.index(vid) + 1] = vars_
+        ep[0] = len(ep) << 16 | OP_ENTRY_POINT
+        # result types, for an index's integer type and a load's type
+        rtype = {}
+        for x in m.ins:
+            if len(x) > 2 and (x[0] & 0xffff) not in (OP_NAME, OP_DECORATE, OP_LABEL, OP_ENTRY_POINT, OP_EXECUTION_MODE):
+                rtype[x[2]] = x[1]
+
+        def const_index(idx):
+            c = m.consts.get(idx)
+            return c[1][0] if c and len(c[1]) == 1 else None
+
+        def load_elem(i, comp, out):
+            """A fresh load of element i (or its component comp, an id) appended to out; → its id and type"""
+            v = m.new_id()
+            out.append([4 << 16 | OP_LOAD, elem, v, vars_[i]])
+            if comp is None:
+                return v, elem
+            ci = const_index(comp)
+            scalar = m.scalar_of(elem)
+            if ci is not None and ci < 4:
+                s = m.new_id()
+                out.append([5 << 16 | OP_COMPOSITE_EXTRACT, scalar, s, v, ci])
+                return s, scalar
+            # a dynamic component: extract all four and select
+            res = None
+            for c in range(4):
+                s = m.new_id()
+                out.append([5 << 16 | OP_COMPOSITE_EXTRACT, scalar, s, v, c])
+                if res is None:
+                    res = s; continue
+                itype = rtype.get(comp) or m.add_type(OP_TYPE_INT, 32, 0)
+                eq, sel = m.new_id(), m.new_id()
+                out.append([5 << 16 | 170, boolean, eq, comp, m.add_const(itype, c)])   # OpIEqual
+                out.append([6 << 16 | OP_SELECT, scalar, sel, eq, s, res])
+                res = sel
+            return res, scalar
+
+        def store_elem(i, comp, val, out):
+            if comp is None:
+                out.append([3 << 16 | OP_STORE, vars_[i], val]); return
+            ci = const_index(comp)
+            if ci is not None and ci < 4:
+                cur, nv = m.new_id(), m.new_id()
+                out.append([4 << 16 | OP_LOAD, elem, cur, vars_[i]])
+                out.append([6 << 16 | OP_COMPOSITE_INSERT, elem, nv, val, cur, ci])
+                out.append([3 << 16 | OP_STORE, vars_[i], nv]); return
+            for c in range(4):   # a dynamic component: branch per component
+                itype = rtype.get(comp) or m.add_type(OP_TYPE_INT, 32, 0)
+                eq, then, merge = m.new_id(), m.new_id(), m.new_id()
+                out.append([5 << 16 | 170, boolean, eq, comp, m.add_const(itype, c)])
+                out.append([3 << 16 | 247, merge, 0])          # OpSelectionMerge
+                out.append([4 << 16 | 250, eq, then, merge])   # OpBranchConditional
+                out.append([2 << 16 | OP_LABEL, then])
+                cur, nv = m.new_id(), m.new_id()
+                out.append([4 << 16 | OP_LOAD, elem, cur, vars_[i]])
+                out.append([6 << 16 | OP_COMPOSITE_INSERT, elem, nv, val, cur, c])
+                out.append([3 << 16 | OP_STORE, vars_[i], nv])
+                out.append([2 << 16 | 249, merge])             # OpBranch
+                out.append([2 << 16 | OP_LABEL, merge])
+
+        out = []
+        for x in m.ins:
+            op = x[0] & 0xffff
+            if op in (OP_ACCESS_CHAIN, OP_IN_BOUNDS_ACCESS_CHAIN) and len(x) >= 5 and x[3] == vid:
+                continue   # the chain itself: its loads/stores are dispatched below
+            if op == OP_VARIABLE and x[2] == vid:
+                continue
+            if op in (OP_NAME, OP_DECORATE) and x[1] == vid:
+                continue
+            if op == OP_LOAD and len(x) >= 4 and x[3] in chains:
+                idx, comp = chains[x[3]]
+                ci = const_index(idx)
+                if ci is not None and ci < n:
+                    v, _ = load_elem(ci, comp, out)
+                    out.append([4 << 16 | 83, x[1], x[2], v])   # OpCopyObject to the load's own id
+                else:
+                    res, rty = load_elem(0, comp, out)
+                    for i in range(1, n):
+                        v, _ = load_elem(i, comp, out)
+                        itype = rtype.get(idx) or m.add_type(OP_TYPE_INT, 32, 0)
+                        eq, sel = m.new_id(), m.new_id()
+                        out.append([5 << 16 | 170, boolean, eq, idx, m.add_const(itype, i)])
+                        out.append([6 << 16 | OP_SELECT, rty, sel, eq, v, res])
+                        res = sel
+                    out.append([4 << 16 | 83, x[1], x[2], res])
+                continue
+            if op == OP_STORE and len(x) >= 3 and x[1] in chains:
+                idx, comp = chains[x[1]]
+                ci = const_index(idx)
+                if ci is not None and ci < n:
+                    store_elem(ci, comp, x[2], out)
+                elif ci is None:
+                    for i in range(n):
+                        itype = rtype.get(idx) or m.add_type(OP_TYPE_INT, 32, 0)
+                        eq, then, merge = m.new_id(), m.new_id(), m.new_id()
+                        out.append([5 << 16 | 170, boolean, eq, idx, m.add_const(itype, i)])
+                        out.append([3 << 16 | 247, merge, 0])
+                        out.append([4 << 16 | 250, eq, then, merge])
+                        out.append([2 << 16 | OP_LABEL, then])
+                        store_elem(i, comp, x[2], out)
+                        out.append([2 << 16 | 249, merge])
+                        out.append([2 << 16 | OP_LABEL, merge])
+                continue   # a constant index past the array stores nothing
+            if op == OP_LOAD and len(x) >= 4 and x[3] == vid:   # the whole array
+                ids = [load_elem(i, None, out)[0] for i in range(n)]
+                out.append([(3 + n) << 16 | 80, t, x[2], *ids])   # OpCompositeConstruct
+                continue
+            if op == OP_STORE and len(x) >= 3 and x[1] == vid:
+                for i in range(n):
+                    v = m.new_id()
+                    out.append([5 << 16 | OP_COMPOSITE_EXTRACT, elem, v, x[2], i])
+                    out.append([3 << 16 | OP_STORE, vars_[i], v])
+                continue
+            out.append(x)
+        m.ins = out
+        m.index()
+        split += 1
+    return split, refused
+
+
 def gl_depth(m, spec_id):
     """The GL depth convention (near = -w, NVN's default) under a specialization constant: z' = fma(z, 0.5, w * 0.5) of the position output, selected when the bool
     constant spec_id is true (default false: z as translated, NVN's near = 0), before every return of the entry function or before every vertex a geometry shader emits

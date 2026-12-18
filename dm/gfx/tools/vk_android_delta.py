@@ -198,15 +198,15 @@ class Library:
     def iface_keys(self, zstd):
         """[re4-iface-v1] Keys whose base module declares a vec4[32] array Input or Output (the indexed attributes:
         a physical ALD / AST, whose components the translator read and wrote at one element before the
-        imm11 + index * 4 fix), in the stages that have them (vertex, tessellation, geometry, mesh; a pixel
-        shader's array input is its vertex partner's output and retranslates with it through the pair closure
-        only when that partner changed, so pixel entries are not scanned). A repair retranslates these instead
+        imm11 + index * 4 fix and the per-location split), in the stages that have them (vertex, geometry,
+        pixel, mesh; tessellation arrays are per-vertex/control-point and are not split, so those entries are
+        not scanned). A repair retranslates these instead
         of reusing the wrong components byte for byte. Modules that cannot be read are left to the reuse path's
         own error, not silently selected or dropped here"""
         out = set()
         for i in range(self.ne):
             o = self.eo + ENTRY.size * i
-            if self.m[o + 16] not in (VK['STAGE_VS'], VK['STAGE_TCS'], VK['STAGE_TES'], VK['STAGE_GS'], VK['STAGE_MS']): continue
+            if self.m[o + 16] not in (VK['STAGE_VS'], VK['STAGE_GS'], VK['STAGE_FS'], VK['STAGE_MS']): continue
             key, _e, _b, _c1, mods = self.entry(i)
             for variant, size, stored, codec in mods:
                 if variant != VK['MOD_BASE']: continue

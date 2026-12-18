@@ -83,11 +83,10 @@ void vka_drv_fill(const vka_bstate *s, int nvn_stage, int bank, int pool, uint8_
 // shader's pool array and the handle field 4K: such a field keeps its pool-local ID and is counted, never wrapped into another pool's sampler)
 typedef struct { uint64_t tex_based, samp_based, tex_overflow, samp_overflow; } vka_pool_base_stats;
 void vka_pool_base_stats_get(vka_pool_base_stats *out);
-// [re4-iface-v1] Descriptor array elements (count > 1) the walk filled by repeating element 0, by binding kind and by
-// sampler kind (DMSH_VK_KIND_* under 32): the kinds whose element encoding is not proven in this path (a slot array's
-// index is a handle ID here, not a slot), counted loud and bounded instead of guessed. Kinds with a proven 8-byte
-// stride (the *_UBO / *_C2A handle arrays, SBUF_UBO's addresses) and the by-construction repeats (C1, SUPPORT,
-// DRVCB, the gmem segments, SHARED_SPILL, SAMP_ID, IMG_UBO's uniform-index mirror) are not counted
+// [re4-iface-v1] Descriptor array elements (count > 1) past their slot range, by binding kind and by sampler kind
+// (DMSH_VK_KIND_* under 32): element k of a slot array is slot reg + k (its sampler half sreg + k, paired), of a
+// handle/address array the word at off + 8k; an element whose slot runs past the stage's slots binds nothing and
+// is counted loud and bounded, never wrapped or repeated from element 0
 typedef struct { uint64_t kind[32], skind[32]; } vka_desc_repeat_stats;
 void vka_desc_repeat_stats_get(vka_desc_repeat_stats *out);
 size_t vka_drv_size(int bank);

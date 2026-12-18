@@ -106,6 +106,16 @@ class IfaceV1(unittest.TestCase):
         for delta in (0x1c0, 0x1c4, 0x1c8, 0x1cc):
             self.assertIn(delta, consts)
 
+    def test_ipa_idx_constant_no_w_multiply(self):
+        # IPA.IDX R6, a[UR0 + 0x80]: frequency 1 (constant, flat) reads as it is; frequency 0 (pass,
+        # perspective) multiplies by w. OpFMul is 133
+        for freq, want_mul in ((1, False), (0, True)):
+            with self.subTest(freq=freq):
+                lo = 0x526 | PT << 12 | 6 << 16 | 0 << 24
+                hi = CTRL | (0x80 >> 2) | freq << 14   # addr words at bits 64..71, frequency at 78..79
+                code = PS_HEADER + inst(hi, lo) + inst(*stg(6)) + inst(*EXIT)
+                self.assertEqual(133 in opcodes(self.translate(code, 'ps')), want_mul)
+
     def test_fswzadd_ampere_masks_fold(self):
         for lane, mask, op in ((1, 0x66, 207), (2, 0x5a, 208)):   # OpDPdx / OpDPdy
             with self.subTest(mask=hex(mask)):

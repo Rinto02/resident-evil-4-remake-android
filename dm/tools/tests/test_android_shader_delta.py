@@ -896,8 +896,8 @@ class Repair(unittest.TestCase):
 
     def test_iface_keys_selects_indexed_io(self):
         # [re4-iface-v1] a vertex entry whose base module declares a vec4[32] array output (indexed attributes)
-        # is retranslated by a repair, so the phys ALD/AST component fix reaches it; an ordinary vertex entry
-        # and a pixel entry with the same array input are reused (the pixel shader follows its vertex partner)
+        # is retranslated by a repair, so the phys ALD/AST component fix and the per-location split reach it;
+        # a pixel entry with the same array is retranslated too (it splits as well), an ordinary entry reused
         def words(*ins):
             w = [0x07230203, 0x00010000, 0, 32, 0]
             for op, *ops in ins:
@@ -930,8 +930,8 @@ class Repair(unittest.TestCase):
             path.write_bytes(head + entries + binds + mods + b'\0' * (blo - mo - len(mods)) + blob)
             lib = delta.Library(str(path))
             try:
-                self.assertEqual(lib.iface_keys(None), {f'{1:016x}'},
-                                 'the indexed-IO vertex entry is retranslated, the rest reused')
+                self.assertEqual(lib.iface_keys(None), {f'{1:016x}', f'{3:016x}'},
+                                 'the indexed-IO vertex and pixel entries are retranslated, the ordinary one reused')
             finally:
                 lib.close()
 

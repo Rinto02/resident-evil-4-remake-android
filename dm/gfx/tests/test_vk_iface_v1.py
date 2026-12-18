@@ -130,5 +130,60 @@ class AlphaShapes(unittest.TestCase):
         self.assertFalse(spv.alpha_test(spv.Module(ivec4), 7))
 
 
+class SplitArrayIo(unittest.TestCase):
+    """The indexed array split per location: dynamic and constant index loads/stores dispatched."""
+
+    def vs_dynamic(self):
+        # vec4[32] output at 0; a dynamic index from a vec4 input's x bit-cast, a whole store through it,
+        # a constant-index component store, and a dynamic component load kept alive in the vec4 output at 40
+        main, void, fn, f32, vec4, u32, c32, arr = 1, 2, 3, 4, 5, 6, 7, 8
+        ptr_arr, ptr_vec, ptr_f, out_arr, out_vec, in_vec = 9, 10, 11, 12, 13, 14
+        c1, one, idx_v, idx, chain, chain_c, chain_l, val, loaded, bc = 15, 16, 17, 18, 19, 20, 21, 22, 23, 24
+        body = [ins(spv.OP_CAPABILITY, 1), ins(OP_MEMORY_MODEL, 0, 1),
+                ins(spv.OP_ENTRY_POINT, 0, main, *spv.lit_string('main'), out_arr, out_vec, in_vec),
+                ins(spv.OP_DECORATE, out_arr, spv.DEC_LOCATION, 0),
+                ins(spv.OP_DECORATE, out_vec, spv.DEC_LOCATION, 40),
+                ins(spv.OP_DECORATE, in_vec, spv.DEC_LOCATION, 41),
+                ins(spv.OP_TYPE_VOID, void), ins(OP_TYPE_FUNCTION, fn, void),
+                ins(spv.OP_TYPE_FLOAT, f32, 32), ins(spv.OP_TYPE_VECTOR, vec4, f32, 4),
+                ins(spv.OP_TYPE_INT, u32, 32, 0), ins(spv.OP_CONSTANT, u32, c32, 32),
+                ins(spv.OP_CONSTANT, u32, c1, 1),
+                ins(OP_TYPE_ARRAY, arr, vec4, c32),
+                ins(spv.OP_TYPE_POINTER, ptr_arr, spv.SC_OUTPUT, arr),
+                ins(spv.OP_TYPE_POINTER, ptr_vec, spv.SC_OUTPUT, vec4),
+                ins(spv.OP_TYPE_POINTER, 25, spv.SC_INPUT, vec4),
+                ins(spv.OP_TYPE_POINTER, ptr_f, spv.SC_OUTPUT, f32),
+                ins(spv.OP_VARIABLE, ptr_arr, out_arr, spv.SC_OUTPUT),
+                ins(spv.OP_VARIABLE, ptr_vec, out_vec, spv.SC_OUTPUT),
+                ins(spv.OP_VARIABLE, 25, in_vec, spv.SC_INPUT),
+                ins(spv.OP_FUNCTION, void, main, 0, fn), ins(spv.OP_LABEL, 30),
+                ins(spv.OP_LOAD, vec4, idx_v, in_vec),
+                ins(spv.OP_COMPOSITE_EXTRACT, f32, one, idx_v, 0),
+                ins(124, u32, idx, one),                                   # OpBitcast: a dynamic index
+                ins(spv.OP_ACCESS_CHAIN, ptr_vec, chain, out_arr, idx),
+                ins(spv.OP_STORE, chain, idx_v),                           # dynamic whole store
+                ins(spv.OP_ACCESS_CHAIN, ptr_f, chain_c, out_arr, c1, c1),
+                ins(spv.OP_STORE, chain_c, one),                           # constant component store
+                ins(spv.OP_ACCESS_CHAIN, ptr_f, chain_l, out_arr, idx, c1),
+                ins(spv.OP_LOAD, f32, loaded, chain_l),                    # dynamic component load
+                ins(80, vec4, bc, loaded, loaded, loaded, loaded),        # OpCompositeConstruct
+                ins(spv.OP_STORE, out_vec, bc),
+                ins(spv.OP_RETURN), ins(spv.OP_FUNCTION_END)]
+        return module(0, body)
+
+    def test_split_dispatches(self):
+        m = spv.Module(self.vs_dynamic())
+        self.assertEqual(spv.split_array_io(m), (1, 0))
+        self.assertEqual(m.io_locations(spv.SC_OUTPUT), set(range(32)) | {40})
+        self.assertTrue(all(m.array_len(t) == 1 for _, t in m.io(spv.SC_OUTPUT).values()))
+        validate(self, m.data())
+
+    def test_split_then_init_outputs(self):
+        m = spv.Module(self.vs_dynamic())
+        spv.split_array_io(m)
+        self.assertEqual(spv.init_outputs(m, extra_locations=(5, 33)), [33])
+        validate(self, m.data())
+
+
 if __name__ == '__main__':
     unittest.main()

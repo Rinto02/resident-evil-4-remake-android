@@ -993,6 +993,7 @@ def finish(key, w, job, c1):
         if str(e).startswith('more than '): return 'reflection failed', str(e) + binding_diagnosis(binds, pool_stats, VK['STAGE_BINDINGS']), None   # whole, never cut to 160
         return 'reflection failed', str(e)[:160], None
     if not hmma: spv.cache_raw_loads(m, {e['id'] for e in binds if e['kind'] == abi.KIND_GMEM_MAP})   # the raw load helpers' runs read at once from the pool entry kept last (vk_android_spv.py cache_raw_loads)
+    iface_split = spv.split_array_io(m, (spv.SC_OUTPUT,) if stage == 'gs' else (spv.SC_INPUT, spv.SC_OUTPUT)) if stage in ('vs', 'ps', 'gs') else (0, 0)   # [re4-iface-v1] indexed array IO per location (vk_android_spv.py split_array_io); tessellation/mesh arrays are per-vertex/control-point, never split
     pad, per_vertex = [], []
     if stage == 'ps':   # LDTRAM's dm_pv inputs as PerVertexKHR arrays at their own locations (vk_android_spv.py per_vertex_inputs), before the inputs its vertex shaders are padded for are read and before a mesh program's per-primitive inputs: a location that is both is no module this build knows
         try: per_vertex = spv.per_vertex_inputs(m)
@@ -1031,7 +1032,7 @@ def finish(key, w, job, c1):
             if not sp: e['kind'] = abi.KIND_UNKNOWN; continue   # (the replay then refuses the shader)
             e['bytes'] = sp['bytes']; shared = sp['workgroup']
     refl = {'key': key, 'stage': stage, 'source': f'{name}#{k}', 'pc_paired': pc_of[key], 'c1': c1.hex(), 'local': job.get('local') or [1, 1, 1], 'shared': shared,
-            'notes': res['notes'], 'vs_pad': pad, 'mesh': res.get('mesh'), 'ps_prim': prim, 'ps_per_vertex': per_vertex, 'caps_dropped': dropped, 'caps_added': added, 'precise': n_precise, 'hmma_lds': hmma, 'ubo_tables': ubo_tables, 'drv_reads': drv_reads(binds, m), 'tf': job.get('tf'), **fa,
+            'notes': res['notes'], 'vs_pad': pad, 'mesh': res.get('mesh'), 'ps_prim': prim, 'ps_per_vertex': per_vertex, 'caps_dropped': dropped, 'caps_added': added, 'precise': n_precise, 'hmma_lds': hmma, 'ubo_tables': ubo_tables, 'iface_split': iface_split, 'drv_reads': drv_reads(binds, m), 'tf': job.get('tf'), **fa,
             'bindings': [{kk: v for kk, v in e.items() if kk not in ('id', 'tbind', 'index')} for e in binds]}
     if res.get('first_store'): refl['first_store'] = res['first_store']
     if tex_pool: refl['tex_pool'] = tex_pool   # (only then: the records of a shader that fits stay as they were)

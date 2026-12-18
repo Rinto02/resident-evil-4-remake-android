@@ -40,8 +40,8 @@ static int ubo_samp_id(const vka_bstate *s, uint32_t h) { if (h == HANDLE_NONE) 
 // The sampler half of a combined image sampler (skind, sreg, soff); element k of an array
 static int samp_of(const vka_bstate *s, int st, const dmsh_vk_bind *b, unsigned k, vka_read_fn rd, void *ctx) {
     switch (b->skind) {
-    case DMSH_VK_KIND_SAMP_TEX: return b->sreg >= 0 && b->sreg < VKA_NTEX ? ubo_samp_id(s, (uint32_t)s->tex[st][b->sreg]) : 0;
-    case DMSH_VK_KIND_SAMP: return b->sreg >= 0 && b->sreg < 128 ? ubo_samp_id(s, (uint32_t)s->samp[st][b->sreg]) : 0;
+    case DMSH_VK_KIND_SAMP_TEX: return b->sreg >= 0 && b->sreg + (int)k < VKA_NTEX ? ubo_samp_id(s, (uint32_t)s->tex[st][b->sreg + k]) : 0;   // [re4-iface-v1] element k: slot sreg + k, paired with the texture half
+    case DMSH_VK_KIND_SAMP: return b->sreg >= 0 && b->sreg + (int)k < 128 ? ubo_samp_id(s, (uint32_t)s->samp[st][b->sreg + k]) : 0;   // [re4-iface-v1] element k: sampler slot sreg + k
     case DMSH_VK_KIND_SAMP_ID: return b->sreg > 0 ? b->sreg : 0;   // a constant of the shader (nvn_mtl.m NVN_RB_SAMPI): taken as it is
     case DMSH_VK_KIND_SAMP_UBO: {
         uint32_t word = (uint32_t)ubo_word(s, st, b->sreg, b->soff + ubo_elem(b, k), 4, rd, ctx);
@@ -56,6 +56,14 @@ static int samp_of(const vka_bstate *s, int st, const dmsh_vk_bind *b, unsigned 
         uint64_t sw = b->soff != 0xFFFF ? vka_c2_handle(s, st, b->soff) : 0;
         return ubo_samp_id(s, (uint32_t)(vka_c2_handle(s, st, b->off + 8u * k) | sw)); }
     default: return 0;
+    }
+}
+static int desc_slot_limit(uint8_t kind) {
+    switch (kind) {
+    case DMSH_VK_KIND_CBUF: case DMSH_VK_KIND_SBUF: case DMSH_VK_KIND_UBO_PTR: return 16;
+    case DMSH_VK_KIND_IMG: return 32;
+    case DMSH_VK_KIND_SAMP: return 128;
+    default: return VKA_NTEX;
     }
 }
 
@@ -124,19 +132,19 @@ int vka_walk(const vka_bstate *s, int st, const dmsh_vk_entry *e, const dmsh_vk_
             vka_res r = {.desc = b->desc, .flags = b->flags, .dim = b->dim, .binding = b->binding, .elem = (uint16_t)k, .kind = b->kind, .reg = (int16_t)b->reg, .off = b->off};
             int reg = b->reg;
             int noslot = (b->flags & DMSH_VK_BF_NOSLOT) || reg < 0;   // [re4-literal-base-v1] an older library's SBUF_UBO reg -2 is no slot here: c[1] is literals, never a base
-            if (k && desc_repeat_kind(b->kind) && b->kind < 32)   // [re4-iface-v1] this element repeats element 0 (vka_bind.h)
+            if (k && desc_repeat_kind(b->kind) && b->kind < 32 && reg >= 0 && reg + (int)k >= desc_slot_limit(b->kind))   // [re4-iface-v1] element k past the slot range: binds nothing, counted (vka_bind.h)
                 atomic_fetch_add_explicit(&g_desc_repeat_kind[b->kind], 1, memory_order_relaxed);
-            if (k && b->skind && desc_repeat_kind(b->skind) && b->skind < 32 && b->kind != b->skind)
+            if (k && b->skind && desc_repeat_kind(b->skind) && b->skind < 32 && b->kind != b->skind && b->sreg >= 0 && b->sreg + (int)k >= desc_slot_limit(b->skind))
                 atomic_fetch_add_explicit(&g_desc_repeat_skind[b->skind], 1, memory_order_relaxed);
             switch (b->kind) {
             case DMSH_VK_KIND_CBUF:
-                if (!noslot && reg < 16 && s->ubo[st][reg].addr) { r.what = VKA_R_BUF; r.addr = s->ubo[st][reg].addr; r.size = s->ubo[st][reg].size; }
+                if (!noslot && reg + (int)k < 16 && s->ubo[st][reg + k].addr) { r.what = VKA_R_BUF; r.addr = s->ubo[st][reg + k].addr; r.size = s->ubo[st][reg + k].size; }   // [re4-iface-v1] element k: uniform slot reg + k
                 break;
             case DMSH_VK_KIND_C1: r.what = VKA_R_C1; break;
             case DMSH_VK_KIND_SUPPORT: r.what = VKA_R_SUPPORT; break;
             case DMSH_VK_KIND_DRVCB: r.what = VKA_R_DRV; r.bank = (int16_t)reg; break;
             case DMSH_VK_KIND_SBUF: case DMSH_VK_KIND_UBO_PTR: {
-                const vka_range *u = noslot || reg >= 16 ? NULL : b->kind == DMSH_VK_KIND_SBUF ? &s->ssbo[st][reg] : &s->ubo[st][reg];
+                const vka_range *u = noslot || reg + (int)k >= 16 ? NULL : b->kind == DMSH_VK_KIND_SBUF ? &s->ssbo[st][reg + k] : &s->ubo[st][reg + k];   // [re4-iface-v1] element k: slot reg + k
                 if (u && u->addr) { r.what = VKA_R_BUF; r.addr = u->addr; r.size = u->size; }
                 break; }
             case DMSH_VK_KIND_SBUF_UBO: {
@@ -164,7 +172,7 @@ int vka_walk(const vka_bstate *s, int st, const dmsh_vk_entry *e, const dmsh_vk_
             case DMSH_VK_KIND_TEX: case DMSH_VK_KIND_TEX_UBO: case DMSH_VK_KIND_TEX_C2A: {
                 int tid = b->kind == DMSH_VK_KIND_TEX_UBO ? (noslot ? 0 : ubo_tex_id(s, (uint32_t)ubo_word(s, st, reg, b->off + ubo_elem(b, k), 4, rd, ctx)))
                         : b->kind == DMSH_VK_KIND_TEX_C2A ? ubo_tex_id(s, (uint32_t)vka_c2_handle(s, st, b->off + 8u * k))
-                        : noslot ? 0 : ubo_tex_id(s, (uint32_t)vka_tex_slot(s, st, (unsigned)reg));
+                        : noslot || reg + (int)k >= VKA_NTEX ? 0 : ubo_tex_id(s, (uint32_t)vka_tex_slot(s, st, (unsigned)(reg + k)));   // [re4-iface-v1] element k: texture slot reg + k, its sampler half sreg + k
                 int sid = b->skind ? samp_of(s, st, b, k, rd, ctx) : 0;
                 // Two uniform words ORed into one handle (TEX_UBO with SAMP_UBO): the shader does not say which word carries the texture ID and which the sampler ID, and
                 // the translator names the first operand the texture. A game that keeps its sampler words first (The Duskbloods Network Test's final blend: sampler IDs in
@@ -176,11 +184,11 @@ int vka_walk(const vka_bstate *s, int st, const dmsh_vk_entry *e, const dmsh_vk_
                 if (tid) { r.what = VKA_R_TEX; r.tid = tid; r.sid = sid; }
                 break; }
             case DMSH_VK_KIND_TBUF: {
-                int tid = noslot ? 0 : ubo_tex_id(s, (uint32_t)vka_tex_slot(s, st, (unsigned)reg));
+                int tid = noslot || reg + (int)k >= VKA_NTEX ? 0 : ubo_tex_id(s, (uint32_t)vka_tex_slot(s, st, (unsigned)(reg + k)));   // [re4-iface-v1] element k: slot reg + k
                 if (tid) { r.what = VKA_R_TBUF; r.tid = tid; }
                 break; }
             case DMSH_VK_KIND_IMG: {
-                int tid = noslot || reg >= 32 ? 0 : ubo_tex_id(s, (uint32_t)s->img[st][reg]);
+                int tid = noslot || reg + (int)k >= 32 ? 0 : ubo_tex_id(s, (uint32_t)s->img[st][reg + k]);   // [re4-iface-v1] element k: image slot reg + k
                 if (tid) { r.what = VKA_R_IMG; r.tid = tid; }
                 break; }
             case DMSH_VK_KIND_TBUF_UBO: {   // a buffer texture's handle in the game's uniform buffer, read as a texel buffer (vk_android_spv.py row_fetch_buffers; vka_tbuf.c)
