@@ -33,7 +33,7 @@ def ast(ra, data, addr, count=4):
 
 
 def stg(data):
-    return (CTRL, 0x986 | PT << 12 | data << 16 | 2 << 24)   # STG [R2.64], Rdata: keeps the value alive
+    return (CTRL, 0x986 | PT << 12 | 2 << 24 | data << 32)   # STG [R2.64], Rdata (data is Rb): keeps the value alive
 
 
 PS_HEADER = struct.pack('<32I', *([0x000c5482] + [0] * 5 + [0xaa] + [0] * 11 + [0xf] + [0] * 13))
@@ -110,7 +110,7 @@ class IfaceV1(unittest.TestCase):
         for lane, mask, op in ((1, 0x66, 207), (2, 0x5a, 208)):   # OpDPdx / OpDPdy
             with self.subTest(mask=hex(mask)):
                 code = PS_HEADER + inst(*IPA_R9) + inst(*shfl_bfly(1, 9, lane))
-                code += inst(*fswzadd(6, 1, mask, 9)) + inst(*STORE_R6) + inst(*EXIT)
+                code += inst(*fswzadd(6, 1, mask, 9)) + inst(*stg(6)) + inst(*EXIT)
                 self.assertIn(op, opcodes(self.translate(code, 'ps')))
 
 
