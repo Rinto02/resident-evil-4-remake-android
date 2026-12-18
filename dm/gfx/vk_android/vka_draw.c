@@ -2531,7 +2531,7 @@ static int bisect_drop(vka_shader *const *sh) {
 // 50 M vertices or 1 M instances are logged and their instance count set to 0, to show which draws time the GPU out and what they read (slow: a wait for each such part)
 // The dispatches' writable storage buffers and buffer textures are kept in a ring (ind_note_dispatch), so a line can name the last ones whose bindings cover the arguments
 enum { INDQ = 4096, INDW = 8192 };
-static struct { uint64_t a, vs, ps; uint8_t indexed; } g_indq[INDQ]; static int g_nindq;   // (the replay thread)
+static struct { uint64_t a, vs, ps, mdi; uint32_t mdi_n, mdi_st; uint8_t indexed; } g_indq[INDQ];   // [re4-ind-v3] MDI records too static int g_nindq;   // (the replay thread)
 // With each entry the dispatch's buffer textures (read or written: their IDs), so the line can show what the writer read (ind_inputs)
 static struct { uint64_t key, lo, hi, frame; int tid[8]; } g_indw[INDW]; static unsigned g_nindw;
 int vka_ind_split(void) { return VKA_ENV("DM_VK_IND_PEEK", 0) == 4; }
@@ -2589,6 +2589,21 @@ void vka_ind_check(void) {
     static _Atomic int lines; uint64_t vka_frame(void);
     for (int i = 0; i < g_nindq; i++) {
         volatile uint32_t *w = (volatile uint32_t *)(uintptr_t)g_indq[i].a; uint32_t cnt = w[0], inst = w[1];
+        if (g_indq[i].mdi_n && g_indq[i].mdi) {   // [re4-ind-v3] every record the GPU will read, not only the first
+            uint32_t n = *(volatile uint32_t *)(uintptr_t)g_indq[i].mdi; if (n > g_indq[i].mdi_n) n = g_indq[i].mdi_n;
+            uint64_t sum = 0; uint32_t mx = 0;
+            for (uint32_t r = 0; r < n; r++) { const volatile uint32_t *rw = (const volatile uint32_t *)(uintptr_t)(g_indq[i].a + (uint64_t)r * g_indq[i].mdi_st);
+                uint64_t v = (uint64_t)rw[0] * rw[1]; sum += v; if (rw[1] > mx) mx = rw[1]; }
+            static _Atomic int mdi_lines;
+            if (sum > 1000000ull && atomic_fetch_add(&mdi_lines, 1) < 64) {
+                VRED("[re4-ind-v3] frame %llu %s MDI at %#llx records %u/%u stride %u sum_count_x_inst=%llu max_inst=%u vs %016llx ps %016llx",
+                     (unsigned long long)vka_frame(), g_indq[i].indexed ? "indexed" : "plain", (unsigned long long)g_indq[i].a, n, g_indq[i].mdi_n, g_indq[i].mdi_st,
+                     (unsigned long long)sum, mx, (unsigned long long)g_indq[i].vs, (unsigned long long)g_indq[i].ps);
+                for (uint32_t r = 0; r < n && r < 16; r++) { const volatile uint32_t *rw = (const volatile uint32_t *)(uintptr_t)(g_indq[i].a + (uint64_t)r * g_indq[i].mdi_st);
+                    VRED("[re4-ind-v3]   record %u: count %u instances %u first %u %u %u", r, rw[0], rw[1], rw[2], rw[3], g_indq[i].indexed ? rw[4] : 0); }
+            }
+            continue;
+        }
         if (!((uint64_t)cnt * inst > 50000000ull || inst > 1000000u)) continue;
         if (atomic_fetch_add(&lines, 1) < 200) {
             char wr[400]; ind_writers(g_indq[i].a, wr, sizeof wr);
@@ -2605,7 +2620,7 @@ void vka_ind_check(void) {
 static int ind_peek(vka_shader *const *sh, uint64_t ind, uint64_t mdi, uint32_t mdi_n, uint32_t mdi_st, int indexed) {
     int mode = (int)VKA_ENV("DM_VK_IND_PEEK", 0);
     if (!mode || !ind) return 0;
-    if (mode == 4) { if (g_nindq < INDQ) g_indq[g_nindq++] = (typeof(g_indq[0])){ind, sh[0] ? sh[0]->key : 0, sh[1] ? sh[1]->key : 0, (uint8_t)indexed}; return 0; }
+    if (mode == 4) { if (g_nindq < INDQ) g_indq[g_nindq++] = (typeof(g_indq[0])){ind, sh[0] ? sh[0]->key : 0, sh[1] ? sh[1]->key : 0, mdi, mdi_n, mdi_st, (uint8_t)indexed}; return 0; }
     static _Atomic int lines, big_lines;
     const volatile uint32_t *w = (const volatile uint32_t *)(uintptr_t)ind;
     uint32_t cnt = w[0], inst = w[1], n = mdi_n && mdi ? *(const volatile uint32_t *)(uintptr_t)mdi : 1;
@@ -3407,7 +3422,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     } else if (dw) {
         if (ind) { VkBuffer b, cb; VkDeviceSize o, co; if (ind_peek(sh, ind, mdi, mdi_n, mdi_st, 0)) { g_skipped++; return; }
                    VRED_ONCE("indirect draws: outside vertex shaders, the driver segment's base instance (c0 + 0x644) reads the record's, not the GPU's");
-                   if (mdi_n) { if (mdi_ranges(ind, mdi, mdi_n, mdi_st, 16, &b, &o, &cb, &co)) vk.vkCmdDrawIndirectCount(g_cb, b, o, cb, co, mdi_n, mdi_st); else mdi_cpu(0, ind, mdi, mdi_n, mdi_st); }
+                   if (mdi_n) { if (mdi_ranges(ind, mdi, mdi_n, mdi_st, 16, &b, &o, &cb, &co)) PSQ(vk.vkCmdDrawIndirectCount(g_cb, b, o, cb, co, mdi_n, mdi_st)); else PSQ(mdi_cpu(0, ind, mdi, mdi_n, mdi_st));   // [re4-gpuprof-v3] MDI inside pstats }
                    else { if (!addr_need(ind, 16, &b, &o, "indirect draw arguments") || (o & 3)) SKIPD(VKS_GUESTMEM, "indirect draw arguments at %#llx are not in placed guest RAM: skipped", (unsigned long long)ind);
                           PSQ(vk.vkCmdDrawIndirect(g_cb, b, o, 1, 16)); } }
         else {
@@ -3467,7 +3482,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
         } else if (!addr_need(di->ibuf, ind ? isz : isz * (uint64_t)(di->count > 0 ? di->count : 1), &ib, &io, "an index buffer") || io % isz) SKIPD(VKS_GUESTMEM, "index buffer at %#llx is not in placed guest RAM: skipped", (unsigned long long)di->ibuf);
         ib_bind(ib, io, it);
         if (ind) { VkBuffer b, cb; VkDeviceSize o, co; if (ind_peek(sh, ind, mdi, mdi_n, mdi_st, 1)) { g_skipped++; return; }
-                   if (mdi_n) { if (mdi_ranges(ind, mdi, mdi_n, mdi_st, 20, &b, &o, &cb, &co)) vk.vkCmdDrawIndexedIndirectCount(g_cb, b, o, cb, co, mdi_n, mdi_st); else mdi_cpu(1, ind, mdi, mdi_n, mdi_st); }
+                   if (mdi_n) { if (mdi_ranges(ind, mdi, mdi_n, mdi_st, 20, &b, &o, &cb, &co)) PSQ(vk.vkCmdDrawIndexedIndirectCount(g_cb, b, o, cb, co, mdi_n, mdi_st)); else PSQ(mdi_cpu(1, ind, mdi, mdi_n, mdi_st));   // [re4-gpuprof-v3] }
                    else { if (!addr_need(ind, 20, &b, &o, "indirect draw arguments") || (o & 3)) SKIPD(VKS_GUESTMEM, "indirect draw arguments at %#llx are not in placed guest RAM: skipped", (unsigned long long)ind);
                           PSQ(vk.vkCmdDrawIndexedIndirect(g_cb, b, o, 1, 20)); } }
         else if (istart) {   // the run's first draw: indirect, its instance count raised by the draws that join
