@@ -21,6 +21,7 @@
 // key pair and by pixel key). The profiled frame then costs far more than the others (thousands of passes); its relative split is what counts
 #if defined(__ANDROID__)
 #include "vka.h"
+#include "vka_pstats.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -44,7 +45,7 @@ static gp_what g_w;                     // what the open step recorded so far
 // invocations, primitives into and out of clipping, fragment shader invocations), so the report can say where primitives go: one into clipping and not out is trivially
 // rejected (wholly outside the view volume). "gpu prof pstats" lines: the frame's totals, then the shader pairs and the passes that lose the most primitives that way.
 // Each query waits for the command encoder (vka_enc_sync), so the profiled frame gets slower still
-enum { PSN = 8192, PSV = 7 };   // [re4-gpuprof-v3] + geometry invocations/primitives
+enum { PSN = 8192, PSV = VKA_PS_COUNT };   // [re4-gpuprof-v4] slots in Vulkan bit order (vka_pstats.h)
 static VkQueryPool g_ps; static int g_ps_ok = -1, g_ps_on, g_psn;
 static struct { uint64_t vs, fs, pass; uint32_t w, h; uint64_t ib; uint32_t cnt; int32_t bv; float vx; } g_psd[PSN];
 static PFN_vkCmdBeginQuery g_qb; static PFN_vkCmdEndQuery g_qe;
@@ -54,9 +55,11 @@ static int ps_init(void) {
     PFN_vkCreateQueryPool create = (PFN_vkCreateQueryPool)vk.vkGetDeviceProcAddr(V.dev, "vkCreateQueryPool");
     g_qb = (PFN_vkCmdBeginQuery)vk.vkGetDeviceProcAddr(V.dev, "vkCmdBeginQuery"); g_qe = (PFN_vkCmdEndQuery)vk.vkGetDeviceProcAddr(V.dev, "vkCmdEndQuery");
     VkQueryPoolCreateInfo ci = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS, .queryCount = PSN,
+        // [re4-gpuprof-v4] written in ascending bit order: results come back in bit order (vka_pstats.h), never expression order
         .pipelineStatistics = VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT | VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT |
-                              VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT | VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT | VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT |
-                              VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_INVOCATIONS_BIT | VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT};
+                              VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_INVOCATIONS_BIT | VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT |
+                              VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT | VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT |
+                              VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT};
     if (!create || !g_qb || !g_qe || create(V.dev, &ci, NULL, &g_ps)) { VRED("gpu prof pstats: no pipeline statistics query pool (the device's pipelineStatisticsQuery?)"); return 0; }
     g_ps_ok = 1; return 1;
 }
@@ -69,44 +72,44 @@ int vka_gp_draw_begin(VkCommandBuffer cb, uint64_t vs, uint64_t fs, uint32_t w, 
 }
 void vka_gp_draw_end(VkCommandBuffer cb, int q) { if (q >= 0) { vka_enc_sync(); g_qe(cb, g_ps, (uint32_t)q); } }
 typedef struct { uint64_t a, b; uint32_t n, w, h; uint64_t v[PSV]; } ps_agg;
-static int64_t ps_rej(const ps_agg *g) { return (int64_t)g->v[2] - (int64_t)g->v[3]; }
+static int64_t ps_rej(const ps_agg *g) { return (int64_t)g->v[VKA_PS_CLIP_INV] - (int64_t)g->v[VKA_PS_CLIP_PRIMS]; }
 static int ps_by_rej(const void *x, const void *y) { int64_t a = ps_rej(x), b = ps_rej(y); return b > a ? 1 : b < a ? -1 : 0; }
 static void ps_report(void) {
     if (!g_ps_on || !g_psn) return;
     static uint64_t r[PSN][PSV];
     if (g_get(V.dev, g_ps, 0, (uint32_t)g_psn, sizeof r, r, PSV * 8, VK_QUERY_RESULT_64_BIT)) { VLOG("gpu prof pstats: results not ready"); return; }
     uint64_t t[PSV] = {0}; for (int i = 0; i < g_psn; i++) for (int v = 0; v < PSV; v++) t[v] += r[i][v];
-    VLOG("[re4-gpuprof-v3] gpu prof pstats: frame %llu, %d draws: %llu input primitives, %llu vertex shader invocations, %llu primitives into clipping, %llu out (%.1f %% rejected there), %llu fragment shader invocations, %llu geometry invocations, %llu geometry primitives",
-         (unsigned long long)g_frame, g_psn, (unsigned long long)t[0], (unsigned long long)t[1], (unsigned long long)t[2], (unsigned long long)t[3], t[2] ? 100.0 * ((double)t[2] - (double)t[3]) / (double)t[2] : 0.0, (unsigned long long)t[4], (unsigned long long)t[5], (unsigned long long)t[6]);
+    VLOG("[re4-gpuprof-v4] gpu prof pstats: frame %llu, %d draws: %llu input primitives, %llu vertex shader invocations, %llu primitives into clipping, %llu out (%.1f %% rejected there), %llu fragment shader invocations, %llu geometry invocations, %llu geometry primitives",
+         (unsigned long long)g_frame, g_psn, (unsigned long long)t[VKA_PS_INPUT_PRIMS], (unsigned long long)t[VKA_PS_VERTEX_INV], (unsigned long long)t[VKA_PS_CLIP_INV], (unsigned long long)t[VKA_PS_CLIP_PRIMS], t[VKA_PS_CLIP_INV] ? 100.0 * ((double)t[VKA_PS_CLIP_INV] - (double)t[VKA_PS_CLIP_PRIMS]) / (double)t[VKA_PS_CLIP_INV] : 0.0, (unsigned long long)t[VKA_PS_FRAGMENT_INV], (unsigned long long)t[VKA_PS_GEOMETRY_INV], (unsigned long long)t[VKA_PS_GEOMETRY_PRIMS]);
     {   // draws wholly outside the view volume (no primitive out of clipping) against those partly in it: object culling missed the first, the second straddle the view
         uint64_t nw = 0, pw = 0, np = 0, pp = 0, nh = 0, ph = 0;
-        for (int i = 0; i < g_psn; i++) { uint64_t in = r[i][2], out = r[i][3]; if (!in) continue;
+        for (int i = 0; i < g_psn; i++) { uint64_t in = r[i][VKA_PS_CLIP_INV], out = r[i][VKA_PS_CLIP_PRIMS]; if (!in) continue;
             if (!out) { nw++; pw += in; } else if (out * 2 < in) { nh++; ph += in; } else { np++; pp += in; } }
         VLOG("gpu prof pstats: draws wholly outside the view %llu (%llu primitives), more than half outside %llu (%llu), at least half inside %llu (%llu)",
              (unsigned long long)nw, (unsigned long long)pw, (unsigned long long)nh, (unsigned long long)ph, (unsigned long long)np, (unsigned long long)pp);
     }
     {   // the wholly-outside draws by shader pair and pass, and their place in the frame (draw index, pass, viewport)
         enum { NW = 64 }; struct { uint64_t vs, fs; uint32_t n; uint64_t prims; uint64_t pmin, pmax; } w[NW]; int nwk = 0;
-        for (int i = 0; i < g_psn; i++) { if (!r[i][2] || r[i][3]) continue;
+        for (int i = 0; i < g_psn; i++) { if (!r[i][VKA_PS_CLIP_INV] || r[i][VKA_PS_CLIP_PRIMS]) continue;
             int j = 0; while (j < nwk && !(w[j].vs == g_psd[i].vs && w[j].fs == g_psd[i].fs)) j++;
             if (j == nwk) { if (nwk == NW) continue; w[j].vs = g_psd[i].vs; w[j].fs = g_psd[i].fs; w[j].n = 0; w[j].prims = 0; w[j].pmin = UINT64_MAX; w[j].pmax = 0; nwk++; }
-            w[j].n++; w[j].prims += r[i][2]; if (g_psd[i].pass < w[j].pmin) w[j].pmin = g_psd[i].pass; if (g_psd[i].pass > w[j].pmax) w[j].pmax = g_psd[i].pass; }
+            w[j].n++; w[j].prims += r[i][VKA_PS_CLIP_INV]; if (g_psd[i].pass < w[j].pmin) w[j].pmin = g_psd[i].pass; if (g_psd[i].pass > w[j].pmax) w[j].pmax = g_psd[i].pass; }
         for (int x = 0; x < nwk; x++) for (int y = x + 1; y < nwk; y++) if (w[y].prims > w[x].prims) { typeof(w[0]) t = w[x]; w[x] = w[y]; w[y] = t; }
         for (int x = 0; x < nwk && x < 12; x++) VLOG("gpu prof pstats:  wholly outside: v %016llx/%016llx %u draws, %llu primitives, passes %llu-%llu", (unsigned long long)w[x].vs,
                                                      (unsigned long long)w[x].fs, w[x].n, (unsigned long long)w[x].prims, (unsigned long long)w[x].pmin, (unsigned long long)w[x].pmax);
         {   // split screen: is a wholly-outside draw the same mesh (index buffer, count, base vertex) as a draw of the frame at another viewport x that is visible?
             uint64_t same_vis = 0, same_out = 0, alone = 0, p_vis = 0;
-            for (int i = 0; i < g_psn; i++) { if (!r[i][2] || r[i][3]) continue;
+            for (int i = 0; i < g_psn; i++) { if (!r[i][VKA_PS_CLIP_INV] || r[i][VKA_PS_CLIP_PRIMS]) continue;
                 int found = 0;
                 for (int k = 0; k < g_psn && found < 2; k++) if (k != i && g_psd[k].ib == g_psd[i].ib && g_psd[k].cnt == g_psd[i].cnt && g_psd[k].bv == g_psd[i].bv && g_psd[k].vx != g_psd[i].vx)
-                    found = r[k][3] ? 2 : 1;
-                if (found == 2) { same_vis++; p_vis += r[i][2]; } else if (found == 1) same_out++; else alone++; }
+                    found = r[k][VKA_PS_CLIP_PRIMS] ? 2 : 1;
+                if (found == 2) { same_vis++; p_vis += r[i][VKA_PS_CLIP_INV]; } else if (found == 1) same_out++; else alone++; }
             VLOG("gpu prof pstats: wholly-outside draws whose mesh is drawn visible at the other view's viewport %llu (%llu primitives), drawn there but outside too %llu, in one view only %llu",
                  (unsigned long long)same_vis, (unsigned long long)p_vis, (unsigned long long)same_out, (unsigned long long)alone);
         }
         if (VKA_ENV("DM_VK_GPUPROF_PSTATS", 0) >= 2)   // =2: each wholly-outside draw's index in the profiled frame's draws, for DM_VK_RT_LOG's lines
-            for (int i = 0, k = 0; i < g_psn && k < 200; i++) if (r[i][2] && !r[i][3]) { k++; VLOG("gpu prof pstats:   outside draw %d: pass %llu, v %016llx/%016llx, %llu primitives",
-                                                                                           i, (unsigned long long)g_psd[i].pass, (unsigned long long)g_psd[i].vs, (unsigned long long)g_psd[i].fs, (unsigned long long)r[i][2]); }
+            for (int i = 0, k = 0; i < g_psn && k < 200; i++) if (r[i][VKA_PS_CLIP_INV] && !r[i][VKA_PS_CLIP_PRIMS]) { k++; VLOG("gpu prof pstats:   outside draw %d: pass %llu, v %016llx/%016llx, %llu primitives",
+                                                                                           i, (unsigned long long)g_psd[i].pass, (unsigned long long)g_psd[i].vs, (unsigned long long)g_psd[i].fs, (unsigned long long)r[i][VKA_PS_CLIP_INV]); }
     }
     enum { NA = 1024 }; static ps_agg agg[2][NA]; int na[2] = {0, 0};   // [0] by shader pair, [1] by pass
     for (int i = 0; i < g_psn; i++) for (int m = 0; m < 2; m++) {
@@ -118,19 +121,19 @@ static void ps_report(void) {
     for (int m = 0; m < 2; m++) {
         qsort(agg[m], (size_t)na[m], sizeof agg[m][0], ps_by_rej);
         for (int x = 0; x < na[m] && x < 16; x++) {
-            const ps_agg *g = &agg[m][x]; double rej = g->v[2] ? 100.0 * (double)ps_rej(g) / (double)g->v[2] : 0;
+            const ps_agg *g = &agg[m][x]; double rej = g->v[VKA_PS_CLIP_INV] ? 100.0 * (double)ps_rej(g) / (double)g->v[VKA_PS_CLIP_INV] : 0;
             if (m) VLOG("gpu prof pstats:  pass %llu (viewport %ux%u), %u draws: %llu primitives, %llu into clipping, %llu out (%.1f %% rejected), %llu vertex invocations, %llu fragment",
-                        (unsigned long long)g->a, g->w, g->h, g->n, (unsigned long long)g->v[0], (unsigned long long)g->v[2], (unsigned long long)g->v[3], rej, (unsigned long long)g->v[1], (unsigned long long)g->v[4]);
+                        (unsigned long long)g->a, g->w, g->h, g->n, (unsigned long long)g->v[VKA_PS_INPUT_PRIMS], (unsigned long long)g->v[VKA_PS_CLIP_INV], (unsigned long long)g->v[VKA_PS_CLIP_PRIMS], rej, (unsigned long long)g->v[VKA_PS_VERTEX_INV], (unsigned long long)g->v[VKA_PS_FRAGMENT_INV]);
             else VLOG("gpu prof pstats:  v %016llx/%016llx (viewport %ux%u), %u draws: %llu primitives, %llu into clipping, %llu out (%.1f %% rejected), %llu vertex invocations, %llu fragment",
-                      (unsigned long long)g->a, (unsigned long long)g->b, g->w, g->h, g->n, (unsigned long long)g->v[0], (unsigned long long)g->v[2], (unsigned long long)g->v[3], rej, (unsigned long long)g->v[1], (unsigned long long)g->v[4]);
+                      (unsigned long long)g->a, (unsigned long long)g->b, g->w, g->h, g->n, (unsigned long long)g->v[VKA_PS_INPUT_PRIMS], (unsigned long long)g->v[VKA_PS_CLIP_INV], (unsigned long long)g->v[VKA_PS_CLIP_PRIMS], rej, (unsigned long long)g->v[VKA_PS_VERTEX_INV], (unsigned long long)g->v[VKA_PS_FRAGMENT_INV]);
         }
     }
     {   // [re4-gpuprof-v3] top pairs by fragment invocations (the dominant draw's coverage, MDI included)
         ps_agg *a = agg[0]; int idx[NA]; for (int i = 0; i < na[0]; i++) idx[i] = i;
-        for (int x = 0; x < na[0]; x++) for (int y = x + 1; y < na[0]; y++) if (a[idx[y]].v[4] > a[idx[x]].v[4]) { int t2 = idx[x]; idx[x] = idx[y]; idx[y] = t2; }
+        for (int x = 0; x < na[0]; x++) for (int y = x + 1; y < na[0]; y++) if (a[idx[y]].v[VKA_PS_FRAGMENT_INV] > a[idx[x]].v[VKA_PS_FRAGMENT_INV]) { int t2 = idx[x]; idx[x] = idx[y]; idx[y] = t2; }
         for (int x = 0; x < na[0] && x < 12; x++) { const ps_agg *g = &a[idx[x]];
-            VLOG("[re4-gpuprof-v3] pstats by fragment: v %016llx/%016llx %u draws: %llu fragment, %llu vertex, %llu geometry invocations, %llu geometry primitives, %llu input primitives",
-                 (unsigned long long)g->a, (unsigned long long)g->b, g->n, (unsigned long long)g->v[4], (unsigned long long)g->v[1], (unsigned long long)g->v[5], (unsigned long long)g->v[6], (unsigned long long)g->v[0]); }
+            VLOG("[re4-gpuprof-v4] pstats by fragment: v %016llx/%016llx %u draws: %llu fragment, %llu vertex, %llu geometry invocations, %llu geometry primitives, %llu input primitives",
+                 (unsigned long long)g->a, (unsigned long long)g->b, g->n, (unsigned long long)g->v[VKA_PS_FRAGMENT_INV], (unsigned long long)g->v[VKA_PS_VERTEX_INV], (unsigned long long)g->v[VKA_PS_GEOMETRY_INV], (unsigned long long)g->v[VKA_PS_GEOMETRY_PRIMS], (unsigned long long)g->v[VKA_PS_INPUT_PRIMS]); }
     }
 }
 void vka_gp_note(char k, uint64_t key, uint64_t pkey, uint64_t work, int ind, uint32_t mdi_max, int bary) {
@@ -256,11 +259,11 @@ void vka_gp_sub_begin(VkCommandBuffer cb, uint64_t frame) {
         if (is_auto) auto_reports++;
         g_state = 1; g_frame = g_last_frame = frame; g_n = 0; vka_gp_active = 1; g_pass_new = 0; memset(&g_w, 0, sizeof g_w);
         int split_env = VKA_ENV("DM_VK_GPUPROF_SPLIT", -1);
-        g_split = split_env >= 0 ? split_env : is_auto && auto_reports <= 2 ? 1 : 0;   // [re4-gpuprof-v2] the bounded default's first two blocks split per draw, no switch needed
+        g_split = split_env >= 0 ? split_env : is_auto ? 1 : 0;   // [re4-gpuprof-v4] every bounded-default block splits per draw: CI28 spent its two split blocks before the heavy scene, leaving it unattributed
         g_reset(cb, g_qp, 0, NQ);
-        g_psn = 0; int ps_env = VKA_ENV("DM_VK_GPUPROF_PSTATS", -1); g_ps_on = (ps_env >= 0 ? ps_env : is_auto && auto_reports <= 2) && ps_init();   // [re4-gpuprof-v3] bounded default first two blocks: pstats too, MDI included
+        g_psn = 0; int ps_env = VKA_ENV("DM_VK_GPUPROF_PSTATS", -1); g_ps_on = (ps_env >= 0 ? ps_env : is_auto) && ps_init();   // [re4-gpuprof-v4] bounded default: pstats on every block too, MDI included
         if (g_ps_on) g_reset(cb, g_ps, 0, PSN);
-        VLOG("[re4-gpuprof-v3] armed frame %llu (%s, every %d, split %d%s, pstats %d, auto block %d/6, gpu frame-9 %.1f ms): "
+        VLOG("[re4-gpuprof-v4] armed frame %llu (%s, every %d, split %d%s, pstats %d, auto block %d/6, gpu frame-9 %.1f ms): "
              "the gpu prof block follows when the frame's fence is done; this frame is slower by the timestamps%s",
              (unsigned long long)frame, is_auto ? "auto slow-frame default" : "DM_VK_GPUPROF set", every, g_split,
              split_env >= 0 ? " set" : is_auto && g_split ? " auto" : "", g_ps_on, is_auto ? auto_reports : 0, prev_ms,

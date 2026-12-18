@@ -3504,7 +3504,7 @@ _Static_assert(sizeof(map_req) == 0x28, "NVNmappingRequest");
 // tail from a 4 MB physical pool and later the higher mips from other pages of it, after writing their texels there on the CPU: aliased, the texture had no storage (created before any
 // mapping) and the later mappings were refused (`[RED] MapVirtual: non-contiguous mapping`). A pool larger than the application pool is sparse from the start
 enum { NVRUN = 1024, VPT_LEAF = 512 };   // a page-table leaf covers 2 MB
-typedef struct { const uint8_t *phys; uint64_t gen; } vpte;
+typedef struct { const uint8_t *phys; uint64_t gen; int32_t sclass; } vpte;   // [re4-gmem-v2] sclass: the mapping request's NVN storage class (0x100 buffer/pitch-linear, 0x120/0x140 compressible texture)
 struct vpool { const pool_t *pool; uint8_t *base; uint64_t len, size, top; int nrun; struct { uint64_t lo, hi; } run[NVRUN]; vpte **pt; };   // len: reserved; size: the pool's; top: highest mapped end so far (logged per 128 MB)
 static struct vpool **g_vp; static int g_nvp, g_cvp;   // the pools with a range of their own, under g_vp_mu
 static pthread_mutex_t g_vp_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -3559,13 +3559,13 @@ static void vrun_set(struct vpool *v, uint64_t lo, uint64_t hi, int mapped) {
 }
 // Page table of a sparse pool (see above). Caller holds g_vp_mu
 static const vpte *vpt_get(const struct vpool *v, uint64_t o) { const vpte *l = v->pt[o >> 21]; return l ? &l[(o >> 12) & (VPT_LEAF - 1)] : NULL; }
-static void vpt_set(struct vpool *v, uint64_t voff, uint64_t size, const uint8_t *phys) {
+static void vpt_set(struct vpool *v, uint64_t voff, uint64_t size, const uint8_t *phys, int32_t sclass) {
     uint64_t gen = atomic_fetch_add(&g_vp_gen, 1) + 1;
     for (uint64_t o = 0; o < size; o += 0x1000) {
         vpte **l = &v->pt[(voff + o) >> 21];
         if (!*l && !phys) continue;   // never mapped: stays unmapped
         if (!*l && !(*l = calloc(VPT_LEAF, sizeof **l))) die("sparse pool page table allocation failed");
-        (*l)[((voff + o) >> 12) & (VPT_LEAF - 1)] = (vpte){phys ? phys + o : NULL, gen};
+        (*l)[((voff + o) >> 12) & (VPT_LEAF - 1)] = (vpte){phys ? phys + o : NULL, gen, phys ? sclass : 0};
     }
 }
 static int vpool_map(struct vpool *v, const map_req *r) {   // caller holds g_vp_mu; → 0 on failure
@@ -3574,7 +3574,7 @@ static int vpool_map(struct vpool *v, const map_req *r) {   // caller holds g_vp
     if (((uint64_t)r->voff | r->size | (uint64_t)r->poff) & 0xFFF) { LOG("[RED] virtual pool %p: request %#llx+%#llx (physical offset %#llx) is not 4 KB aligned", (const void *)v->pool, (unsigned long long)r->voff, (unsigned long long)r->size, (unsigned long long)r->poff); return 0; }
     const pool_t *ph = (const pool_t *)r->phys;
     if (ph && (!ph->mem || r->poff < 0 || (uint64_t)r->poff + r->size > ph->size)) { LOG("[RED] virtual pool %p: physical pool %p (%#llx bytes, storage %p) cannot supply %#llx+%#llx", (const void *)v->pool, (const void *)ph, (unsigned long long)ph->size, (void *)ph->mem, (unsigned long long)r->poff, (unsigned long long)r->size); return 0; }
-    vpt_set(v, (uint64_t)r->voff, r->size, ph ? ph->mem + r->poff : NULL);
+    vpt_set(v, (uint64_t)r->voff, r->size, ph ? ph->mem + r->poff : NULL, r->storage_class);   // [re4-gmem-v2]
     uintptr_t to = (uintptr_t)(v->base + r->voff);
     // Not aliased (see above): only textures read through the page table see it; the GPU cannot address it directly
     if ((uint64_t)r->voff + r->size > v->len || ((uintptr_t)to | r->size | (uint64_t)r->voff) & (pg - 1) || (ph && (((uintptr_t)ph->mem + (uintptr_t)r->poff) & (pg - 1)))) {
@@ -4227,29 +4227,29 @@ int nvn_sparse_describe(uint64_t a, uint64_t n, uint64_t *pool_base, uint64_t *p
 // (vka_mem.c vka_mem_chunks): on Android a virtual pool's pages are never aliased into its range (vpool_map), so a raw
 // pointer into the pool found no table entry and read the sink; the runs give the table the virtual range with the delta
 // of the physical pages behind it
-int nvn_sparse_runs(uint64_t *lo, uint64_t *hi, uint64_t *phys, int max, int *total) {
+int nvn_sparse_runs(uint64_t *lo, uint64_t *hi, uint64_t *phys, int32_t *cls, int max, int *total) {   // [re4-gmem-v2] cls: each run's storage class (a class change ends a run)
     int n = 0, tot = 0;
     pthread_mutex_lock(&g_vp_mu);
     for (int k = 0; k < g_nvp; k++) {
         struct vpool *v = g_vp[k];
-        uint64_t base = (uint64_t)(uintptr_t)v->base, run_lo = 0, run_phys = 0, run_hi = 0;
+        uint64_t base = (uint64_t)(uintptr_t)v->base, run_lo = 0, run_phys = 0, run_hi = 0; int32_t run_cls = 0;
         int open = 0;
         for (uint64_t leaf = 0; leaf < (v->size + (2u << 20) - 1) >> 21; leaf++) {
             const vpte *l = v->pt[leaf];
             if (!l) {   // a leaf never mapped: a hole of 2 MB
-                if (open) { tot++; if (n < max) { lo[n] = run_lo; hi[n] = run_hi; phys[n] = run_phys; n++; } open = 0; }
+                if (open) { tot++; if (n < max) { lo[n] = run_lo; hi[n] = run_hi; phys[n] = run_phys; if (cls) cls[n] = run_cls; n++; } open = 0; }
                 continue;
             }
             for (int i = 0; i < VPT_LEAF; i++) {
                 uint64_t off = (leaf << 21) + ((uint64_t)i << 12);
                 if (off >= v->size) break;
                 const uint8_t *p = l[i].phys;
-                if (open && p && (uint64_t)(uintptr_t)p == run_phys + (run_hi - run_lo) && base + off == run_hi) { run_hi += 0x1000; continue; }
-                if (open) { tot++; if (n < max) { lo[n] = run_lo; hi[n] = run_hi; phys[n] = run_phys; n++; } open = 0; }
-                if (p) { open = 1; run_lo = base + off; run_hi = run_lo + 0x1000; run_phys = (uint64_t)(uintptr_t)p; }
+                if (open && p && l[i].sclass == run_cls && (uint64_t)(uintptr_t)p == run_phys + (run_hi - run_lo) && base + off == run_hi) { run_hi += 0x1000; continue; }
+                if (open) { tot++; if (n < max) { lo[n] = run_lo; hi[n] = run_hi; phys[n] = run_phys; if (cls) cls[n] = run_cls; n++; } open = 0; }
+                if (p) { open = 1; run_lo = base + off; run_hi = run_lo + 0x1000; run_phys = (uint64_t)(uintptr_t)p; run_cls = l[i].sclass; }
             }
         }
-        if (open) { tot++; if (n < max) { lo[n] = run_lo; hi[n] = run_hi; phys[n] = run_phys; n++; } }
+        if (open) { tot++; if (n < max) { lo[n] = run_lo; hi[n] = run_hi; phys[n] = run_phys; if (cls) cls[n] = run_cls; n++; } }
     }
     pthread_mutex_unlock(&g_vp_mu);
     if (total) *total = tot;

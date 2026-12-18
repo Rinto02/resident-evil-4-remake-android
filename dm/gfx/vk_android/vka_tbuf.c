@@ -33,8 +33,11 @@ static int tb_of(int id, tb_t *t) {
 // The buffer texture's storage as placed memory: [addr, addr + n) asked for first when it is not yet (a pool no command gave the GPU an address in is placed lazily, vka_mem.c
 // mtl_pool_need: eight of Orbitals' small RGBA32F buffer textures, 3 to 96 elements, were left unbound after 2.5 minutes of play); the bytes placed from addr (vka_addr_run)
 static VkDeviceSize tb_run(const tb_t *t, uint64_t n, VkBuffer *buf, VkDeviceSize *off) {
-    VkDeviceSize r = vka_addr_run(t->addr, n, buf, off);
-    if (r < n) { mtl_pool_need((const void *)(uintptr_t)t->addr, n, "a buffer texture"); r = vka_addr_run(t->addr, n, buf, off); }
+    // [re4-sparse-v1] sparse-aware, as the storage/vertex paths are: a buffer texture in a virtual pool binds its
+    // physical pages instead of staying unbound and reading zeros
+    VkDeviceSize r = vka_gpu_addr_run(t->addr, n, buf, off);
+    if (r >= n && !vka_addr_run(t->addr, n, buf, off)) atomic_fetch_add_explicit(&vka_sc_tbuf_sparse, 1, memory_order_relaxed);
+    if (r < n) { mtl_pool_need((const void *)(uintptr_t)t->addr, n, "a buffer texture"); r = vka_gpu_addr_run(t->addr, n, buf, off); }
     return r;
 }
 static int not_placed(const tb_t *t, const char *as) {

@@ -51,6 +51,8 @@ jobs:
           "$RUNNER_TEMP/t_pso"
           clang -O1 -g -Wall -Werror -Wno-unused-function -o "$RUNNER_TEMP/t_gmem" dm/host/tests/t_android_gmem.c
           "$RUNNER_TEMP/t_gmem"
+          clang -O1 -g -Wall -Werror -o "$RUNNER_TEMP/t_pstats" dm/host/tests/t_android_pstats.c
+          "$RUNNER_TEMP/t_pstats"
           clang -O1 -g -Wall -Werror -Wno-unused-function -o "$RUNNER_TEMP/t_dlsstm" dm/host/tests/t_android_dlsstm.c -lm
           "$RUNNER_TEMP/t_dlsstm"
       - name: Stable signing key

@@ -1562,7 +1562,12 @@ static void copy_bt(const p_copy_b2t *c, int to_tex) {
         if (!vka_scratch(wb * rows * (size_t)nz, al * 16, &s)) return;
         for (int z = 0; z < nz; z++) for (size_t y = 0; y < rows; y++) memcpy(s.ptr + (z * rows + y) * wb, k->data + z * ki + y * kr, wb);
         b = s.buf; o = s.off; row = wb; img = wb * rows;
-    } else if (!vka_addr(c->src, span, &b, &o, NULL) && (mtl_pool_need((const void *)(uintptr_t)c->src, span, to_tex ? "a buffer → texture copy's source" : "a texture → buffer copy's destination"), !vka_addr(c->src, span, &b, &o, NULL))) { static _Atomic int nr; if (atomic_fetch_add(&nr, 1) < 8) VRED("%s at %#llx (%llu bytes) is not in placed guest RAM", to_tex ? "buffer → texture copy source" : "texture → buffer copy destination", (unsigned long long)c->src, (unsigned long long)span); return; }
+    } else if (!vka_addr(c->src, span, &b, &o, NULL)) {   // [re4-sparse-v1] sparse-aware: a copy staging block in a virtual pool binds its physical pages
+        uint64_t run = vka_gpu_addr_run(c->src, span, &b, &o);
+        if (run < span) { mtl_pool_need((const void *)(uintptr_t)c->src, span, to_tex ? "a buffer → texture copy's source" : "a texture → buffer copy's destination"); run = vka_gpu_addr_run(c->src, span, &b, &o); }
+        if (run < span) { static _Atomic int nr; if (atomic_fetch_add(&nr, 1) < 8) VRED("%s at %#llx (%llu bytes) is not in placed guest RAM", to_tex ? "buffer → texture copy source" : "texture → buffer copy destination", (unsigned long long)c->src, (unsigned long long)span); return; }
+        atomic_fetch_add_explicit(&vka_sc_copy_sparse, 1, memory_order_relaxed);
+    }
     int bounce = o % al != 0 || (img % row) != 0;   // Vulkan wants block-aligned offsets and layers a whole number of rows apart
     if (bounce) {
         size_t wb = (size_t)((c->r.width + f->bw - 1) / f->bw) * f->bpb;

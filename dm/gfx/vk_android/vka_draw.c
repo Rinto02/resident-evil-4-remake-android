@@ -62,6 +62,7 @@ static _Atomic uint64_t g_sc_storage_null, g_sc_storage_addr, g_sc_storage_other
 static _Atomic uint64_t g_sc_pool_draws, g_sc_pool_nonzero_base;   // [re4-pool-base-v1] draws/dispatches reading the pools, and of those under a nonzero bound base (where a handle from a uniform buffer or game memory still reads pool-local: vka_bind.c)
 static _Atomic int g_sc_tex_base, g_sc_samp_base;                  // the last bound pools' bases (OP_SET_TEX_POOL / OP_SET_SAMP_POOL)
 static _Atomic uint32_t g_sc_skip_mdi_max;
+_Atomic uint64_t vka_sc_ubo_sparse, vka_sc_cpu_sparse, vka_sc_tbuf_sparse, vka_sc_copy_sparse;   // [re4-sparse-v1]
 static _Atomic uint64_t g_sc_mdi_gpu, g_sc_mdi_cpu, g_sc_mdi_fb_unres, g_sc_mdi_fb_split, g_sc_mdi_fb_count, g_sc_mdi_fb_align;
 
 // [re4-hangdraw-v2] Every recorded draw and dispatch, with its segment, part and shader keys (vka_hangdraw.h), so a GPU hang
@@ -1161,8 +1162,17 @@ static VkPrimitiveTopology topo_class(VkPrimitiveTopology t) {   // the pipeline
 }
 
 // ---------- Guest memory as descriptors ----------
+int nvn_sparse_describe(uint64_t a, uint64_t n, uint64_t *pb, uint64_t *ps, uint64_t *run);   // hle_nvn.c
+uint64_t nvn_sparse_copy(const void *pool, void *dst, uint64_t a, uint64_t n);   // hle_nvn.c: bytes through the page table, unmapped read as 0
 static int cpu_read(uint64_t addr, void *out, size_t n) {   // guest bytes as the CPU sees them now, overlaid with any inline updates deferred in the open pass
     int ok = vka_addr(addr, n, NULL, NULL, NULL) ? (memcpy(out, (const void *)(uintptr_t)addr, n), 1) : !plat_mem_read(addr, out, n);
+    if (!ok && addr && n) {   // [re4-sparse-v1] a sparse virtual address is a PROT_NONE reservation: its pages live behind the page table.
+        // A uniform word (texture handle, storage address) read from such a buffer used to come back 0/unreadable, so the
+        // material bound nothing and read black with no storage counter firing. Guarded by describe: sparse_copy alone
+        // would zero-fill any address and call it read.
+        uint64_t pb, ps, run;
+        if (nvn_sparse_describe(addr, n, &pb, &ps, &run) > 0) { nvn_sparse_copy(NULL, out, addr, n); ok = 1; atomic_fetch_add_explicit(&vka_sc_cpu_sparse, 1, memory_order_relaxed); }
+    }
     if (ok && UB.n) ub_apply(addr, out, n);
     return ok;
 }
@@ -1257,10 +1267,13 @@ static int addr_need(uint64_t a, uint64_t n, VkBuffer *b, VkDeviceSize *o, const
 static int ubo_desc(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *bi) {
     if (!size || size > V.ub_range) size = size ? V.ub_range : 65536 < V.ub_range ? 65536 : V.ub_range;
     VkBuffer b; VkDeviceSize o;
-    uint64_t run = vka_addr_run(addr, size, &b, &o);
+    // [re4-sparse-v1] sparse-aware, as ssbo_desc is: a virtual uniform buffer binds its physical pages. The plain lookup
+    // never finds the reservation, mtl_pool_need on the virtual address places nothing, and the scratch copy read zeros.
+    uint64_t run = vka_gpu_addr_run(addr, size, &b, &o);
+    if (run && !vka_addr_run(addr, size, &b, &o)) atomic_fetch_add_explicit(&vka_sc_ubo_sparse, 1, memory_order_relaxed);
     // A pool no command has placed yet (lazy placement): placed now, so the shader reads the memory the GPU writes (a copy of the CPU's bytes is stale once GPU work
     // writes it), as ssbo_desc does for a storage buffer
-    if (!run && addr) { mtl_pool_need((const void *)(uintptr_t)addr, size, "a uniform buffer"); run = vka_addr_run(addr, size, &b, &o); }
+    if (!run && addr) { mtl_pool_need((const void *)(uintptr_t)addr, size, "a uniform buffer"); run = vka_gpu_addr_run(addr, size, &b, &o); }
     if (UB.n && ub_overlaps(addr, run ? run : size)) {
         uint64_t sz = run && run < size ? run : size;
         if (UB.m_valid && UB.m_seq == UB.seq && UB.m_addr == addr && UB.m_size == sz) { *bi = (VkDescriptorBufferInfo){UB.m_span.buf, UB.m_span.off, sz}; return 1; }
@@ -1269,7 +1282,8 @@ static int ubo_desc(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *bi) {
         UB.m_valid = 1; UB.m_seq = UB.seq; UB.m_addr = addr; UB.m_size = sz; UB.m_span = s;
         *bi = (VkDescriptorBufferInfo){s.buf, s.off, sz}; return 1;
     }
-    if (run && !(o % V.ub_align) && !(addr % V.ub_align)) { *bi = (VkDescriptorBufferInfo){b, o, run}; return 1; }
+    // [re4-sparse-v1] descriptor-offset alignment is Vulkan's rule; the guest address need not align too
+    if (run && !(o % V.ub_align)) { *bi = (VkDescriptorBufferInfo){b, o, run}; return 1; }
     vka_span s; if (!vka_scratch(size, V.ub_align, &s)) return 0;
     if (!cpu_read(addr, s.ptr, size)) { memset(s.ptr, 0, size); VRED_ONCE("uniform buffer at %#llx is not readable: it reads zeros", (unsigned long long)addr); }
     else if (run) VRED_ONCE("uniform buffer at %#llx is not %llu-byte aligned: bound as a copy of the CPU's bytes", (unsigned long long)addr, (unsigned long long)V.ub_align);
@@ -4222,12 +4236,14 @@ void vka_draw_scene_stats(char *out, size_t n) {
              "storage_null=%llu storage_addr=%llu storage_sparse_null=%llu storage_other=%llu "
              "mdi_gpu=%llu mdi_cpu=%llu mdi_fb_unresolved=%llu mdi_fb_split=%llu mdi_fb_count=%llu mdi_fb_align=%llu mdi_resolved=%llu mdi_dropped=%llu "
              "mdi_cpu_zero=%llu mdi_cpu_unreadable=%llu mdi_ineligible=%llu mdi_ineligible_dropped=%llu draws=%llu dispatches=%llu skipped=%llu "
+             "ubo_sparse=%llu cpu_sparse_reads=%llu tbuf_sparse=%llu copy_sparse=%llu "
              "pool_tex_base=%d pool_samp_base=%d pool_draws=%llu pool_nonzero_base=%llu c2_tex_based=%llu c2_samp_based=%llu c2_tex_overflow=%llu c2_samp_overflow=%llu %s",
              SC(g_sc_skip_ord), SC(g_sc_skip_ind), SC(g_sc_skip_mdi), atomic_load_explicit(&g_sc_skip_mdi_max, memory_order_relaxed),
              SC(g_sc_mesh), SC(g_sc_storage_unbound), SC(g_sc_storage_noslot),
              SC(g_sc_storage_null), SC(g_sc_storage_addr), SC(g_sc_storage_sparse_null), SC(g_sc_storage_other),
              SC(g_sc_mdi_gpu), SC(g_sc_mdi_cpu), SC(g_sc_mdi_fb_unres), SC(g_sc_mdi_fb_split), SC(g_sc_mdi_fb_count), SC(g_sc_mdi_fb_align),
              SC(g_sc_mdi_resolved), SC(g_sc_mdi_dropped), SC(g_sc_mdi_cpu_zero), SC(g_sc_mdi_cpu_unread), SC(g_sc_mdi_inelig), SC(g_sc_mdi_inelig_dropped), (unsigned long long)g_draws, (unsigned long long)g_dispatches, (unsigned long long)g_skipped,
+             SC(vka_sc_ubo_sparse), SC(vka_sc_cpu_sparse), SC(vka_sc_tbuf_sparse), SC(vka_sc_copy_sparse),
              atomic_load_explicit(&g_sc_tex_base, memory_order_relaxed), atomic_load_explicit(&g_sc_samp_base, memory_order_relaxed),
              SC(g_sc_pool_draws), SC(g_sc_pool_nonzero_base),
              (unsigned long long)pb.tex_based, (unsigned long long)pb.samp_based, (unsigned long long)pb.tex_overflow, (unsigned long long)pb.samp_overflow, sink);

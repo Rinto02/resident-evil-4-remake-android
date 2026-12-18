@@ -672,6 +672,7 @@ DM_VK_GATE_EVENT	developer	Graphics			text			both
 DM_VK_GFX_CACHE_MAX	developer	Memory			text			both							
 DM_VK_GIVEBACK_ASYNC	developer	Graphics			text			both							
 DM_VK_GMEM_REACH	developer	Diagnostics			text			both							
+DM_VK_GMEM_PLACE_MB	developer	Graphics			text			both							
 DM_VK_GMEM_VPOOL	developer	Graphics			text			both							
 DM_VK_GPL	developer	Graphics			text			both							
 DM_VK_GPL_CACHE_MAX	developer	Memory			text			both							
