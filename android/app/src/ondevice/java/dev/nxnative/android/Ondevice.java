@@ -947,7 +947,7 @@ final class Ondevice {
             if (!"done".equals(j.state()) || j.apkChanged()) return false;
             try {
                 Pack p = Pack.read(j.pack());
-                return ((!j.generated() && j.codeOnly()) || Pack.libraryProblem(j.pack(), j.titleId()) == null) && p.unfinishedModule() == null && p.titleId.equals(j.titleId());
+                return (j.codeOnly() || Pack.libraryProblem(j.pack(), j.titleId()) == null) && p.unfinishedModule() == null && p.titleId.equals(j.titleId());
             } catch (IOException e) {
                 return false;
             }
@@ -1106,11 +1106,11 @@ final class Ondevice {
             Profile prof = Profile.of(r.titleId);   // DumpCheck refused a dump without one
             // A game the shader layer covers (ShaderLibs.layerCovers) is prepared without shaders: it plays when its code is done and builds shaders while it runs; the whole set
             // is a later, optional step (or "Also build all shaders now"). Any other game keeps the whole Prepare
-            boolean covered = !r.generated && ShaderLibs.layerCovers(r.titleId, Prefs.layerEnv(a, r.titleId));   // [re4-clean-v1] never a code-only default
+            boolean covered = ShaderLibs.layerCovers(r.titleId, Prefs.layerEnv(a, r.titleId));   // [re4-ondemand-v1] a generated profile too: code + split (private tables), shaders built while playing; "Also build all" keeps the full set
             // what it makes, how long, and the space it needs, plainly; where the files go is in Details
             String head = (r.version == 0 ? Tx.s(R.string.prepare_base_game) : "Update " + r.version) + (r.untested ? Tx.s(R.string.prepare_untested_version_try_anyway) : "") + ", " + r.dlc + " DLC.\n\n";
             String space = Tx.s(R.string.prepare_n_nneeds_about_1_5) + String.format(Locale.getDefault(), "%.1f", r.free / 1073741824.0) + Tx.s(R.string.prepare_gb_free_now);
-            String text = r.generated ? head + "Diagnostic full Prepare from your own copy: rewrites the game's code, full-scans your copy for shaders, generates the shader tables only in this app's private storage, and builds the shader library on this phone. The shader count is found from your copy during Prepare, so no count or minute estimate is shown before the scan. Best on the charger; you can pause any time. If shaders fail, the result is a diagnostic partial shader library with the failed count shown, not complete, and gameplay is not proven.\n\nIt needs free space for the pack, the split and the library ("
+            String text = r.generated ? head + "Prepare from your own copy: rewrites the game's code and full-scans your copy for shaders, generating the shader tables only in this app's private storage. Then Play starts at once and shaders are built while you play (first minutes: pop-in and stutter while they build, then kept). Tick Also build all shaders now only if you want the whole library built up front instead, that is the long wait. Gameplay is not proven.\n\nIt needs free space for the pack, the split and the library ("
                     + String.format(Locale.getDefault(), "%.1f", r.free / 1073741824.0) + " GB free now)."
                     : covered ? head + PrepareText.codeOnlyText(ShaderLibs.minutesText(prof.shaderTotal)) + space
                     : String.format(Locale.getDefault(), "%s, %d DLC.\n\nThe app makes the game's pack from your dump: rewrites the game's code (a few minutes) and translates %,d shaders (%s in the background, best on the charger). You can pause any time.\n\nNeeds about 1.5 GB of free space (%.1f GB free now).",

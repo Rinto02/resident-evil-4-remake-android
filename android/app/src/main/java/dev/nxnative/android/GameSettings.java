@@ -59,9 +59,9 @@ final class GameSettings {
         if (Profile.of(g.titleId) == null || !PickedNup.is(a, g.gameDir) && !new File(g.gameDir).exists()) return;
         if (Ondevice.sampling(new File(g.packDir))) { shaderCheckCard(a, content, g, again); return; }   // the quick check runs or waits: its card (progress, Skip) is the page's shader state
         if (Pack.shadersOnDemand(new File(g.packDir), g.titleId, Prefs.layerEnv(a, g.titleId))) { shadersOnDemandRow(a, content, g, again); return; }
-        if (shadersNeeded(new File(g.packDir), g.titleId)) { shadersNeededRow(a, content, g, again); return; }
         // an older library the layer fills: nothing is "old" to the player, the game plays and builds what it lacks; the same row as a game with no library (Build all, the switch)
         if (Pack.shaderLayerFills(new File(g.packDir), g.titleId, Prefs.layerEnv(a, g.titleId))) { shadersOnDemandRow(a, content, g, again); return; }
+        if (shadersNeeded(new File(g.packDir), g.titleId)) { shadersNeededRow(a, content, g, again); return; }
         if (!Pack.isDump(new File(g.gameDir))) { olderShadersRow(a, content, g, again); return; }   // the update is made on the phone from a dump only
         if (!Pack.shaderUpdateAvailable(new File(g.packDir), g.titleId)) return;
         if (Pack.isDump(new File(g.gameDir)) && Ondevice.sampleSkipHolds(new File(g.packDir)) && Pack.sampledKeepCandidate(new File(g.packDir), g.titleId, Prefs.layerEnv(a, g.titleId)) != null) shaderCheckSkippedRow(a, content, g, again);
@@ -214,7 +214,7 @@ final class GameSettings {
             return false;
         }
         Profile prof = Profile.of(titleId);
-        return Pack.libraryProblem(pd, titleId) != null && (prof != null && prof.generated() || Pack.libraryOf(pd) != null || Pack.playableLibrary(pd, titleId) == null && Pack.legacyLibrary(pd, titleId) == null);
+        return Pack.libraryProblem(pd, titleId) != null && (Pack.libraryOf(pd) != null || Pack.playableLibrary(pd, titleId) == null && Pack.legacyLibrary(pd, titleId) == null);   // [re4-ondemand-v1] a generated profile with an older library plays on it + the layer
     }
 
     /**

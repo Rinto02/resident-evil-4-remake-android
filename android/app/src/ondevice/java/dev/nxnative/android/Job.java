@@ -204,10 +204,10 @@ final class Job {
     /** Whether the job makes the game's code: a whole Prepare, or an adopted pack's code update (adopt's redo_code; an adopted job from before that field: no) */
     synchronized boolean redoesCode() { return o.optBoolean("redo_code", !o.has("adopted")); }
     synchronized void codeOnly(boolean on) {
-        if (on && generated()) return;   // [re4-clean-v1] no code-only diagnostic: the full split and shader build are the point
         try {
             o.put("code_only", on);
-            if (on) for (String s : STEPS) if (s.equals("split") || s.equals("shaders")) stepState(s, "done");
+            // [re4-ondemand-v1] a generated profile still runs split (it derives the private shader tables the layer builds from); only the whole-set translation is skipped
+            if (on) for (String s : STEPS) if (s.equals("shaders") || s.equals("split") && !generated()) stepState(s, "done");
         } catch (JSONException e) {
             throw new IllegalStateException(e);
         }
@@ -543,7 +543,7 @@ final class Job {
      * can finish without them (codeOnly: the pack step packs with no library), so a translation that keeps failing or waiting never keeps the game from playing
      */
     synchronized boolean canSkipShaders() {
-        if (generated() || codeOnly() || !("paused".equals(state()) || "failed".equals(state()))) return false;   // a generated diagnostic is the full Prepare, never code only
+        if (codeOnly() || !("paused".equals(state()) || "failed".equals(state()))) return false;   // [re4-ondemand-v1] a generated job may finish code-only too: Play on the older library / layer
         int n = next();
         return n >= 0 && (STEPS[n].equals("split") || STEPS[n].equals("shaders"));
     }
@@ -569,7 +569,7 @@ final class Job {
     synchronized double overall() {
         double sum = 0, all = 0;
         for (int i = 0; i < STEPS.length; i++) {
-            if (codeOnly() && (i == SHADERS || STEPS[i].equals("split"))) continue;   // not part of this job
+            if (codeOnly() && (i == SHADERS || STEPS[i].equals("split") && !generated())) continue;   // not part of this job ([re4-ondemand-v1] a generated job still splits)
             all += WEIGHT[i];
             JSONObject j = step(STEPS[i]);
             if ("done".equals(j.optString("state"))) sum += WEIGHT[i];

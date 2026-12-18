@@ -1434,10 +1434,52 @@ static int miss_note(const prog_t *p, unsigned i, uint64_t key) {   // 1 = a key
 // vka_shlib_extract) and is found again by key and entry hash, so a rebuilt layer whose entry is unchanged gives the same shader, modules and pipelines. DM_VK_LAYER=0:
 // neither requests nor layer; the draws of a missing shader stay skipped. The prepared library is never changed, and an entry it has wins over the layer's.
 // DM_VK_LAYER_DROP=<n> (a test): the prepared library is taken to lack the keys whose value mod 1000 is below n, so the layer's whole path runs on a game that lacks nothing
+// DM_VK_LAYER_DROP_SIG=1 [re4-ondemand-v1] (restart, off; the launcher sets it for a generated profile playing on an older library): the prepared library is taken to
+// lack the changed-class shaders a repair would retranslate first -- a located vec4[32] array IO variable (the split class) or, in a pixel shader, a derivative
+// instruction (OpDPdx/OpDPdy and their fine/coarse forms) -- so the layer rebuilds only those the game actually asks for, with this APK's translator, and Play
+// never waits for a whole repair closure. Everything else plays from the older library as it did. The verdict per key is cached; the count is logged
+static int sig_drop(const dmsh_vk_entry *en) {
+    static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_LAYER_DROP_SIG"); on = e && atoi(e) ? 1 : 0; }
+    if (!on || !en) return 0;
+    static uint64_t ck[8192]; static int8_t cv[8192]; static pthread_mutex_t cmu = PTHREAD_MUTEX_INITIALIZER;
+    unsigned slot = (unsigned)((en->key ^ en->key >> 33) & 8191);
+    pthread_mutex_lock(&cmu);
+    if (ck[slot] == en->key && cv[slot]) { int v = cv[slot] > 0; pthread_mutex_unlock(&cmu); return v; }
+    pthread_mutex_unlock(&cmu);
+    int hit = 0;
+    const dmsh_vk_module *m = vka_shlib_module(&g_lib, en, DMSH_VK_MOD_BASE);
+    size_t nb = 0; char err[128] = "";
+    uint32_t *w = m ? vka_shlib_spirv(&g_lib, m, &nb, err, sizeof err) : NULL;
+    if (w && nb >= 20 && w[0] == 0x07230203u) {
+        uint32_t bound = w[3]; size_t nw = nb / 4;
+        uint8_t *kind = bound && bound <= 1u << 20 ? calloc(bound, 1) : NULL;   // 1 vec4 type, 2 vec4[32] array type, 3 pointer to it, 4 constant 32
+        if (kind) {
+            for (size_t i = 5; i < nw;) {
+                uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+                if (!len || i + len > nw) break;
+                if (op == 23 && len >= 4 && w[i + 3] == 4 && w[i + 1] < bound) kind[w[i + 1]] = 1;                       // OpTypeVector (result, component, 4)
+                else if (op == 43 && len >= 4 && w[i + 3] == 32 && w[i + 2] < bound) kind[w[i + 2]] = 4;                 // OpConstant (type, result, 32)
+                else if (op == 28 && len >= 4 && w[i + 1] < bound && w[i + 2] < bound && kind[w[i + 2]] == 1 && w[i + 3] < bound && kind[w[i + 3]] == 4) kind[w[i + 1]] = 2;   // OpTypeArray (result, vec4, [32])
+                else if (op == 32 && len >= 4 && w[i + 1] < bound && w[i + 3] < bound && kind[w[i + 3]] == 2) kind[w[i + 1]] = 3;   // OpTypePointer (result, storage, vec4[32])
+                else if (op == 59 && len >= 4 && w[i + 1] < bound && kind[w[i + 1]] == 3 && (w[i + 3] == 1 || w[i + 3] == 3)) hit = 1;   // OpVariable Input/Output of it
+                else if (en->stage == DMSH_VK_STAGE_FS && (op == 207 || op == 208 || op == 210 || op == 211 || op == 213 || op == 214)) hit = 1;   // OpDPdx/DPdy (+Fine/Coarse)
+                if (hit) break;
+                i += len;
+            }
+            free(kind);
+        }
+    }
+    free(w);
+    pthread_mutex_lock(&cmu); ck[slot] = en->key; cv[slot] = hit ? 1 : -1; pthread_mutex_unlock(&cmu);
+    if (hit) { static _Atomic unsigned n; unsigned k = atomic_fetch_add(&n, 1) + 1;
+        if (k == 1 || !(k & (k - 1))) VLOG("[re4-ondemand-v1] older library: %u changed-class shaders treated as missing so far (latest %016llx stage %u), the layer rebuilds them as asked; Play did not wait for a repair", k, (unsigned long long)en->key, en->stage); }
+    return hit;
+}
 static const dmsh_vk_entry *main_find(uint64_t key) {
     static int drop = -1; if (drop < 0) { const char *e = getenv("DM_VK_LAYER_DROP"); drop = e ? atoi(e) : 0; }
     const dmsh_vk_entry *en = vka_shlib_find(&g_lib, key);
-    return en && drop > 0 && (int)(key % 1000) < drop ? NULL : en;
+    if (en && drop > 0 && (int)(key % 1000) < drop) return NULL;
+    return en && sig_drop(en) ? NULL : en;
 }
 // DM_VK_LAYER_DIR=<folder> (restart): the layer's folder instead of $DM_TEMP/shader_layer (the launcher may keep it in the pack, past the game's temp files being cleared)
 static const char *layer_root(void) {

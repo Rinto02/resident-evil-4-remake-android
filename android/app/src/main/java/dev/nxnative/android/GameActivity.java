@@ -1177,7 +1177,11 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             runLibrary = hostLib != null;
             runKept = hostLib != null && ShaderLibs.kept(hostLib) ? hostLib : null;
             seedDump = runLayer && !runLibrary ? game.getPath() : null; seedVersion = pack.version; seedPack = packDir.getPath();
-            int dropped = runLayer ? LayerGuard.dropCovered(layerRoot, hostLib, progId) : 0;   // (layer off: no watcher and no build, the old requests are left as they are and no line claims them dropped)
+            // [re4-ondemand-v1] a generated profile playing on an older library: the host treats the changed-class shaders (vec4[32] IO, derivative pixel shaders) as missing, so the layer rebuilds only those the game asks for with this APK's translator, instead of a whole repair closure before Play; their requests are not dropped as covered
+            Profile genProf = Profile.of(progId);
+            boolean dropSig = runLayer && genProf != null && genProf.generated() && hostLib != null && Pack.libraryProblem(packDir, progId) != null;
+            if (dropSig) env.add("DM_VK_LAYER_DROP_SIG=1");
+            int dropped = runLayer && !dropSig ? LayerGuard.dropCovered(layerRoot, hostLib, progId) : 0;   // (layer off: no watcher and no build, the old requests are left as they are and no line claims them dropped)
             if (dropped > 0) unknownNotes.add("[nxlaunch] shader layer: " + dropped + " requests the shader library already has are dropped");
             env.add(0, "NX_BUILD_TAG=" + Prefs.buildTag(this) + " \u00b7 signer " + Prefs.signerId(this));   // nxlaunch.c writes it as the log's first line; the signer says which key signed the APK (Signer)
             File bcat = AppStorage.bcat(this, id);

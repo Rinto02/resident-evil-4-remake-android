@@ -872,10 +872,10 @@ public final class PackService extends Service {
                 // the code and the library it takes may have gone since their steps were recorded done (the pack folder went with an uninstalled app, BananaNative
                 // issue #3): those steps run again first, instead of pack_android.py --keep-code stopping at a missing module
                 if (gen != null && !gen.current(j)) {   // never pack against the table-less public profile, or tables of an older split version
-                    stepLog(j, GeneratedProfile.MARKER + " the private generated profile is not current: splitting and repairing the shaders again before the pack");
+                    stepLog(j, GeneratedProfile.MARKER + " the private generated profile is not current: splitting again before the pack" + (j.codeOnly() ? " (code-only: shaders build while playing)" : " and repairing the shaders"));
                     Outputs.delete(split);
                     j.stepState("split", "pending");
-                    j.stepState("shaders", "pending");
+                    if (!j.codeOnly()) j.stepState("shaders", "pending");   // [re4-ondemand-v1] code-only never re-owes the whole set
                     return "interrupted";
                 }
                 List<String> gone = dropMissing(j, "before the pack step");
@@ -892,7 +892,7 @@ public final class PackService extends Service {
                         "--made-by", "app " + BuildConfig.VERSION_NAME};   // the pack's own marker: the launcher updates its code by itself when only the tools change (Ondevice.ownPack)
                 // a code-only job (Job.codeOnly) makes a valid pack with no shader library: it takes a current one from the cache when there is one, else packs without
                 // (pack_android.py --optional-shaders); the game builds its shaders while it plays (android/SHADERS.md "Prepare without shaders")
-                if (gen == null && j.codeOnly()) {
+                if (j.codeOnly()) {   // [re4-ondemand-v1] a generated code-only pack too: no library, the layer builds from its private tables
                     argv = java.util.Arrays.copyOf(argv, argv.length + 1);
                     argv[argv.length - 1] = "--optional-shaders";
                 }

@@ -230,7 +230,7 @@ final class Pack {
      */
     static boolean shaderLayerFills(File dir, String titleId, String gameEnv) {
         Profile prof = Profile.of(titleId);
-        return prof != null && !prof.generated() && libraryOf(dir) == null && playableLibrary(dir, titleId) != null && ShaderLibs.layerCovers(titleId, gameEnv)
+        return prof != null && libraryOf(dir) == null && playableLibrary(dir, titleId) != null && ShaderLibs.layerCovers(titleId, gameEnv)   // [re4-ondemand-v1] a generated profile too: its layer builds from the private tables (LayerService)
                 && ShaderLibs.layerWritable(dir, ShaderLibs.tempOf(titleId));
     }
 
@@ -242,7 +242,7 @@ final class Pack {
      */
     static boolean shadersOnDemand(File dir, String titleId, String gameEnv) {
         Profile prof = Profile.of(titleId);
-        return prof != null && !prof.generated() && ShaderLibs.onDemand(dir, titleId, BuildConfig.NX_DMSH_VK_CHAIN, BuildConfig.NX_DMSH_VK_ABI, BuildConfig.NX_DMSH_VK_ABI_COMPAT, gameEnv)
+        return prof != null && ShaderLibs.onDemand(dir, titleId, BuildConfig.NX_DMSH_VK_CHAIN, BuildConfig.NX_DMSH_VK_ABI, BuildConfig.NX_DMSH_VK_ABI_COMPAT, gameEnv)   // [re4-ondemand-v1] generated too: a code-only Prepare derives its tables (split) and the layer builds as it plays
                 && ShaderLibs.layerWritable(dir, ShaderLibs.tempOf(titleId));
     }
 

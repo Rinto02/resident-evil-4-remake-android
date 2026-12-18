@@ -117,7 +117,7 @@ final class PackFind {
     static int shaderTier(File packDir, String id, boolean dump, boolean layer) {
         int t = shaderTierBlocking(packDir, id, dump);
         Profile prof = Profile.of(id);
-        return t < 0 && layer && new File(packDir, "pack.tsv").isFile() && Pack.libraryOf(packDir) == null && prof != null && !prof.generated() ? ON_DEMAND : t;   // [re4-clean-v1] no layer-only diagnostic pack
+        return t < 0 && layer && new File(packDir, "pack.tsv").isFile() && Pack.libraryOf(packDir) == null && prof != null ? ON_DEMAND : t;   // [re4-ondemand-v1] a generated profile's pack plays on the layer too
     }
 
     private static int shaderTierBlocking(File packDir, String id, boolean dump) {
