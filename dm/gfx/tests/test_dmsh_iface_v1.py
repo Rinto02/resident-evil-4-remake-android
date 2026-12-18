@@ -79,8 +79,9 @@ class IfaceV1(unittest.TestCase):
             work = Path(d)
             (work / 'k.bin').write_bytes(code)
             job = dict(key='k', stage=stage, code=str(work / 'k.bin'), arch='sm86',
-                       tex={}, img={}, attr={}, fout={}, debug=True,
-                       subgroup_size=64, ssbo_align=64, gs_passthrough=False)
+                       tex={}, img={}, attr={}, fout={}, debug=True, ssbo_align=64)
+            if stage == 'vs':
+                job.update(subgroup_size=64, gs_passthrough=False)
             (work / 'jobs.json').write_text(json.dumps([job]))
             r = subprocess.run([os.environ['DMSH_TEST_XLATE'], str(work / 'jobs.json'), d],
                                capture_output=True, text=True)
@@ -89,20 +90,20 @@ class IfaceV1(unittest.TestCase):
             return (work / 'k.spv').read_bytes()
 
     def test_phys_ald_components_step(self):
-        # R10 from a constant buffer (a runtime address), ALD R20..R23, a[R10 + 0x90], phys: the component
-        # offsets from the user attribute base 0x80 are 0x10, 0x14, 0x18, 0x1c
-        code = bytes(0x80) + inst(*mov_cbuf(10)) + inst(*ald(20, 10, 0x90))
+        # R10 from a constant buffer (a runtime address), ALD R20..R23, a[R10 + 0x240], phys: the component
+        # offsets from the user attribute base 0x80 are 0x1c0, 0x1c4, 0x1c8, 0x1cc
+        code = bytes(0x80) + inst(*mov_cbuf(10)) + inst(*ald(20, 10, 0x240))
         code += b''.join(inst(*stg(20 + i)) for i in range(4)) + inst(*EXIT)
         consts = constants(self.translate(code, 'vs'))
-        for delta in (0x10, 0x14, 0x18, 0x1c):
+        for delta in (0x1c0, 0x1c4, 0x1c8, 0x1cc):
             self.assertIn(delta, consts)
 
     def test_phys_ast_components_step(self):
         code = bytes(0x80) + inst(*mov_cbuf(10))
         code += b''.join(inst(*mov_cbuf(20 + i)) for i in range(4))
-        code += inst(*ast(10, 20, 0x90)) + inst(*EXIT)
+        code += inst(*ast(10, 20, 0x240)) + inst(*EXIT)
         consts = constants(self.translate(code, 'vs'))
-        for delta in (0x10, 0x14, 0x18, 0x1c):
+        for delta in (0x1c0, 0x1c4, 0x1c8, 0x1cc):
             self.assertIn(delta, consts)
 
     def test_fswzadd_ampere_masks_fold(self):
