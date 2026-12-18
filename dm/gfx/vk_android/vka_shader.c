@@ -662,7 +662,7 @@ void vka_iface_census_stats(char *out, size_t n) {
         IF_PUT(" %s=", t ? "skind_gt1" : "bind_gt1");
         int any = 0;
         for (int s = 0; s < 8; s++) for (int k = 1; k < 32; k++) {
-            unsigned long long v = IF_GET(t ? g_iface_skind[s][k] : g_iface_bind[s][k]);
+            unsigned long long v = IF_GET((t ? g_iface_skind : g_iface_bind)[s][k]);
             if (v) { IF_PUT("%s%s:%s:%llu", any ? "," : "", stg[s], kind[k] ? kind[k] : "?", v); any = 1; }
         }
         if (!any) IF_PUT("0");
