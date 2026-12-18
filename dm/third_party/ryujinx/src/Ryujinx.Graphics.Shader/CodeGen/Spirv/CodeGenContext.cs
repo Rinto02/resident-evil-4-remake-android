@@ -100,6 +100,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
         public Instruction MeshPlaneStore => _meshPlaneStore ??= Function(TypeVoid(), Spv.Specification.FunctionControlMask.MaskNone, TypeFunction(TypeVoid(), false, TypeU32(), TypeU32()));
         public bool HasMeshPlaneStore => _meshPlaneStore != null;
 
+        // [re4-mesh5-v1] A mesh program reading a plane word back (0x923/0xf800): word -> value, from the plane copy (SpirvMeshEntry)
+        private Instruction _meshPlaneLoad;
+        public Instruction MeshPlaneLoad => _meshPlaneLoad ??= Function(TypeU32(), Spv.Specification.FunctionControlMask.MaskNone, TypeFunction(TypeU32(), false, TypeU32()));
+        public bool HasMeshPlaneLoad => _meshPlaneLoad != null;
+
         // A storage buffer's storage class: Uniform with BufferBlock up to SPIR-V 1.3, StorageBuffer with Block in a task / mesh program's SPIR-V 1.4 (which has no BufferBlock)
         public Spv.Specification.StorageClass BufferStorageClass(bool isBuffer) =>
             isBuffer && Properties.Mesh != null ? Spv.Specification.StorageClass.StorageBuffer : Spv.Specification.StorageClass.Uniform;

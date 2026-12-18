@@ -929,7 +929,7 @@ public final class PackService extends Service {
             for (ShaderResults.Failed f : again) b.append("[retry] translating again, it failed before: ").append(f).append('\n');
             if (b.length() > 0) Files.write(log.toPath(), b.toString().getBytes(StandardCharsets.UTF_8), java.nio.file.StandardOpenOption.APPEND);
         }
-        int workers = PackPolicy.workers(Runtime.getRuntime().availableProcessors() - 2, thermal);   // heat: one worker, never a pause (PackPolicy)
+        int workers = PackPolicy.workers(Runtime.getRuntime().availableProcessors(), thermal);   // [re4-fast-repair-v1] every core; heat: one worker, never a pause (PackPolicy)
         PackEngine.setenv("DM_GAME", j.titleId());
         generatedEnv(gen);
         PackEngine.setenv("DM_REWRITE_J", "1");
@@ -974,13 +974,17 @@ public final class PackService extends Service {
         PackEngine.setenv("SPIRV_VAL", "libSPIRV-Tools-shared.so");
         // a library without every shader is a failed step, never a finished one; with Try anyway (the player's choice, warned that parts may not show) it is written
         PackEngine.setenv("DMSH_VK_REQUIRE_ALL", gen != null || j.tryAnyway() ? "0" : "1");
-        // On the Thor, three calls or 128-shader batches showed no reliable speedup. Reset both defaults for each job;
+        // [re4-fast-repair-v1] Translator calls at once = workers (every core): the old fixed 2-call gate starved 4 workers and made an
+        // 8,375-shader repair take over an hour. Batches of 32 keep every worker fed and a Pause lands sooner. Reset for each job;
         // ondevice/env.txt may override them below.
-        PackEngine.setenv("DMSH_VK_XLATE_J", "2");
-        PackEngine.setenv("DMSH_VK_BATCH", "64");
-        // worker interpreters (sub-interpreters of this process, each with its own GIL: the Python half no longer runs on one core), one a big or mid core, at most 4
+        PackEngine.setenv("DMSH_VK_XLATE_J", String.valueOf(workers));
+        PackEngine.setenv("DMSH_VK_BATCH", "32");
+        // worker interpreters (sub-interpreters of this process, each with its own GIL: the Python half no longer runs on one core), every core, at most 8
         // (CpuCores; android/SHADERS.md#build); the library is the same for any count. J above is then the threads of all the workers together
         PackEngine.setenv("DMSH_VK_PROCS", String.valueOf(PackPolicy.workers(CpuCores.shaderWorkers(), thermal)));
+        if (s.equals("shaders")) Files.write(log.toPath(), ("[re4-fast-repair-v1] workers=" + workers + " procs=" + PackPolicy.workers(CpuCores.shaderWorkers(), thermal)
+                + " xlate_j=" + workers + " batch=32 cores=" + Runtime.getRuntime().availableProcessors() + " thermal=" + thermal + "\n").getBytes(StandardCharsets.UTF_8),
+                java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
         // Tests: ondevice/env.txt, KEY=VALUE lines, overrides any of the above for the tools (e.g. DMSH_VK_XLATE_J=6 to compare the translator's threads)
         File envFile = new File(od, "env.txt");
         if (envFile.isFile()) for (String l : Files.readAllLines(envFile.toPath(), StandardCharsets.UTF_8)) {

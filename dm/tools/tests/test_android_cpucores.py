@@ -30,17 +30,17 @@ class Workers(unittest.TestCase):
 
     def workers(self, cores, *khz): return int(self.java('-', cores, *khz)['workers'])
 
-    def test_big_and_mid_cores(self):
-        self.assertEqual(self.workers(8, 3532800, 3532800, 3532800, 3532800, 3532800, 3532800, 4473600, 4473600), 4)   # 6 + 2, no little core (8 Elite): at most 4
-        self.assertEqual(self.workers(8, 2016000, 2016000, 2016000, 2803200, 2803200, 2803200, 2803200, 3302400), 4)   # 3 little, 4 mid, 1 big: at most 4
-        self.assertEqual(self.workers(8, 2000000, 2000000, 2000000, 2000000, 2400000, 2400000, 2400000, 2900000), 4)   # 4 little (0.69), 3 mid (0.83), 1 big
-        self.assertEqual(self.workers(8, 1800000, 1800000, 1800000, 1800000, 2000000, 2000000, 2000000, 2900000), 1)   # (2.0 / 2.9 = 0.69: little too)
-        self.assertEqual(self.workers(4, 1000000, 1000000, 1000000, 2000000), 1)
+    def test_every_core(self):   # [re4-fast-repair-v1] all cores work a repair, little ones included
+        self.assertEqual(self.workers(8, 3532800, 3532800, 3532800, 3532800, 3532800, 3532800, 4473600, 4473600), 8)   # 6 + 2 (8 Elite): every core
+        self.assertEqual(self.workers(8, 2016000, 2016000, 2016000, 2803200, 2803200, 2803200, 2803200, 3302400), 8)   # 3 little, 4 mid, 1 big: every core
+        self.assertEqual(self.workers(8, 2000000, 2000000, 2000000, 2000000, 2400000, 2400000, 2400000, 2900000), 8)   # 4 little, 3 mid, 1 big: every core
+        self.assertEqual(self.workers(8, 1800000, 1800000, 1800000, 1800000, 2000000, 2000000, 2000000, 2900000), 8)
+        self.assertEqual(self.workers(4, 1000000, 1000000, 1000000, 2000000), 4)
 
     def test_without_clusters(self):
-        self.assertEqual(self.workers(8, *[2000000] * 8), 4)   # one clock: every core, at most 4
-        self.assertEqual(self.workers(8, *[0] * 8), 4)   # unknown: cores less two, at most 4
-        self.assertEqual(self.workers(3, 0, 0, 0), 1)
+        self.assertEqual(self.workers(8, *[2000000] * 8), 8)   # one clock: every core
+        self.assertEqual(self.workers(8, *[0] * 8), 8)   # unknown clocks: every core
+        self.assertEqual(self.workers(3, 0, 0, 0), 3)
         self.assertEqual(self.workers(2, 1, 1), 2)
 
     def test_reads_cpufreq(self):
@@ -50,7 +50,7 @@ class Workers(unittest.TestCase):
             if f: (d / f'cpu{i}/cpufreq/cpuinfo_max_freq').write_text(f'{f}\n')
         got = self.java(d, 6)
         self.assertEqual(got['clocks'], '1800000,1800000,2400000,0,3000000,3000000')
-        self.assertEqual(got['workers'], '3')
+        self.assertEqual(got['workers'], '6')
 
     def test_service_sets_it(self):
         self.assertIn('PackEngine.setenv("DMSH_VK_PROCS", String.valueOf(PackPolicy.workers(CpuCores.shaderWorkers(), thermal)))', SERVICE.read_text())

@@ -188,7 +188,12 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             int vertexSlots = mesh.Planes.Length, primSlots = mesh.PrimitivePlanes.Length;
             int copyBytes = 4 * (mesh.MaxVertices * vertexSlots + mesh.MaxPrimitives * primSlots);
             int payloadBytes = mesh.PayloadMemoryId >= 0 ? 4 * mesh.PayloadWords : 0;
-            bool copied = mesh.IsMesh && context.HasMeshPlaneStore && SharedBytes(context) + copyBytes + payloadBytes <= MeshSharedBudget;
+            // [re4-mesh5-v1] A plane readback needs the copy: outputs cannot be read (VUID-StandaloneSpirv-MeshEXT-07107)
+            bool copied = mesh.IsMesh && (context.HasMeshPlaneStore || context.HasMeshPlaneLoad) && SharedBytes(context) + copyBytes + payloadBytes <= MeshSharedBudget;
+            if (mesh.IsMesh && context.HasMeshPlaneLoad && !copied)
+            {
+                throw new System.NotSupportedException($"mesh program reads its planes back but the plane copy ({copyBytes} bytes) does not fit the workgroup budget");
+            }
             SpvInstruction vertexCopy = null, primCopy = null;
             if (copied && vertexSlots != 0)
             {
@@ -338,6 +343,15 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                         }
                     });
                 }
+            }
+
+            if (mesh.IsMesh && mesh.WritebackMemoryId >= 0 && payload != null)
+            {
+                // [re4-mesh5-v1] The writeback copy starts as the task payload the program was launched with
+                SpvInstruction writeback = context.SharedMemories[mesh.WritebackMemoryId];
+                ForEach(lid, mesh.PayloadWords, i =>
+                    context.Store(context.AccessChain(pWg, writeback, i), context.Load(tU32, context.AccessChain(pPayload, payload, i))));
+                Barrier();
             }
 
             Barrier();
@@ -559,6 +573,42 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 }
 
                 context.Return();
+                context.FunctionEnd();
+            }
+
+            // [re4-mesh5-v1] The plane readback: word -> the copy's value, the output default for a plane of no output or a word outside both chunks
+            if (mesh.IsMesh && context.HasMeshPlaneLoad)
+            {
+                SpvInstruction load = context.MeshPlaneLoad;
+                context.Name(load, "mesh_plane_load");
+                context.AddFunction(load);
+                SpvInstruction word = context.FunctionParameter(tU32);
+                context.AddLabel(context.Label());
+
+                SpvInstruction FromCopy(SpvInstruction w, int chunkWords, int count, int slots, SpvInstruction copy, int[] codes)
+                {
+                    if (chunkWords == 0 || copy == null)
+                    {
+                        return U(0);
+                    }
+
+                    SpvInstruction rem = context.UMod(tU32, w, U((uint)chunkWords));
+                    SpvInstruction index = context.IAdd(tU32, context.IMul(tU32, context.UDiv(tU32, w, U((uint)chunkWords)), U(32)), context.BitwiseAnd(tU32, rem, U(31)));
+                    SpvInstruction plane = context.ShiftRightLogical(tU32, rem, U(5));
+                    SpvInstruction clamped = context.Select(tU32, context.ULessThan(tBool, index, U((uint)count)), index, U((uint)Math.Max(0, count - 1)));
+                    SpvInstruction clampedPlane = context.Select(tU32, context.ULessThan(tBool, plane, U((uint)codes.Length)), plane, U(0));
+                    SpvInstruction value = context.Load(tU32, context.AccessChain(pWg, copy,
+                        context.IAdd(tU32, context.IMul(tU32, clamped, U((uint)slots)), clampedPlane)));
+                    // A plane past the layout's (a word in the chunk's padding) reads the default, never another vertex's word
+                    return context.Select(tU32,
+                        context.LogicalAnd(tBool, context.ULessThan(tBool, index, U((uint)count)), context.ULessThan(tBool, plane, U((uint)codes.Length))),
+                        value, U(0));
+                }
+
+                SpvInstruction isVertex = context.ULessThan(tBool, word, U((uint)mesh.PrimitiveBaseWord));
+                SpvInstruction vertexValue = FromCopy(word, mesh.VertexChunkWords, mesh.MaxVertices, vertexSlots, vertexCopy, mesh.Planes);
+                SpvInstruction primValue = FromCopy(context.ISub(tU32, word, U((uint)mesh.PrimitiveBaseWord)), mesh.PrimitiveChunkWords, mesh.MaxPrimitives, primSlots, primCopy, mesh.PrimitivePlanes);
+                context.Return(context.Select(tU32, isVertex, vertexValue, primValue));
                 context.FunctionEnd();
             }
 

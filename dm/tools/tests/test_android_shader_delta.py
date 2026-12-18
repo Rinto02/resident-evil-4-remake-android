@@ -962,9 +962,10 @@ class Repair(unittest.TestCase):
             plan = delta.repair_keys([a, b, c], old.index, {a: 'cs', b: 'cs', c: 'cs'}, {}, None, {}, None, {})
             self.assertEqual(plan['closure'], {c})
             results = []
-            for k in (a, b):   # keys and index, less the closure: the delta's reuse path
-                refl, mods = delta.reused_result(old, 'cs', old.entry(old.index[k]))
-                results.append((k, 'ok', '', (refl, [(v, size, bytes(st), codec, None) for v, size, st, codec in mods])))
+            for k in (a, b):   # [re4-fast-repair-v1] lazy reuse: modules stream from the base file, no result-file round trip
+                results.append((k, 'ok', '', delta.reused_result_lazy(old, 'cs', old.entry_lazy(old.index[k]), ns['Stored'])))
+            self.assertEqual(old.batch4_keys(None, want=set()), {'vec4_32': set(), 'split': set(), 'nonvec': set(), 'alpha_half': set(), 'deriv': set()},
+                             'only changed: classes already applied in the base are not rescanned')
             old.close()
             new = {'stage': 'cs', 'reused': 'synthetic', 'lib': {'entry': entry(c).hex(), 'binds': bind(0).hex(), 'c1': ''}}
             results.append((c, 'ok', '', (new, [(0, len(mc), mc, VK['CODEC_RAW'], None)])))
@@ -977,7 +978,7 @@ class Repair(unittest.TestCase):
             self.assertEqual(lib.entry(lib.index[c])[-1][0][2], mc)
             lib.close()
             self.assertIn('never a silent full retranslation', source)
-            self.assertIn('[re4-repair-v1] base=', source); self.assertIn('full:no', source)
+            self.assertIn('[re4-repair-v1] base=', source); self.assertIn('full:no', source); self.assertIn('[re4-fast-repair-v1]', source)
             self.assertIn("len(REPAIR['closure']) * 4 > len(keys)", source, 'the whole closure, not only the failed set, is bounded to a quarter')
             repair = source[source.index("if _repair_lib:"):source.index("elif MANIFEST:")]
             self.assertIn('if _L.abi != ABI:', repair, 'a repair base is accepted by ABI')

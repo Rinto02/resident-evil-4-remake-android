@@ -5,24 +5,19 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 
 /**
- * The shaders step's worker interpreters (vk_android_build.py DMSH_VK_PROCS): one for each big and mid core, at most {@link #MAX_WORKERS}. A core is little when its
- * highest clock (cpufreq cpuinfo_max_freq) is under {@link #LITTLE} of the fastest core's (a Cortex-A520 class core at about 2 GHz beside 3.2-3.3 GHz cores: 0.6-0.7;
- * a phone of only big and mid cores, as the Snapdragon 8 Elite's 6 + 2 at 3.5 / 4.5 GHz, 0.79, has none). Without clock data it is the cores less two, as the tools' J.
+ * The shaders step's worker interpreters (vk_android_build.py DMSH_VK_PROCS) [re4-fast-repair-v1]: every core, at most {@link #MAX_WORKERS}.
+ * A repair is short, foreground work the player is waiting on (5-minute target): the old big/mid-only cap of 4 workers behind a 2-call translator
+ * gate left half an 8-core phone idle while 8,375 shaders took over an hour. Heat still drops a step to one worker (PackPolicy, SEVERE).
  */
 final class CpuCores {
     static final double LITTLE = 0.75;
-    static final int MAX_WORKERS = 4;   // more workers each hold a copy of the profile's tables (memory) for little more speed
+    static final int MAX_WORKERS = 8;   // every core of an 8-core phone; each worker holds a copy of the profile's tables, so no more
 
     private CpuCores() {}
 
-    /** The workers for cores whose highest clocks are maxKhz (0 or less: not known), with available cores in all */
+    /** The workers for available cores in all (maxKhz kept for the caller's clock log; every core works, little ones included) */
     static int shaderWorkers(long[] maxKhz, int available) {
-        long high = 0;
-        for (long f : maxKhz) high = Math.max(high, f);
-        int n;
-        if (high == 0) n = available - 2;
-        else { n = 0; for (long f : maxKhz) if (f >= LITTLE * high) n++; }
-        return Math.max(1, Math.min(MAX_WORKERS, n));
+        return Math.max(1, Math.min(MAX_WORKERS, available));
     }
 
     /** The highest clock of each core of this device, from /sys/devices/system/cpu/cpu<n>/cpufreq/cpuinfo_max_freq (0 where it cannot be read) */

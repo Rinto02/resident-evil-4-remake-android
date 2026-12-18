@@ -34,6 +34,7 @@ jobs:
           python3 dm/tools/tests/test_android_generated_profile.py -v
           python3 dm/tools/tests/test_android_ondemand.py -v
           python3 dm/tools/tests/test_android_packpolicy.py -v
+          python3 dm/tools/tests/test_android_cpucores.py -v
           python3 dm/gfx/tests/test_vk_per_vertex.py -v
           python3 dm/gfx/tools/test_shader_diag_census.py -v
           python3 dm/gfx/tests/test_vk_ubo_tables.py -v
@@ -48,6 +49,7 @@ jobs:
           # [re4-iface-v1] the translator built from this tree, for its synthetic tests (phys ALD/AST, derivative masks)
           dotnet publish dm/gfx/tools/dmsh_xlate/dmsh_xlate.csproj -c Release -o "$RUNNER_TEMP/xlate" --nologo -v q
           DMSH_TEST_XLATE="$RUNNER_TEMP/xlate/dmsh_xlate" python3 dm/gfx/tests/test_dmsh_iface_v1.py -v
+          DMSH_TEST_XLATE="$RUNNER_TEMP/xlate/dmsh_xlate" python3 dm/gfx/tests/test_dmsh_ampere_mesh.py -v
           clang -O1 -g -Wall -Werror -Wno-unused-function -o "$RUNNER_TEMP/t_hangdraw" dm/host/tests/t_android_hangdraw.c
           "$RUNNER_TEMP/t_hangdraw"
           clang -O1 -g -Wall -Werror -Wno-unused-function -o "$RUNNER_TEMP/t_hangparts" dm/host/tests/t_android_hangparts.c

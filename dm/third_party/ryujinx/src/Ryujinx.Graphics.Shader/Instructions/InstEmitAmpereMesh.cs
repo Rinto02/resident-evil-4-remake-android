@@ -48,6 +48,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             TaskMemoryReadBack,
             TaskMemoryWrite,
             VertexPlanes,
+            VertexPlanesRead,   // [re4-mesh5-v1] 0x923/0xf800: a mesh program reading its own per-vertex/per-primitive planes back
             PrimitiveIndices,
             PrimitiveHeader,
         }
@@ -83,7 +84,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             int offset = x.Bits(40, 64);
 
             AStageWindow window = load
-                ? mode switch { 0x7800 => AStageWindow.Header, 0x3800 => AStageWindow.TaskMemoryRead, 0xb800 => AStageWindow.TaskMemoryReadBack, _ => AStageWindow.None }
+                ? mode switch { 0x7800 => AStageWindow.Header, 0x3800 => AStageWindow.TaskMemoryRead, 0xb800 => AStageWindow.TaskMemoryReadBack, 0xf800 => AStageWindow.VertexPlanesRead, _ => AStageWindow.None }
                 : mode switch { 0xb800 => AStageWindow.TaskMemoryWrite, 0xf800 => AStageWindow.VertexPlanes, 0x8000 => AStageWindow.PrimitiveIndices, 0x8800 => AStageWindow.PrimitiveHeader, _ => AStageWindow.None };
 
             if (window == AStageWindow.None)
@@ -96,8 +97,10 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 throw AFail(context, "stage memory form");
             }
 
-            bool taskWindow = window is AStageWindow.TaskMemoryWrite or AStageWindow.TaskMemoryReadBack;
-            bool meshWindow = window is AStageWindow.TaskMemoryRead or AStageWindow.VertexPlanes or AStageWindow.PrimitiveIndices or AStageWindow.PrimitiveHeader;
+            // [re4-mesh5-v1] RE4's last 5 mesh shaders: 3 store 0x927/0xb800 in a mesh program (task-memory writeback) and 2 load
+            // 0x923/0xf800 (plane readback). The task-memory windows are therefore both stages'; planes/indices/counts stay mesh-only.
+            bool taskWindow = false;
+            bool meshWindow = window is AStageWindow.TaskMemoryRead or AStageWindow.VertexPlanes or AStageWindow.VertexPlanesRead or AStageWindow.PrimitiveIndices or AStageWindow.PrimitiveHeader;
 
             if ((taskWindow && !mesh.IsTask) || (meshWindow && !mesh.IsMesh))
             {
@@ -146,11 +149,28 @@ namespace Ryujinx.Graphics.Shader.Instructions
                     return;
 
                 case AStageWindow.TaskMemoryReadBack:
-                    // Mode 0xb8 on a load (ISBERD in task shaders: Ocarina of Time's 5d3a096025e375a1): reads back a word the task shader wrote to its own payload
+                    // Mode 0xb8 on a load (ISBERD in task shaders: Ocarina of Time's 5d3a096025e375a1): reads back a word the task shader wrote to its own payload.
+                    // [re4-mesh5-v1] In a mesh program it reads the writeback copy (seeded from the payload, SpirvMeshEntry)
                     if (x.Rd != RegisterConsts.RegisterZeroIndex)
                     {
+                        if (mesh.IsMesh)
+                        {
+                            mesh.DeclarePayload(context.ResourceManager.Properties);
+                            mesh.DeclareWriteback(context.ResourceManager.Properties);
+                        }
+
                         Operand word = context.ShiftRightU32(context.BitwiseAnd(address, Const(mesh.PayloadWords * 4 - 1)), Const(2));
-                        Operand loaded = context.Load(StorageKind.SharedMemory, mesh.PayloadMemoryId, word);
+                        Operand loaded = context.Load(StorageKind.SharedMemory, mesh.IsMesh ? mesh.WritebackMemoryId : mesh.PayloadMemoryId, word);
+                        ASet(context, x, loaded);
+                    }
+
+                    return;
+
+                case AStageWindow.VertexPlanesRead:
+                    // [re4-mesh5-v1] A mesh program reading a plane word it stored: the plane copy holds it (CodeGenContext.MeshPlaneLoad)
+                    if (x.Rd != RegisterConsts.RegisterZeroIndex)
+                    {
+                        Operand loaded = context.Load(StorageKind.SharedMemory, mesh.PlaneMemoryId, context.ShiftRightU32(address, Const(2)));
                         ASet(context, x, loaded);
                     }
 
@@ -162,7 +182,17 @@ namespace Ryujinx.Graphics.Shader.Instructions
             switch (window)
             {
                 case AStageWindow.TaskMemoryWrite:
-                    context.Store(StorageKind.SharedMemory, mesh.PayloadMemoryId, context.ShiftRightU32(context.BitwiseAnd(address, Const(mesh.PayloadWords * 4 - 1)), Const(2)), value);
+                    if (mesh.IsMesh)   // [re4-mesh5-v1] writeback copy, never the read-only Vulkan payload
+                    {
+                        mesh.DeclarePayload(context.ResourceManager.Properties);
+                        mesh.DeclareWriteback(context.ResourceManager.Properties);
+                        context.Store(StorageKind.SharedMemory, mesh.WritebackMemoryId, context.ShiftRightU32(context.BitwiseAnd(address, Const(mesh.PayloadWords * 4 - 1)), Const(2)), value);
+                    }
+                    else
+                    {
+                        context.Store(StorageKind.SharedMemory, mesh.PayloadMemoryId, context.ShiftRightU32(context.BitwiseAnd(address, Const(mesh.PayloadWords * 4 - 1)), Const(2)), value);
+                    }
+
                     break;
 
                 case AStageWindow.VertexPlanes:

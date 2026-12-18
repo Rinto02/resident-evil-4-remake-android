@@ -100,6 +100,7 @@ class Library:
                 if self.size < HEAD.size: raise ValueError(f'{path}: shorter than the header')
                 self.m = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
             self.payload = self.m
+            self.payload_path = path   # [re4-fast-repair-v1] where module bytes live, for lazy Stored reads
             try:
                 self._read_header()
                 return
@@ -127,6 +128,7 @@ class Library:
             with open(blob_path(path, self.generation), 'rb') as f:
                 if self.blob_size > os.fstat(f.fileno()).st_size: raise ValueError(f'{path}: layer payload is cut short')
                 self.payload = mmap.mmap(f.fileno(), self.blob_size, access=mmap.ACCESS_READ) if self.blob_size else b''
+                self.payload_path = blob_path(path, self.generation)
         elif self.blob_off + self.blob_size > self.size:
             raise ValueError(f'{path}: blob out of the file')
         self.chain, self.version, self.game, self.inputs = field(chain), field(vkc), field(game), field(inputs)
@@ -147,6 +149,25 @@ class Library:
             off = mod_off(off, off_hi)
             if off + stored > self.blob_size: raise ValueError(f'{self.path}: entry {key:016x}: a module out of the blob')
             mods.append((variant, size, self.payload[self.blob_off + off:self.blob_off + off + stored], codec))
+        return f'{key:016x}', e, binds, c1, mods
+
+    def entry_lazy(self, i):
+        """entry() with module bytes left in the library file: mods are (variant, size, absolute offset in payload_path, stored length, codec).
+        [re4-fast-repair-v1] A repair reuses ~42k entries: copying every module out, writing 42k result files, syncing and reading them
+        back was minutes of a repair that changed 5 shaders. The library writer streams each module from the base file instead."""
+        o = self.eo + ENTRY.size * i
+        e = bytes(self.m[o:o + ENTRY.size])
+        key, _, _, mc, _, m0, b0, bc = struct.unpack_from('<QQBBHIIH', e)
+        c1o, c1_len = c1_off(e), struct.unpack_from('<I', e, 48)[0]
+        if m0 + mc > self.nm or b0 + bc > self.nb or c1o + c1_len > self.blob_size: raise ValueError(f'{self.path}: entry {key:016x} out of range')
+        binds = bytes(self.m[self.bo + VK['BIND_SIZE'] * b0:self.bo + VK['BIND_SIZE'] * (b0 + bc)])
+        c1 = bytes(self.payload[self.blob_off + c1o:self.blob_off + c1o + c1_len])
+        mods = []
+        for j in range(m0, m0 + mc):
+            off, size, stored, variant, codec, off_hi = MOD.unpack_from(self.m, self.mo + MOD.size * j)
+            off = mod_off(off, off_hi)
+            if off + stored > self.blob_size: raise ValueError(f'{self.path}: entry {key:016x}: a module out of the blob')
+            mods.append((variant, size, self.blob_off + off, stored, codec))
         return f'{key:016x}', e, binds, c1, mods
 
     def hash_of(self, i, zstd):
@@ -195,13 +216,15 @@ class Library:
                         (b[0]==VK['KIND_SBUF_UBO'] and struct.unpack_from('<h',b,8)[0]==-2): out.add(f'{key:016x}'); break
         return out
 
-    def batch4_keys(self, zstd, progress=None):
+    def batch4_keys(self, zstd, progress=None, want=None):
         """[re4-batch4-v1] Repair classes in the base library for the batch4 repair: 'vec4_32' unsplit exact
         indexed IO in a stage the split runs on (vertex/geometry/pixel; a mesh array is per-vertex and never
         splits, so selecting it would only waste the quarter), 'deriv' a pixel shader whose base module
         carries OpDPdx/OpDPdy (207/208: the folded Ampere derivative, sign-flipped against the unfolded
         shuffle + FSWZADD; Optimizer.cs no longer folds Ampere), plus the batch2 classes for the census
         line. The build selects vec4_32 whole and deriv up to the quarter budget (deriv_tranche)."""
+        if want is not None and not want:   # [re4-fast-repair-v1] only changed: every class already applied in this base, no scan at all
+            return {'vec4_32': set(), 'split': set(), 'nonvec': set(), 'alpha_half': set(), 'deriv': set()}
         out = self.batch2_keys(zstd, progress=progress)
         stage = {}
         for i in range(self.ne):
@@ -230,7 +253,7 @@ class Library:
                 except Exception: break
                 return key, spv_batch2_classes(data) if len(data) == size else set()
             return key, set()
-        with cf.ThreadPoolExecutor(8) as ex:
+        with cf.ThreadPoolExecutor(max(1, min(16, os.cpu_count() or 8))) as ex:   # [re4-fast-repair-v1] every core scans
             for n, (key, classes) in enumerate(ex.map(scan, idx), 1):
                 for cls in classes: out[cls].add(key)
                 if progress and (n % 2048 == 0 or n == len(idx)): progress(n, len(idx))
@@ -575,3 +598,10 @@ def reused_result(library, stage, entry):
     binding records and c1 bytes, and its modules as stored, so write_library lays it out again byte for byte (the delta and the repair)"""
     _key, e, b, c1, mods = entry
     return {'stage': stage, 'reused': library.version, 'lib': {'entry': zeroed(e).hex(), 'binds': b.hex(), 'c1': c1.hex()}}, mods
+
+
+def reused_result_lazy(library, stage, entry, stored):
+    """reused_result for entry_lazy: modules as stored(path, offset, length) lazy readers (vk_android_build.Stored), never copied."""
+    _key, e, b, c1, mods = entry
+    return {'stage': stage, 'reused': library.version, 'lib': {'entry': zeroed(e).hex(), 'binds': b.hex(), 'c1': c1.hex()}}, \
+        [(v, size, stored(library.payload_path, off, ln), codec, None) for v, size, off, ln, codec in mods]

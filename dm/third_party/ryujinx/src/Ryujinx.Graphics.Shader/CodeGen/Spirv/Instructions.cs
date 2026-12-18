@@ -2018,6 +2018,14 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 return OperationResult.Invalid;
             }
 
+            // [re4-mesh5-v1] A mesh program's plane readback goes through the plane copy, as its stores do
+            if (!isStore && operation.StorageKind == StorageKind.SharedMemory && context.Properties.Mesh is { IsMesh: true } loadMesh && operation.SourcesCount == 2 &&
+                operation.GetSource(0) is AstOperand { Type: OperandType.Constant } loadMemory && loadMemory.Value == loadMesh.PlaneMemoryId)
+            {
+                SpvInstruction word = context.Get(AggregateType.U32, operation.GetSource(1));
+                return new OperationResult(AggregateType.U32, context.FunctionCall(context.TypeU32(), context.MeshPlaneLoad, word));
+            }
+
             if (!isStore && operation.StorageKind == StorageKind.GlobalMemoryVector)
             {
                 return GenerateRawVectorLoad(context, operation);

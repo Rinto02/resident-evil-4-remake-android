@@ -1583,6 +1583,8 @@ _repair_lib = os.environ.get('DMSH_VK_REPAIR_LIB') or None   # [re4-repair-v1] b
 MANIFEST, _why = (None, 'repair') if _repair_lib else (None, 'DMSH_VK_RAW') if RAW else load_manifest()
 REPAIR = None
 REUSED = {k for k, h in heads.items() if h.get('reused')}
+REUSED_RESULTS = {}   # [re4-fast-repair-v1] reused entries kept as lazy results, no result-file round trip (see delta.entry_lazy)
+REPAIR_T0 = time.monotonic()
 _in_m, _out_m = delta.coverage(MANIFEST, keys)
 if MANIFEST and _out_m:   # a manifest of another key set: only the keys it has are kept and checked
     print(f'delta: {len(_out_m)} of the {len(keys)} shaders of this build are not in the manifest (another selection): translated, not checked, from {_out_m[0]}', flush=True)
@@ -1614,8 +1616,15 @@ if _repair_lib:
                             _ln = _ln.removeprefix('# cover: ')
                             if _ln.strip() and not _ln.startswith('#'): _v, _p = _ln.split(); _prev_pairs[_v].add(_p)
             except (OSError, ValueError) as _e: _repair_stop(f'the previous tables cannot be read ({_e})')
+        # [re4-fast-repair-v1] Only changed shaders: a class whose fix already built the base library is not rescanned or reselected.
+        # a2eb62615c2c (CI49) selected every deriv shader (deferred 0) and vec4_32 whole; dba794c92627 (CI48) had split/nonvec/alpha.
+        # An unknown older base scans every class, as before. A future class fix is not in these sets, so it scans and selects only itself.
+        _done = {'a2eb62615c2c': {'vec4_32', 'split', 'nonvec', 'alpha_half', 'deriv'},
+                 'dba794c92627': {'split', 'nonvec', 'alpha_half'}}.get(_L.version, set())
+        _want = {'vec4_32', 'split', 'nonvec', 'alpha_half', 'deriv'} - _done
         stage('reading the older shader library')   # [re4-batch3-v1] the scan below was minutes of silence at 18% (CI47)
-        _b2 = _L.batch4_keys(zstd, progress=lambda n, of: stage(f'reading the older shader library: {n:,} of {of:,}', every=0.5))
+        _b2 = _L.batch4_keys(zstd, progress=lambda n, of: stage(f'reading the older shader library: {n:,} of {of:,}', every=0.5), want=_want)
+        print(f'[re4-fast-repair-v1] base={_L.version} classes_done={sorted(_done)} classes_scanned={sorted(_want)}', flush=True)
         print('[re4-batch4-v1] repair classes ' + ' '.join(f'{c}={len(s & set(keys))}' for c, s in sorted(_b2.items())), flush=True)
         # [re4-batch4-v1] Select vec4_32 whole (its split now runs: opposite-direction IO and dm_pv no longer
         # refuse it, vk_android_spv.py) and close over its pixel shaders' vertex partners (interface locations
@@ -1642,21 +1651,19 @@ if _repair_lib:
         _kc = [k for k in ORDER if k in _L.index and k not in REPAIR['closure'] and k not in heads]
         if _kc: stage('keeping the shaders the older library already has')
         def _reuse(k):
-            try: refl, mods = delta.reused_result(_L, STAGE_OF[k], _L.entry(_L.index[k]))
-            except (OSError, ValueError, struct.error) as e: return k, None, str(e), None
-            return k, _L.version, None, write_result(k, 'ok', '', (refl, [(v, size, bytes(st), codec, None) for v, size, st, codec in mods]), None, sync=False)
-        _tmps, _errs, _shown, _n = [], [], time.monotonic(), 0
+            try: return k, delta.reused_result_lazy(_L, STAGE_OF[k], _L.entry_lazy(_L.index[k]), Stored), None
+            except (OSError, ValueError, struct.error) as e: return k, None, str(e)
+        _errs, _shown, _n = [], time.monotonic(), 0
         with cf.ThreadPoolExecutor(NJ) as ex:
-            for k, v, err, tmp in ex.map(_reuse, _kc):
+            for k, r, err in ex.map(_reuse, _kc):
                 _n += 1
                 if time.monotonic() - _shown >= 0.5 or _n == len(_kc): print(f'progress {_n} {len(_kc)} keep', flush=True); _shown = time.monotonic()
                 if err: _errs.append(err)
-                if v:
-                    REUSED.add(k); _tmps.append((tmp, k))
-                    heads[k] = {'reused': v, 'ps_inputs': None}
+                elif r:
+                    REUSED.add(k); REUSED_RESULTS[k] = (k, 'ok', '', r)
+                    heads[k] = {'reused': _L.version, 'ps_inputs': None}
         if _errs: _repair_stop(f'{len(_errs)} base entries cannot be read (first: {_errs[0]})')
-        if _tmps: stage(f'saving the {len(_tmps):,} kept shaders to storage')
-        sync_results(_tmps)
+        print(f'[re4-fast-repair-v1] reused_lazy={len(REUSED_RESULTS)} result_files_written=0', flush=True)
         print(f"[re4-repair-v1] base={_repair_lib} entries={_L.ne} keys={len(keys)} failed={len(REPAIR['failed'])} changed={len(REPAIR['changed'])} "
               f"closure={len(REPAIR['closure'])} translate={sum(1 for k in REPAIR['closure'] if k not in heads)} reuse={len(REUSED)} full:no", flush=True)
     finally:
@@ -1842,7 +1849,7 @@ def translate_keys(ks, count=True):
                         if set(range(32)) <= _pi: _pi = (_pi - set(range(1, 32)))   # [re4-batch2-v1] an older library's 32 footprint: base only
                         PS_INPUTS[k] = _pi
                     elif h and h.get('reused') and k in _need:   # kept from an older library: the inputs its base module reads, as finish() takes them
-                        try: _r = read_result(k)[3]
+                        try: _r = REUSED_RESULTS[k][3] if k in REUSED_RESULTS else read_result(k)[3]
                         except ResultCut:   # cut since the check: translated here, which gives its inputs (finish)
                             print(f'[RED] {result_path(k)} is cut short: translated again', flush=True)
                             os.unlink(result_path(k))
@@ -1859,15 +1866,20 @@ def translate_keys(ks, count=True):
 
 
 def read_all():
-    """(every shader's result, the keys whose result files are cut short)"""
-    _missing = [k for k in ORDER if not os.path.exists(result_path(k))]
+    """(every shader's result, the keys whose result files are cut short) [re4-fast-repair-v1] reused entries come from
+    REUSED_RESULTS (lazy, in memory), the rest are read in parallel on every core"""
+    _missing = [k for k in ORDER if k not in REUSED_RESULTS and not os.path.exists(result_path(k))]
     if _missing: sys.exit(f'[RED] {len(_missing)} shaders have no result (the translator wrote neither a module nor a reason for them, from {_missing[0]}): run again')
+    def _one(k):
+        if k in REUSED_RESULTS: return REUSED_RESULTS[k]
+        try: return read_result(k)
+        except ResultCut: return k
     rs, cut = [], []
     stage(f'reading the translated shaders: 0 of {len(ORDER):,}')
-    for n, k in enumerate(ORDER, 1):
-        try: rs.append(read_result(k))
-        except ResultCut: cut.append(k)
-        stage(f'reading the translated shaders: {n:,} of {len(ORDER):,}', 0.5)
+    with cf.ThreadPoolExecutor(NJ) as ex:
+        for n, r in enumerate(ex.map(_one, ORDER), 1):
+            (cut if isinstance(r, str) else rs).append(r)
+            stage(f'reading the translated shaders: {n:,} of {len(ORDER):,}', 0.5)
     return rs, cut
 
 
@@ -1890,6 +1902,7 @@ if REPAIR is not None:
     _st = {r[0]: r[1] for r in results}
     print(f"[re4-repair-v1] result reused={len(REUSED)} translated_ok={sum(1 for k in REPAIR['closure'] if _st.get(k) == 'ok')} "
           f"still_failed={sum(1 for k in REPAIR['closure'] if _st.get(k) != 'ok')} full:no", flush=True)
+    print(f"[re4-fast-repair-v1] closure={len(REPAIR['closure'])} reuse={len(REUSED)} elapsed_s={time.monotonic() - REPAIR_T0:.1f} target_s=300", flush=True)
 _bad = [r for r in results if r[1] != 'ok']
 if _bad and os.environ.get('DMSH_VK_REQUIRE_ALL') == '1':   # the phone's job: a library without every shader the Mac's build of this version holds must not pass as finished
     # a key list (a profile's selected set, shader_seen.tsv) too: the card said Ready with 3,384 of Pokopia's 8,157 failed (docs/reference/shaders.md, A library with failed
