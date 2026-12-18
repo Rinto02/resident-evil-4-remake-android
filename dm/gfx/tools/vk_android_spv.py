@@ -1103,8 +1103,8 @@ def alpha_test(m, spec_id):
         if a < k < e and x[0] & 0xffff == OP_RETURN:
             col, al, pw, rw, ref = (m.new_id() for _ in range(5))
             out += [[4 << 16 | OP_LOAD, vt, col, c0], [5 << 16 | OP_COMPOSITE_EXTRACT, half or f32, al, col, 3]]
-            if half:   # [re4-iface-v1] widen the half alpha (OpFConvert 109) before the comparison
-                al32 = m.new_id(); out.append([4 << 16 | 109, f32, al32, al]); al = al32
+            if half:   # [re4-iface-v1] widen the half alpha (OpFConvert 115) before the comparison
+                al32 = m.new_id(); out.append([4 << 16 | 115, f32, al32, al]); al = al32
             out += [[5 << 16 | OP_ACCESS_CHAIN, pu, pw, sb, zero], [4 << 16 | OP_LOAD, u32, rw, pw], [4 << 16 | OP_BITCAST, f32, ref, rw]]
             res = t_   # an unknown function (0, 8 always) passes
             for fn in [1] + list(ALPHA_CMP):

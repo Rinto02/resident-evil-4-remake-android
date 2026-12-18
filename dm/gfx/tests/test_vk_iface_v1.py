@@ -17,7 +17,7 @@ import vk_android_spv as spv  # noqa: E402
 import vk_android_delta as delta  # noqa: E402
 
 OP_MEMORY_MODEL, OP_TYPE_FUNCTION, OP_TYPE_STRUCT, OP_TYPE_ARRAY = 14, 33, 30, 28
-OP_FCONVERT = 109
+OP_FCONVERT = 115
 
 
 def ins(op, *words):
