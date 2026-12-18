@@ -195,24 +195,29 @@ class Library:
                         (b[0]==VK['KIND_SBUF_UBO'] and struct.unpack_from('<h',b,8)[0]==-2): out.add(f'{key:016x}'); break
         return out
 
-    def batch2_keys(self, zstd):
+    def batch2_keys(self, zstd, progress=None):
         """[re4-batch2-v1] Repair classes in the base library, by signature: 'vec4_32' unsplit indexed IO,
         'split' dm_io variables from the previous split (their phys ALD/AST delta and split shape change),
         'nonvec' located array IO that is not the exact f32 vec4[32]@0, 'alpha_half' a half vec4 colour 0
         with no dm_alpha_func test yet. Derivative/IPA classes ride the split/vec4_32 signatures (their
-        indexed form is the same array IO); a module already carrying the alpha test is not reselected."""
+        indexed form is the same array IO); a module already carrying the alpha test is not reselected.
+        [re4-batch3-v1] Scanned in parallel with progress: serially decompressing every VS/GS/PS/MS base
+        module took minutes with no line out, so the card stood at the shader step's start (CI47, 18%)."""
         out = {'vec4_32': set(), 'split': set(), 'nonvec': set(), 'alpha_half': set()}
-        for i in range(self.ne):
-            o = self.eo + ENTRY.size * i
-            if self.m[o + 16] not in (VK['STAGE_VS'], VK['STAGE_GS'], VK['STAGE_FS'], VK['STAGE_MS']): continue
+        idx = [i for i in range(self.ne)
+               if self.m[self.eo + ENTRY.size * i + 16] in (VK['STAGE_VS'], VK['STAGE_GS'], VK['STAGE_FS'], VK['STAGE_MS'])]
+        def scan(i):
             key, _e, _b, _c1, mods = self.entry(i)
             for variant, size, stored, codec in mods:
                 if variant != VK['MOD_BASE']: continue
                 try: data = spirv(stored, codec, zstd)
                 except Exception: break
-                if len(data) == size:
-                    for cls in spv_batch2_classes(data): out[cls].add(key)
-                break
+                return key, spv_batch2_classes(data) if len(data) == size else set()
+            return key, set()
+        with cf.ThreadPoolExecutor(8) as ex:
+            for n, (key, classes) in enumerate(ex.map(scan, idx), 1):
+                for cls in classes: out[cls].add(key)
+                if progress and (n % 2048 == 0 or n == len(idx)): progress(n, len(idx))
         return out
 
     def iface_keys(self, zstd):
@@ -493,7 +498,7 @@ def entry_as_manifest(want, got):
     return want == got or got is None and want in (None, '-')
 
 
-def repair_keys(keys, index, stage_of, facts, prev_facts, pairs, prev_pairs, vs_of, noslot=()):
+def repair_keys(keys, index, stage_of, facts, prev_facts, pairs, prev_pairs, vs_of, noslot=(), iface_partners=()):
     """A repair build's changed set [re4-repair-v1], pure: the shaders an older library of the same ABI does not already hold as they now are.
     keys this build's keys, index the older Library's index, stage_of key -> stage, facts / prev_facts the current and previous split's facts
     rows (prev_facts None when no previous tables were kept), pairs / prev_pairs their vertex -> pixel pair sets, vs_of pixel -> vertex.
@@ -501,12 +506,19 @@ def repair_keys(keys, index, stage_of, facts, prev_facts, pairs, prev_pairs, vs_
     differs and the vertex shaders whose paired pixel set differs, and the closure adds only the partners a translated shader's interface
     can move: a mesh seed's facts pair pixel shaders (their per-primitive inputs are decorated from the mesh outputs) and a failed pixel
     shader's vertex shaders (their outputs are padded from its inputs). One step, never iterated, all within keys.
+    [re4-batch3-v1] iface_partners names the pixel shaders whose interface shape itself changes (the batch2
+    'split'/'vec4_32' classes: locations move), so only they close over their vertex partners. A 'nonvec' or
+    'alpha_half' pixel shader keeps its located array IO unsplit at the same locations (only the phys ALD/AST
+    component step inside it changes), so its vertex partner's outputs already match and reusing it byte for
+    byte is sound; closing over every such partner pushed CI47's closure to 11,441 of 42,313, past the
+    quarter a repair may hold, and the repair failed after minutes of scanning, every retry the same.
     -> {'failed': set, 'changed': set, 'closure': set}"""
     keys = set(keys)
     failed = keys - set(index)
-    changed = set()
+    changed, facts_changed = set(), set()
     if prev_facts is not None:
-        changed |= {k for k in keys if facts.get(k) != prev_facts.get(k)}
+        facts_changed = {k for k in keys if facts.get(k) != prev_facts.get(k)}
+        changed |= facts_changed
     if prev_pairs is not None:
         changed |= {k for k in keys if stage_of.get(k) == 'vs' and set(pairs.get(k, ())) != set(prev_pairs.get(k, ()))}
     changed |= {k for k in noslot if k in keys and k in index}   # [re4-storage-v1] noslot SBUF: retranslate, never reuse
@@ -514,7 +526,8 @@ def repair_keys(keys, index, stage_of, facts, prev_facts, pairs, prev_pairs, vs_
     for k in list(closure):
         if stage_of.get(k) == 'ms':
             closure |= {p for p in (facts.get(k) or {}).get('pair', ()) if p in keys}
-    for k in list(closure):   # [re4-batch2-v1] VS partners of failed AND interface-changed pixel shaders (pads/interface move with them)
+    partners = failed | facts_changed | {k for k in iface_partners if k in keys}
+    for k in list(closure & partners):
         if stage_of.get(k) == 'ps':
             closure |= {v for v in vs_of.get(k, ()) if v in keys}
     return {'failed': failed, 'changed': changed, 'closure': closure}

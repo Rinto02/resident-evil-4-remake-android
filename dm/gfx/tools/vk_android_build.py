@@ -1614,9 +1614,15 @@ if _repair_lib:
                             _ln = _ln.removeprefix('# cover: ')
                             if _ln.strip() and not _ln.startswith('#'): _v, _p = _ln.split(); _prev_pairs[_v].add(_p)
             except (OSError, ValueError) as _e: _repair_stop(f'the previous tables cannot be read ({_e})')
-        _b2 = _L.batch2_keys(zstd); _iface = set().union(*_b2.values()) if _b2 else set()   # [re4-batch2-v1] repair classes (vk_android_delta.py)
+        stage('reading the older shader library')   # [re4-batch3-v1] the scan below was minutes of silence at 18% (CI47)
+        _b2 = _L.batch2_keys(zstd, progress=lambda n, of: stage(f'reading the older shader library: {n:,} of {of:,}', every=0.5))
+        _iface = set().union(*_b2.values()) if _b2 else set()   # [re4-batch2-v1] repair classes (vk_android_delta.py)
         print('[re4-batch2-v1] repair classes ' + ' '.join(f'{c}={len(s & set(keys))}' for c, s in sorted(_b2.items())), flush=True)
-        REPAIR = delta.repair_keys(keys, _L.index, STAGE_OF, FACTS, _prev_facts, PAIRS, _prev_pairs, VS_OF, _L.noslot_keys() | _iface)
+        # [re4-batch3-v1] only split/vec4_32 pixel shaders move interface locations, so only they close over VS partners
+        REPAIR = delta.repair_keys(keys, _L.index, STAGE_OF, FACTS, _prev_facts, PAIRS, _prev_pairs, VS_OF,
+                                   _L.noslot_keys() | _iface, iface_partners=_b2['split'] | _b2['vec4_32'])
+        print(f"[re4-batch3-v1] repair closure={len(REPAIR['closure'])} of {len(keys)} (quarter {len(keys) // 4}); "
+              f"nonvec/alpha pixel shaders reuse their vertex partners byte for byte", flush=True)
         print(f"[re4-storage-v1] repair retranslates {len(REPAIR['changed'])} changed/noslot shaders; census histogram below names cb_slot/cb_offset", flush=True)
         print(f"[re4-iface-v1] repair indexed-IO shaders in the base library: {len(_iface & set(keys))} (vec4[32] array IO, retranslated for the phys ALD/AST offset)", flush=True)
         if len(REPAIR['failed']) * 4 > len(keys):

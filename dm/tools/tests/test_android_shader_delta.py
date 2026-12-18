@@ -860,8 +860,12 @@ class Repair(unittest.TestCase):
         noslot = delta.repair_keys(keys, {k: 0 for k in keys}, stage, facts, None, {}, None, {}, noslot={keep, 'zz'})
         self.assertEqual((noslot['changed'], noslot['closure']), ({keep}, {keep}), '[re4-storage-v1] a noslot SBUF entry is retranslated, never reused')
         iface = delta.repair_keys(keys, {k: 0 for k in keys}, stage, facts, None, {}, None, {ps: {vs}}, noslot={ps})
-        self.assertEqual((iface['changed'], iface['closure']), ({ps}, {ps, vs}),
-                         '[re4-batch2-v1] an iface-changed pixel shader closes over its vertex partner too')
+        self.assertEqual((iface['changed'], iface['closure']), ({ps}, {ps}),
+                         '[re4-batch3-v1] a nonvec/alpha iface pixel shader keeps its locations, so its vertex partner is reused')
+        split = delta.repair_keys(keys, {k: 0 for k in keys}, stage, facts, None, {}, None, {ps: {vs}}, noslot={ps},
+                                  iface_partners={ps})
+        self.assertEqual((split['changed'], split['closure']), ({ps}, {ps, vs}),
+                         '[re4-batch3-v1] a split/vec4_32 pixel shader moves locations and closes over its vertex partner')
 
     def test_noslot_keys_selects_reg_minus2(self):
         # [re4-literal-base-v1] an older library's SBUF_UBO reg -2 entry (a c[1] pair read as an address) is retranslated by a
