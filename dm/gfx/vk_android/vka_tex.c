@@ -3267,6 +3267,7 @@ void mtl_tex_write_region(const tex_t *t, unsigned level, unsigned layer0, const
 // One update-after-bind set: binding 0 the texture pool (sampled images, up to 2^20), 1 the sampler pool (up to 4096), 2 images (storage). A registration writes its slot at the next
 // submission. Nothing draws yet, so no command buffer holds the set while it is written
 static samp_par *g_sreg; static int g_nsreg;
+static uint8_t *g_szero;   // [re4-samp-zero-v1] sampler slots holding a pool's driver-filled slot 0, to write at the next prepare (mtl_samp_pool_zero); a registration of the slot clears it
 static int *g_sdirty; static int g_nsd, g_sdcap;
 static uint8_t *g_sdflag;
 static VkDescriptorSetLayout g_dsl; static VkDescriptorPool g_dpool; static VkDescriptorSet g_set;
@@ -3483,9 +3484,17 @@ int vka_tex_id_is_buffer(int id) {
 }
 void mtl_reg_tex(int id, const tex_t *t, const view_t *v) { treg(id, t, v, 0); }
 void mtl_reg_image(int id, const tex_t *t, const view_t *v) { treg(id, t, v, 1); }
+void mtl_samp_pool_zero(int base) {   // [re4-samp-zero-v1] see hle_nvn.c dpool_init
+    if (base < 0 || base >= 4096 * 4) return;
+    pthread_mutex_lock(&g_tmu);
+    if (!g_szero) g_szero = calloc(4096 * 4, 1);
+    if (g_szero) { g_szero[base] = 1; dirty(&g_sdirty, &g_nsd, &g_sdcap, &g_sdflag, 4096 * 4, base); }
+    pthread_mutex_unlock(&g_tmu);
+}
 void mtl_reg_samp(int id, const samp_par *p) {
     if (id < 0 || id >= 4096 * 4) return;
     pthread_mutex_lock(&g_tmu);
+    if (g_szero) g_szero[id] = 0;   // [re4-samp-zero-v1] the game's own registration of slot 0 replaces the driver fill
     if (id >= g_nsreg) { int n = g_nsreg ? g_nsreg : 256; while (n <= id) n *= 2; g_sreg = realloc(g_sreg, (size_t)n * sizeof *g_sreg); memset(g_sreg + g_nsreg, 0, (size_t)(n - g_nsreg) * sizeof *g_sreg); g_nsreg = n; }
     if (id < g_nsres) g_sres[id][0] = g_sres[id][1] = VK_NULL_HANDLE;
     g_sreg[id] = *p; dirty(&g_sdirty, &g_nsd, &g_sdcap, &g_sdflag, 4096 * 4, id);
@@ -4447,7 +4456,7 @@ void vka_tex_prepare(VkCommandBuffer cb, uint64_t fence) {
         }
     }
     nvn_pool_use(0);   // (write_tex takes it again for each ID, after letting g_tmu go: never twice on one thread)
-    if (!g_set) { g_ntd = g_nsd = 0; if (g_tdflag) memset(g_tdflag, 0, 1 << 20); if (g_sdflag) memset(g_sdflag, 0, 4096 * 4); pthread_mutex_unlock(&g_tmu); return; }
+    if (!g_set) { g_ntd = g_nsd = 0; if (g_tdflag) memset(g_tdflag, 0, 1 << 20); if (g_sdflag) memset(g_sdflag, 0, 4096 * 4); if (g_szero) memset(g_szero, 0, 4096 * 4); pthread_mutex_unlock(&g_tmu); return; }
     enum { BATCH = 64 }; VkWriteDescriptorSet w[BATCH]; VkDescriptorImageInfo ii[BATCH]; int nw = 0;
     for (int k = 0; k < g_ntd; k++) {
         int id = g_tdirty[k]; g_tdflag[id] = 0;
@@ -4459,8 +4468,12 @@ void vka_tex_prepare(VkCommandBuffer cb, uint64_t fence) {
     g_ntd = 0;
     for (int k = 0; k < g_nsd; k++) {
         int id = g_sdirty[k]; g_sdflag[id] = 0;
-        if (id >= (int)g_nsamp_slots) { VRED_ONCE("sampler ID %d beyond the table (%u)", id, g_nsamp_slots); continue; }
-        VkSampler s = sampler_of(&g_sreg[id], 0); if (!s) continue;
+        if (id >= (int)g_nsamp_slots) { VRED_ONCE("sampler ID %d beyond the table (%u)", id, g_nsamp_slots); if (g_szero) g_szero[id] = 0; continue; }
+        // [re4-samp-zero-v1] A pool's slot 0 with no registration of its own: the NVN driver's fill (vka_samp_pool_zero),
+        // so a pool-reader shader at sampler ID 0 samples with it instead of a never-written descriptor
+        int zero = g_szero && g_szero[id]; if (zero) g_szero[id] = 0;
+        VkSampler s = zero ? vka_samp_pool_zero() : sampler_of(&g_sreg[id], 0); if (!s) continue;
+        if (zero) { static _Atomic int nz; if (atomic_fetch_add(&nz, 1) < 8) VLOG("[re4-samp-zero-v1] sampler pool slot %d written with the driver pool-zero sampler (linear, base level, clamp to edge)", id); }
         ii[nw] = (VkDescriptorImageInfo){s, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
         w[nw] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_set, .dstBinding = 1, .dstArrayElement = (uint32_t)id, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, .pImageInfo = &ii[nw]};
         if (++nw == BATCH) { vk.vkUpdateDescriptorSets(V.dev, (uint32_t)nw, w, 0, NULL); nw = 0; }

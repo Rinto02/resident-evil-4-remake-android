@@ -63,6 +63,8 @@ static _Atomic uint64_t g_sc_pool_draws, g_sc_pool_nonzero_base;   // [re4-pool-
 static _Atomic int g_sc_tex_base, g_sc_samp_base;                  // the last bound pools' bases (OP_SET_TEX_POOL / OP_SET_SAMP_POOL)
 static _Atomic uint32_t g_sc_skip_mdi_max;
 _Atomic uint64_t vka_sc_ubo_sparse, vka_sc_cpu_sparse, vka_sc_tbuf_sparse, vka_sc_copy_sparse;   // [re4-sparse-v1]
+_Atomic uint64_t vka_sc_cpu_sparse_mapped, vka_sc_cpu_sparse_unmapped;   // [re4-sparse-v2]
+_Atomic uint64_t vka_sc_cpu_sparse_mapped_bytes, vka_sc_cpu_sparse_unmapped_bytes;   // [re4-sparse-v2]
 static _Atomic uint64_t g_sc_mdi_gpu, g_sc_mdi_cpu, g_sc_mdi_fb_unres, g_sc_mdi_fb_split, g_sc_mdi_fb_count, g_sc_mdi_fb_align;
 
 // [re4-hangdraw-v2] Every recorded draw and dispatch, with its segment, part and shader keys (vka_hangdraw.h), so a GPU hang
@@ -1171,7 +1173,17 @@ static int cpu_read(uint64_t addr, void *out, size_t n) {   // guest bytes as th
         // material bound nothing and read black with no storage counter firing. Guarded by describe: sparse_copy alone
         // would zero-fill any address and call it read.
         uint64_t pb, ps, run;
-        if (nvn_sparse_describe(addr, n, &pb, &ps, &run) > 0) { nvn_sparse_copy(NULL, out, addr, n); ok = 1; atomic_fetch_add_explicit(&vka_sc_cpu_sparse, 1, memory_order_relaxed); }
+        if (nvn_sparse_describe(addr, n, &pb, &ps, &run) > 0) {
+            // [re4-sparse-v2] Honest split: describe > 0 only says the address lies in a sparse pool, mapped or not, and
+            // sparse_copy zero-fills the unmapped bytes, so the old counter called a read of pure zeros a sparse
+            // resolution. The copy's miss count splits it: a read is mapped only when every byte was, and the bytes
+            // split a partial read between the two
+            uint64_t miss = nvn_sparse_copy(NULL, out, addr, n); ok = 1;
+            atomic_fetch_add_explicit(&vka_sc_cpu_sparse, 1, memory_order_relaxed);
+            atomic_fetch_add_explicit(miss ? &vka_sc_cpu_sparse_unmapped : &vka_sc_cpu_sparse_mapped, 1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&vka_sc_cpu_sparse_mapped_bytes, n - miss, memory_order_relaxed);
+            atomic_fetch_add_explicit(&vka_sc_cpu_sparse_unmapped_bytes, miss, memory_order_relaxed);
+        }
     }
     if (ok && UB.n) ub_apply(addr, out, n);
     return ok;
@@ -4236,14 +4248,15 @@ void vka_draw_scene_stats(char *out, size_t n) {
              "storage_null=%llu storage_addr=%llu storage_sparse_null=%llu storage_other=%llu "
              "mdi_gpu=%llu mdi_cpu=%llu mdi_fb_unresolved=%llu mdi_fb_split=%llu mdi_fb_count=%llu mdi_fb_align=%llu mdi_resolved=%llu mdi_dropped=%llu "
              "mdi_cpu_zero=%llu mdi_cpu_unreadable=%llu mdi_ineligible=%llu mdi_ineligible_dropped=%llu draws=%llu dispatches=%llu skipped=%llu "
-             "ubo_sparse=%llu cpu_sparse_reads=%llu tbuf_sparse=%llu copy_sparse=%llu "
+             "ubo_sparse=%llu cpu_sparse_reads=%llu cpu_sparse_mapped=%llu cpu_sparse_unmapped=%llu cpu_sparse_mapped_bytes=%llu cpu_sparse_unmapped_bytes=%llu tbuf_sparse=%llu copy_sparse=%llu "
              "pool_tex_base=%d pool_samp_base=%d pool_draws=%llu pool_nonzero_base=%llu c2_tex_based=%llu c2_samp_based=%llu c2_tex_overflow=%llu c2_samp_overflow=%llu %s",
              SC(g_sc_skip_ord), SC(g_sc_skip_ind), SC(g_sc_skip_mdi), atomic_load_explicit(&g_sc_skip_mdi_max, memory_order_relaxed),
              SC(g_sc_mesh), SC(g_sc_storage_unbound), SC(g_sc_storage_noslot),
              SC(g_sc_storage_null), SC(g_sc_storage_addr), SC(g_sc_storage_sparse_null), SC(g_sc_storage_other),
              SC(g_sc_mdi_gpu), SC(g_sc_mdi_cpu), SC(g_sc_mdi_fb_unres), SC(g_sc_mdi_fb_split), SC(g_sc_mdi_fb_count), SC(g_sc_mdi_fb_align),
              SC(g_sc_mdi_resolved), SC(g_sc_mdi_dropped), SC(g_sc_mdi_cpu_zero), SC(g_sc_mdi_cpu_unread), SC(g_sc_mdi_inelig), SC(g_sc_mdi_inelig_dropped), (unsigned long long)g_draws, (unsigned long long)g_dispatches, (unsigned long long)g_skipped,
-             SC(vka_sc_ubo_sparse), SC(vka_sc_cpu_sparse), SC(vka_sc_tbuf_sparse), SC(vka_sc_copy_sparse),
+             SC(vka_sc_ubo_sparse), SC(vka_sc_cpu_sparse), SC(vka_sc_cpu_sparse_mapped), SC(vka_sc_cpu_sparse_unmapped),
+             SC(vka_sc_cpu_sparse_mapped_bytes), SC(vka_sc_cpu_sparse_unmapped_bytes), SC(vka_sc_tbuf_sparse), SC(vka_sc_copy_sparse),
              atomic_load_explicit(&g_sc_tex_base, memory_order_relaxed), atomic_load_explicit(&g_sc_samp_base, memory_order_relaxed),
              SC(g_sc_pool_draws), SC(g_sc_pool_nonzero_base),
              (unsigned long long)pb.tex_based, (unsigned long long)pb.samp_based, (unsigned long long)pb.tex_overflow, (unsigned long long)pb.samp_overflow, sink);

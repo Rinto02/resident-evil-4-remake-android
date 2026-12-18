@@ -932,16 +932,25 @@ void vka_mem_sink_stats(char *out, size_t n) {
 // [re4-gmem-v1] With DM_VK_GMEM_VPOOL (default 1) the sparse virtual pools' contiguous mapped runs (hle_nvn.c
 // nvn_sparse_runs) are merged in as chunks of their virtual range, delta from the physical pages behind them: on Android
 // those pages are never aliased into the virtual range, so a raw pointer into the pool (RE Engine's GPU heap) found no
-// entry and read the sink's zeros. Only runs whose physical pages are already placed are added, clipped to the placed
-// segment that holds them: placing the rest here would commit the texture heap the lazy placement exists to avoid, so an
-// unplaced run stays sink and is counted in the proof line instead. DM_VK_GMEM_VPOOL=0: the placed segments alone, as before
+// entry and read the sink's zeros. DM_VK_GMEM_VPOOL=0: the placed segments alone, as before
 uint64_t nvn_sparse_gen(void);
 int nvn_sparse_runs(uint64_t *lo, uint64_t *hi, uint64_t *phys, int32_t *cls, int max, int *total);
 // What the raw global table (vka_mem_chunks) is built from, as one generation: the placed segments, the sparse mappings
-// and the DM_VK_GMEM_VPOOL switch. The table's memo (vka_draw.c gmem_map) and the write logs' snapshots (vka_tex.c
-// gml_snap_now) key on it, so a mapping change alone rebuilds both
+// and the placement switches. The table's memo (vka_draw.c gmem_map) and the write logs' snapshots (vka_tex.c
+// gml_snap_now) key on it, so a mapping or switch change alone rebuilds both
 uint64_t vka_gmem_gen(void) {
-    return vka_mem_gen() * 0x9E3779B97F4A7C15ull ^ nvn_sparse_gen() * 0xC2B2AE3D27D4EB4Full ^ (uint64_t)(VKA_ENV("DM_VK_GMEM_VPOOL", 1) != 0);
+    return vka_mem_gen() * 0x9E3779B97F4A7C15ull ^ nvn_sparse_gen() * 0xC2B2AE3D27D4EB4Full ^
+           (uint64_t)(VKA_ENV("DM_VK_GMEM_VPOOL", 1) != 0) * 0x165667B19E3779F9ull ^
+           (uint64_t)(uint32_t)VKA_ENV("DM_VK_GMEM_PLACE_ALL_MB", 1280) * 0x27D4EB2F165667C5ull ^
+           (uint64_t)(uint32_t)VKA_ENV("DM_VK_GMEM_PLACE_MB", 384);
+}
+// The placed segments with a device address, by address, at most max: the count; *more when segments were left out
+static int seg_snapshot(uint64_t *alo, uint64_t *ahi, uint64_t *abda, int max, int *more) {
+    pthread_rwlock_rdlock(&g_rw);
+    int na = 0; for (int i = 0; i < g_nsg && na < max; i++) if (g_sg[i].bda) { alo[na] = g_sg[i].lo; ahi[na] = g_sg[i].hi; abda[na] = g_sg[i].bda; na++; }
+    if (more) *more = na == max && na < g_nsg;
+    pthread_rwlock_unlock(&g_rw);
+    return na;
 }
 int vka_mem_chunks(uint64_t *lo, uint64_t *hi, uint64_t *bda, int max) {
     static uint64_t alo[DMSH_GMEM_MAP_ENTRIES], ahi[DMSH_GMEM_MAP_ENTRIES], abda[DMSH_GMEM_MAP_ENTRIES];
@@ -953,60 +962,89 @@ int vka_mem_chunks(uint64_t *lo, uint64_t *hi, uint64_t *bda, int max) {
     // other order could deadlock. A mapping that changes under the snapshot is caught by the sparse generation in
     // gmem_map's memo key and the table is rebuilt at the next draw
     int total = 0, nb = vpool ? nvn_sparse_runs(blo, bhi, bphys, bcls, max, &total) : 0;
-    // [re4-gmem-v2] Place the physical backing of unplaced BUFFER-class runs (storage class 0x100: buffer/pitch-linear
-    // pages, the only pages a raw shader load can meaningfully read), lowest virtual address first (the runs arrive
-    // sorted; the buffer region sorts before the high texture region), under a cumulative cap. Compressible texture
-    // pages (0x120/0x140) stay unplaced: committing that heap is what lazy placement exists to avoid, and a raw load
-    // into block-linear texels reads no material record. Before this, every unplaced run read the sink's zeros, so a
-    // bindless material record in a physical pool no descriptor ever named shaded black with correct geometry.
-    // DM_VK_GMEM_PLACE_MB (default 384; 0 = off, the A/B). Placement bumps the memory generation, so the next table
-    // rebuild includes the new entries; this call snapshots after placing, so its own table does too.
-    static _Atomic uint64_t g_gmem_placed_bytes; static _Atomic int g_gmem_placed_runs;
-    int placed_runs_now = 0; uint64_t placed_bytes_now = 0;
-    if (vpool) {
-        int64_t cap_mb = VKA_ENV("DM_VK_GMEM_PLACE_MB", 384);
-        uint64_t cap = cap_mb > 0 ? (uint64_t)cap_mb << 20 : 0;
-        for (int i = 0; i < nb && cap; i++) {
-            if (bcls[i] != 0x100) continue;
-            uint64_t len = bhi[i] - blo[i]; VkBuffer tb; VkDeviceSize to;
-            if (vka_addr_run(bphys[i], len, &tb, &to) >= len) continue;
-            uint64_t done = atomic_load_explicit(&g_gmem_placed_bytes, memory_order_relaxed);
-            if (done + len > cap) continue;
-            mtl_pool_need((const void *)(uintptr_t)bphys[i], len, "raw global memory buffer-class pages");
-            if (vka_addr_run(bphys[i], len, &tb, &to) >= len) {
-                atomic_fetch_add_explicit(&g_gmem_placed_bytes, len, memory_order_relaxed);
-                atomic_fetch_add_explicit(&g_gmem_placed_runs, 1, memory_order_relaxed);
-                placed_runs_now++; placed_bytes_now += len;
-            }
-        }
-    }
-    pthread_rwlock_rdlock(&g_rw);
-    int na = 0; for (int i = 0; i < g_nsg && na < max; i++) if (g_sg[i].bda) { alo[na] = g_sg[i].lo; ahi[na] = g_sg[i].hi; abda[na] = g_sg[i].bda; na++; }
-    int placed_more = na == max && na < g_nsg;
+    int placed_more = 0, na = seg_snapshot(alo, ahi, abda, max, &placed_more);
     if (!vpool) {
         memcpy(lo, alo, (size_t)na * 8); memcpy(hi, ahi, (size_t)na * 8); memcpy(bda, abda, (size_t)na * 8);
-        pthread_rwlock_unlock(&g_rw);
         if (placed_more) VRED_ONCE("more than %d placed segments: raw global memory sees the first %d", max, max);
         return na;
     }
-    int nv = 0, unplaced = 0; uint64_t unplaced_bytes = 0, buf_sink = 0, tex_sink = 0;   // [re4-gmem-v2] sink bytes by class
-    for (int i = 0; i < nb; i++) {   // resolve each run's physical start against the placed segments (caller holds g_rw)
-        int s = sg_find((uintptr_t)bphys[i]);
-        if (s < 0 || !g_sg[s].bda || bphys[i] >= g_sg[s].hi) { unplaced++; unplaced_bytes += bhi[i] - blo[i]; if (bcls[i] == 0x100) buf_sink += bhi[i] - blo[i]; else tex_sink += bhi[i] - blo[i]; continue; }
-        uint64_t len = bhi[i] - blo[i], room = g_sg[s].hi - bphys[i];
-        if (len > room) { unplaced_bytes += len - room; len = room; }   // the tail past the segment stays sink, counted
-        vlo[nv] = blo[i]; vhi[nv] = blo[i] + len; vbda[nv] = g_sg[s].bda + (bphys[i] - g_sg[s].lo); nv++;
+    // [re4-gmem-v3] Place the physical backing of mapped runs raw loads would otherwise read as sink zeros, lowest
+    // virtual address first (the runs arrive sorted; the buffer region sorts before the high texture region), under a
+    // cumulative cap on the run bytes this path newly covers. DM_VK_GMEM_PLACE_ALL_MB (default 1280) places every
+    // storage class, compressible texture pages (0x120/0x140) included: [re4-gmem-v2] placed buffer-class (0x100) runs
+    // only (DM_VK_GMEM_PLACE_MB, default 384) and the rest still read the sink, so a material record or a texel block a
+    // raw load reaches through a compressible mapping shaded black with correct geometry. PLACE_ALL_MB=0 is that old
+    // rule (the A/B). A run is charged only the bytes no placed segment covers yet (vka_gmem_coverage), so a placed
+    // run's unplaced tail is placed for the tail's bytes, not refused for the whole run; placed bytes are counted by
+    // class (0 buffer, 1 texture/other). Placement bumps the memory generation, so the next table rebuild includes the
+    // new entries; this call re-snapshots after placing, so its own table does too. The cap counts run bytes covered,
+    // not the pool granules mtl_pool_place commits to cover them
+    static _Atomic uint64_t g_gmem_placed_bytes[2]; static _Atomic int g_gmem_placed_runs[2];
+    int placed_runs_now[2] = {0, 0}; uint64_t placed_bytes_now[2] = {0, 0};
+    int place_all = 0;
+    uint64_t cap = vka_gmem_place_cap(VKA_ENV("DM_VK_GMEM_PLACE_ALL_MB", 1280), VKA_ENV("DM_VK_GMEM_PLACE_MB", 384), &place_all);
+    for (int i = 0; i < nb && cap; i++) {
+        if (!vka_gmem_place_eligible(bcls[i], place_all)) continue;
+        uint64_t len = bhi[i] - blo[i];
+        uint64_t covered = vka_gmem_coverage(bphys[i], len, bcls[i], alo, ahi, abda, na);
+        if (covered >= len) continue;
+        uint64_t need = len - covered;
+        uint64_t done = atomic_load_explicit(&g_gmem_placed_bytes[0], memory_order_relaxed) +
+                        atomic_load_explicit(&g_gmem_placed_bytes[1], memory_order_relaxed);
+        if (done + need > cap) continue;   // a later, smaller run may still fit under the cap
+        // mtl_pool_place, not mtl_pool_need: the table splits the run at segment boundaries, so no range here is
+        // ever needed in one piece and its parts must not queue joins (a queue-idle wait each)
+        mtl_pool_place((const void *)(uintptr_t)bphys[i], len,
+                       bcls[i] == 0x100 ? "raw global memory buffer-class pages" : "raw global memory texture-class pages");
+        na = seg_snapshot(alo, ahi, abda, max, &placed_more);
+        uint64_t now_covered = vka_gmem_coverage(bphys[i], len, bcls[i], alo, ahi, abda, na);
+        uint64_t newly = now_covered > covered ? now_covered - covered : 0;
+        if (newly > need) newly = need;
+        if (newly) {
+            int k = bcls[i] == 0x100 ? 0 : 1;
+            atomic_fetch_add_explicit(&g_gmem_placed_bytes[k], newly, memory_order_relaxed);
+            atomic_fetch_add_explicit(&g_gmem_placed_runs[k], 1, memory_order_relaxed);
+            placed_runs_now[k]++; placed_bytes_now[k] += newly;
+        }
     }
-    pthread_rwlock_unlock(&g_rw);
+    na = seg_snapshot(alo, ahi, abda, max, &placed_more);
+    // [re4-gmem-v3] Each run split at the placed segments' boundaries (vka_gmem_split_next): every placed piece is a
+    // table chunk with its own segment's delta, every unplaced piece is sink bytes of exactly one kind (buffer,
+    // texture/other, or the tail past a placed piece), so buffer + texture + tail is the whole sink and the target is
+    // 0. Pieces past the table's room (the segments' entries are reserved) count as tail/table sink, never dropped
+    // silently. Overlap-dropped chunks (the merge) read a placed segment, not the sink, and are counted apart
+    int nv = 0, sink_runs = 0, table_full = 0;
+    uint64_t sink[3] = {0, 0, 0}, sink_total = 0;
+    int room = max - na; if (room < 0) room = 0;
+    for (int i = 0; i < nb; i++) {
+        vka_gmem_splitter sp; vka_gmem_piece pc; uint64_t run_sink = 0;
+        vka_gmem_split_init(&sp, bphys[i], bhi[i] - blo[i], bcls[i], alo, ahi, abda, na);
+        while (vka_gmem_split_next(&sp, &pc)) {
+            if (pc.placed && nv < room) { vlo[nv] = blo[i] + pc.off; vhi[nv] = vlo[nv] + pc.len; vbda[nv] = pc.bda; nv++; continue; }
+            int k = pc.placed ? 2 : pc.sink_class;   // a placed piece with no table room left: tail/table sink
+            if (pc.placed) table_full++;
+            sink[k] += pc.len; sink_total += pc.len; run_sink += pc.len;
+        }
+        if (run_sink) sink_runs++;
+    }
     int dropped = 0, overflow = 0;
     int n = vka_gmem_merge(alo, ahi, abda, na, vlo, vhi, vbda, nv, lo, hi, bda, max, &dropped, &overflow);
-    {   // the bounded proof: one line when the counts change (a mapping or a placement changed the table), at most 32
-        static int last[8], nlog;
-        int cur[8] = {na, total, nv, unplaced, dropped, overflow + (total - nb), atomic_load_explicit(&g_gmem_placed_runs, memory_order_relaxed), (int)(buf_sink >> 20)};
-        if (memcmp(cur, last, sizeof cur) && nlog < 32) { memcpy(last, cur, sizeof cur); nlog++;
-            VLOG("[re4-gmem-v2] raw global table: %d entries (%d placed segments, %d virtual-pool runs of %d mapped, %d unplaced %.1f MiB left to the sink (buffer-class %.1f MiB, compressible %.1f MiB), buffer-class placed by this path %d runs %.1f MiB in all (%d runs %.1f MiB now), %d overlap-dropped, %d past the table; DM_VK_GMEM_VPOOL, DM_VK_GMEM_PLACE_MB)",
-                 n, na, nv - dropped > 0 ? nv - dropped : 0, total, unplaced, unplaced_bytes / 1048576.0, buf_sink / 1048576.0, tex_sink / 1048576.0,
-                 cur[6], atomic_load_explicit(&g_gmem_placed_bytes, memory_order_relaxed) / 1048576.0, placed_runs_now, placed_bytes_now / 1048576.0, dropped, cur[5]); }
+    {   // the bounded proof: one line when the counts change (a mapping or a placement changed the table), at most 96
+        static uint64_t last[12]; static int nlog;
+        uint64_t cur[12] = {(uint64_t)na, (uint64_t)total, (uint64_t)nv, (uint64_t)sink_runs, (uint64_t)dropped,
+                            (uint64_t)(overflow + (total - nb) + table_full),
+                            (uint64_t)atomic_load_explicit(&g_gmem_placed_runs[0], memory_order_relaxed),
+                            (uint64_t)atomic_load_explicit(&g_gmem_placed_runs[1], memory_order_relaxed),
+                            sink[0] >> 10, sink[1] >> 10, sink[2] >> 10, cap >> 20 | (uint64_t)place_all << 32};
+        if (memcmp(cur, last, sizeof cur) && nlog < 96) { memcpy(last, cur, sizeof cur); nlog++;
+            VLOG("[re4-gmem-v3] raw global table: %d entries (%d placed segments, %d virtual-pool pieces of %d mapped runs, %d runs with sink %.3f MiB (buffer %llu + texture/other %llu + tail/table %llu = %llu sink bytes, target 0), placed by this path buffer %d runs %.1f MiB + texture/other %d runs %.1f MiB in all (%d+%d runs %.1f+%.1f MiB now, cap %.0f MiB %s), %d overlap-dropped, %d past the table; DM_VK_GMEM_VPOOL, DM_VK_GMEM_PLACE_ALL_MB, DM_VK_GMEM_PLACE_MB)",
+                 n, na, nv - dropped > 0 ? nv - dropped : 0, total, sink_runs, sink_total / 1048576.0,
+                 (unsigned long long)sink[0], (unsigned long long)sink[1], (unsigned long long)sink[2],
+                 (unsigned long long)sink_total,
+                 (int)cur[6], atomic_load_explicit(&g_gmem_placed_bytes[0], memory_order_relaxed) / 1048576.0,
+                 (int)cur[7], atomic_load_explicit(&g_gmem_placed_bytes[1], memory_order_relaxed) / 1048576.0,
+                 placed_runs_now[0], placed_runs_now[1], placed_bytes_now[0] / 1048576.0, placed_bytes_now[1] / 1048576.0,
+                 cap / 1048576.0, place_all ? "all classes" : "buffer-class only (old rule)", dropped, (int)cur[5]); }
     }
     if (placed_more) VRED_ONCE("more than %d placed segments: raw global memory sees the first %d", max, max);
     return n;

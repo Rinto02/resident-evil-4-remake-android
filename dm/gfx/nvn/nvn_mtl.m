@@ -4447,6 +4447,7 @@ void mtl_reg_image(int tid, const tex_t *t, const view_t *v) {
     tex_t image = *t; image.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;
     mtl_reg_tex(tid, &image, v);
 }
+void mtl_samp_pool_zero(int base) { (void)base; }   // [re4-samp-zero-v1] Android's descriptor table only; Metal has no pool table to write
 void mtl_reg_samp(int sid, const samp_par *sp) {
     int id_ = sid; if (id_ < 0) return;
     os_unfair_lock_lock(&g_rmu);

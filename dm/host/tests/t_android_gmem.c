@@ -128,6 +128,54 @@ int main(void) {
         n = vka_gmem_merge(alo, ahi, abda, 0, blo, bhi, bbda, 0, lo2, hi2, bda2, 8, &drop, &over);
         CHECK(n == 0 && drop == 0 && over == 0, "merge of nothing");
     }
+    // [re4-gmem-v3] place-all selection: PLACE_ALL_MB > 0 places every class under its cap; 0 is the old buffer-only
+    // rule under PLACE_MB; negatives read as 0
+    {
+        int all = -1;
+        CHECK(vka_gmem_place_cap(1280, 384, &all) == (1280ull << 20) && all == 1, "place-all cap");
+        CHECK(vka_gmem_place_eligible(0x100, all) && vka_gmem_place_eligible(0x120, all) && vka_gmem_place_eligible(0x140, all) && vka_gmem_place_eligible(0, all),
+              "place-all takes buffer, compressible and other classes");
+        CHECK(vka_gmem_place_cap(0, 384, &all) == (384ull << 20) && all == 0, "place-all 0 is the old rule");
+        CHECK(vka_gmem_place_eligible(0x100, all) && !vka_gmem_place_eligible(0x120, all) && !vka_gmem_place_eligible(0x140, all),
+              "old rule places buffer-class only");
+        CHECK(vka_gmem_place_cap(0, 0, &all) == 0 && vka_gmem_place_cap(-5, -1, &all) == 0 && all == 0, "both off / negative: no placement");
+        CHECK(vka_gmem_place_cap(64, 0, &all) == (64ull << 20) && all == 1, "place-all stands without the old cap");
+    }
+    // [re4-gmem-v3] a run split at segment boundaries: gap, placed, gap (tail), placed, tail past the last segment.
+    // Every piece is classified exactly once, so buffer + texture + tail is the whole sink; coverage is the placed part
+    {
+        uint64_t slo[] = {0x2000, 0x6000}, shi[] = {0x4000, 0x7000}, sbda[] = {0x12000, 0x16000};
+        // run phys 0x1000 len 0x8000 class 0x120: [0x1000,0x2000) tex sink, [0x2000,0x4000) placed,
+        // [0x4000,0x6000) tail sink, [0x6000,0x7000) placed, [0x7000,0x9000) tail sink
+        vka_gmem_splitter sp; vka_gmem_piece pc; uint64_t sink[3] = {0, 0, 0}, placed = 0; int pieces = 0;
+        vka_gmem_split_init(&sp, 0x1000, 0x8000, 0x120, slo, shi, sbda, 2);
+        while (vka_gmem_split_next(&sp, &pc)) {
+            pieces++;
+            CHECK(pc.len > 0, "piece %d has length", pieces);
+            if (pc.placed) {
+                placed += pc.len;
+                CHECK(pc.bda == (pc.off == 0x1000 ? 0x12000 : 0x16000), "placed piece at off %#llx has its segment's device address %#llx",
+                      (unsigned long long)pc.off, (unsigned long long)pc.bda);
+            } else sink[pc.sink_class] += pc.len;
+        }
+        CHECK(pieces == 5, "split into 5 pieces (%d)", pieces);
+        CHECK(placed == 0x3000, "placed pieces cover %#llx", (unsigned long long)placed);
+        CHECK(sink[0] == 0 && sink[1] == 0x1000 && sink[2] == 0x4000, "sink split buffer %#llx texture %#llx tail %#llx",
+              (unsigned long long)sink[0], (unsigned long long)sink[1], (unsigned long long)sink[2]);
+        CHECK(sink[0] + sink[1] + sink[2] == 0x8000 - placed, "buffer + texture + tail is the whole sink");
+        CHECK(vka_gmem_coverage(0x1000, 0x8000, 0x120, slo, shi, sbda, 2) == placed, "coverage is the placed part");
+        // a buffer-class run wholly in a gap is buffer sink, never tail; a run starting placed leaves only tail
+        vka_gmem_split_init(&sp, 0x4000, 0x2000, 0x100, slo, shi, sbda, 2);
+        CHECK(vka_gmem_split_next(&sp, &pc) && !pc.placed && pc.sink_class == 0 && pc.len == 0x2000, "unplaced buffer run is buffer sink");
+        vka_gmem_split_init(&sp, 0x3000, 0x2000, 0x100, slo, shi, sbda, 2);
+        CHECK(vka_gmem_split_next(&sp, &pc) && pc.placed && pc.len == 0x1000 && pc.bda == 0x13000, "placed head piece");
+        CHECK(vka_gmem_split_next(&sp, &pc) && !pc.placed && pc.sink_class == 2 && pc.len == 0x1000, "the tail past the segment is tail sink");
+        CHECK(!vka_gmem_split_next(&sp, &pc), "no piece past the run");
+        // no segments at all, and a run inside one segment
+        CHECK(vka_gmem_coverage(0x1000, 0x8000, 0x100, slo, shi, sbda, 0) == 0, "no segments: no coverage");
+        vka_gmem_split_init(&sp, 0x2100, 0x100, 0x140, slo, shi, sbda, 2);
+        CHECK(vka_gmem_split_next(&sp, &pc) && pc.placed && pc.len == 0x100 && pc.bda == 0x12100, "run inside one segment");
+    }
     if (fails) { printf("t_android_gmem: %d failures\n", fails); return 1; }
     printf("t_android_gmem: ok (%d addresses by hint, %d by search, %d pools)\n", hinted, searched, POOLS);
     return 0;

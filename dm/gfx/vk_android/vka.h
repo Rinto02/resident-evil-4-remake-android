@@ -285,6 +285,8 @@ uint64_t vka_addr_run_need(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceS
 uint64_t vka_gpu_addr_run(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off);
 int vka_gpu_addr(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off);
 extern _Atomic uint64_t vka_sc_ubo_sparse, vka_sc_cpu_sparse, vka_sc_tbuf_sparse, vka_sc_copy_sparse;   // [re4-sparse-v1] sparse-pool resolutions the non-sparse paths used to miss (vka_draw.c scene line)
+extern _Atomic uint64_t vka_sc_cpu_sparse_mapped, vka_sc_cpu_sparse_unmapped;   // [re4-sparse-v2] cpu_sparse reads split: every byte mapped / some byte unmapped (zero-filled); the two sum to vka_sc_cpu_sparse
+extern _Atomic uint64_t vka_sc_cpu_sparse_mapped_bytes, vka_sc_cpu_sparse_unmapped_bytes;   // [re4-sparse-v2] the same split in bytes (a partial read counts in both)
 extern _Atomic uint32_t vka_seg_gen;   // vka_mem.c: bumped when a segment's buffer is destroyed (views over segment buffers are made again)
 void vka_mem_join_due(void);   // the replay thread at a submission's start: joins the parts of pools placed by parts that a range given to the GPU lies across (vka_mem.c)
 int vka_pool_bda(uint64_t addr, VkDeviceAddress *bda);   // the device address of a pool byte (the table the binding side reads)

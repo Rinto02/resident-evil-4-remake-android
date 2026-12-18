@@ -664,6 +664,10 @@ static NVNboolean dpool_init(dpool_t *pool, const NVNmemoryPool *storage, ptrdif
         LOG("[RED] %s pool of %d entries refused", tex ? "texture" : "sampler", n);
         return 0;
     }
+    // [re4-samp-zero-v1] Slot 0 of a sampler pool is filled by the NVN driver itself, so the game may never register
+    // it; a pool-reader shader indexing the sampler table at ID 0 then read a never-written (partially bound)
+    // descriptor. Queue the driver fill for the pool's slot; a registration of slot 0 replaces it (mtl_reg_samp)
+    if (!tex) mtl_samp_pool_zero(base);
     return 1;
 }
 
@@ -686,6 +690,7 @@ void nvn_dpool_base_set(const void *pool, int tex_base, int samp_base) {
     if (g_tpt.n < NVN_NDPOOL) g_tpt.e[g_tpt.n++] = (nvn_dpool_ent){.pool = pool, .base = tex_base};
     if (g_spt.n < NVN_NDPOOL) g_spt.e[g_spt.n++] = (nvn_dpool_ent){.pool = pool, .base = samp_base};
     pthread_mutex_unlock(&g_dpool_mu);
+    mtl_samp_pool_zero(samp_base);   // [re4-samp-zero-v1] a captured pool's slot 0 holds the driver fill, registered or not
 }
 // The pools each command buffer last bound are kept in its own host state (cmd_t tex_base / samp_base). They used to be a 64-entry list of command buffers that was never cleared:
 // Dark Souls Remastered binds one of 12 sampler pools in more than 64 command buffers, and every later one read its samplers through the first pool's numbering

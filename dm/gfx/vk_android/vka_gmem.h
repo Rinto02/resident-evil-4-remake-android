@@ -48,6 +48,64 @@ static inline uint32_t vka_gmem_span(uint64_t lo, uint64_t hi) {
 // The sink's address in a buffer at device address raw of at least 2 * VKA_GMEM_SINK_ALIGN bytes
 static inline uint64_t vka_gmem_sink_at(uint64_t raw) { return (raw + VKA_GMEM_SINK_ALIGN - 1) & ~(uint64_t)(VKA_GMEM_SINK_ALIGN - 1); }
 
+// [re4-gmem-v3] Which mapped virtual-pool runs raw global memory places (vka_mem.c vka_mem_chunks): with
+// DM_VK_GMEM_PLACE_ALL_MB > 0 every storage class is eligible under that cumulative cap (buffer-class and compressible
+// texture pages alike, so a raw load into either reads its backing instead of the sink); = 0 is the old rule, buffer-class
+// (0x100) runs only under DM_VK_GMEM_PLACE_MB. *all says which rule chose the cap. Negative values read as 0
+static inline uint64_t vka_gmem_place_cap(int64_t place_all_mb, int64_t place_mb, int *all) {
+    if (place_all_mb > 0) { if (all) *all = 1; return (uint64_t)place_all_mb << 20; }
+    if (all) *all = 0;
+    return place_mb > 0 ? (uint64_t)place_mb << 20 : 0;
+}
+static inline int vka_gmem_place_eligible(int32_t cls, int all) { return all || cls == 0x100; }
+// A run's sink bytes by kind, so the proof's buffer + texture + tail is the whole sink: an unplaced piece after a placed
+// piece of the same run is its tail (the part past a segment boundary the old clip left unclassified); any other unplaced
+// piece is its storage class's (0 buffer-class, 1 compressible/other, 2 tail)
+static inline int vka_gmem_sink_class(int32_t cls, uint64_t off, int seen_placed) {
+    return off && seen_placed ? 2 : cls == 0x100 ? 0 : 1;
+}
+// One mapped run [phys, phys + len) split at the placed segments' boundaries (the segments sorted and disjoint, each with
+// a device address): consecutive pieces, each wholly inside one segment (placed, with its device address) or wholly in a
+// gap (unplaced, with its sink class). The old table took only the piece at the run's start and clipped it at that
+// segment's end, so a tail in a later segment still read the sink and a run starting in a gap lost its placed part too
+typedef struct { uint64_t off, len, bda; int placed, sink_class; } vka_gmem_piece;
+typedef struct {
+    uint64_t phys, len, off; int32_t cls;
+    const uint64_t *slo, *shi, *sbda; int ns, seg, seen_placed;
+} vka_gmem_splitter;
+static inline void vka_gmem_split_init(vka_gmem_splitter *s, uint64_t phys, uint64_t len, int32_t cls,
+                                       const uint64_t *slo, const uint64_t *shi, const uint64_t *sbda, int ns) {
+    int lo = 0, hi = ns;   // the first segment ending after phys (the ends ascend with the starts: disjoint and sorted)
+    while (lo < hi) { int m = (lo + hi) / 2; if (shi[m] <= phys) lo = m + 1; else hi = m; }
+    *s = (vka_gmem_splitter){phys, len, 0, cls, slo, shi, sbda, ns, lo, 0};
+}
+static inline int vka_gmem_split_next(vka_gmem_splitter *s, vka_gmem_piece *p) {
+    if (s->off >= s->len) return 0;
+    uint64_t at = s->phys + s->off, left = s->len - s->off;
+    while (s->seg < s->ns && s->shi[s->seg] <= at) s->seg++;
+    p->off = s->off; p->bda = 0;
+    if (s->seg < s->ns && s->slo[s->seg] <= at) {
+        uint64_t room = s->shi[s->seg] - at;
+        p->len = room < left ? room : left; p->placed = 1; p->sink_class = -1;
+        p->bda = s->sbda[s->seg] + (at - s->slo[s->seg]);
+        s->seen_placed = 1;
+    } else {
+        uint64_t room = s->seg < s->ns && s->slo[s->seg] < at + left ? s->slo[s->seg] - at : left;
+        p->len = room; p->placed = 0; p->sink_class = vka_gmem_sink_class(s->cls, s->off, s->seen_placed);
+    }
+    s->off += p->len;
+    return 1;
+}
+// Bytes of [phys, phys + len) the placed segments already cover: what placing the run still has to add (the cap is
+// charged that, not the whole run, so a mostly placed run's small tail is not refused for its placed part)
+static inline uint64_t vka_gmem_coverage(uint64_t phys, uint64_t len, int32_t cls,
+                                         const uint64_t *slo, const uint64_t *shi, const uint64_t *sbda, int ns) {
+    vka_gmem_splitter s; vka_gmem_piece p; uint64_t covered = 0;
+    vka_gmem_split_init(&s, phys, len, cls, slo, shi, sbda, ns);
+    while (vka_gmem_split_next(&s, &p)) if (p.placed) covered += p.len;
+    return covered;
+}
+
 // Two sorted, disjoint chunk lists merged into one sorted table (vka_mem.c vka_mem_chunks: the placed segments and the
 // sparse virtual pools' mapped runs, whose delta is their physical pages' device address less the virtual start). The
 // first list wins an overlap: a second-list chunk that overlaps one already taken is dropped whole, never clipped into
