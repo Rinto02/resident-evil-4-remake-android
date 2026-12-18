@@ -264,11 +264,10 @@ static int init_once(void) {
     VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT fa64 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT};
     VkPhysicalDeviceCustomBorderColorFeaturesEXT fcb = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
     VkPhysicalDeviceBlendOperationAdvancedFeaturesEXT fadv = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BLEND_OPERATION_ADVANCED_FEATURES_EXT};
-    VkPhysicalDeviceSamplerMirrorClampToEdgeFeatures fmir = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_MIRROR_CLAMP_TO_EDGE_FEATURES};
     void *chain = placed ? &fmp : NULL;
 #define LINK(on, st) if (on) { (st).pNext = chain; chain = &(st); }
     struct { VkStructureType sType; void *pNext; VkBool32 queuePerfHint; } fph = {(VkStructureType)1000302001};   // VkPhysicalDeviceQueuePerfHintFeaturesQCOM (not in the NDK's headers yet)
-    LINK(x_vin, fvin) LINK(x_rob, frob) LINK(x_i8, fi8) LINK(x_div, fdiv) LINK(x_ph, fph) LINK(x_gpl, fgpl) LINK(x_mesh, fmesh) LINK(x_fault, ffault) LINK(x_vrs, fvrs) LINK(x_pexec, fpexec) LINK(x_xfb, fxfb) LINK(x_bary, fbary) LINK(x_a64, fa64) LINK(x_cb, fcb) LINK(x_adv, fadv) LINK(1, fmir)
+    LINK(x_vin, fvin) LINK(x_rob, frob) LINK(x_i8, fi8) LINK(x_div, fdiv) LINK(x_ph, fph) LINK(x_gpl, fgpl) LINK(x_mesh, fmesh) LINK(x_fault, ffault) LINK(x_vrs, fvrs) LINK(x_pexec, fpexec) LINK(x_xfb, fxfb) LINK(x_bary, fbary) LINK(x_a64, fa64) LINK(x_cb, fcb) LINK(x_adv, fadv)
 #undef LINK
     VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .pNext = chain};
     VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &f13};
@@ -298,7 +297,7 @@ static int init_once(void) {
     V.int64 = f2.features.shaderInt64;   // (enabled with the rest of f2)
     V.barycentric = x_bary && fbary.fragmentShaderBarycentric;
     V.custom_border = x_cb && fcb.customBorderColors && fcb.customBorderColorWithoutFormat;   // samplers are made without a format
-    V.adv_blend = x_adv; V.conservative = x_cons; V.mirror_clamp_edge = fmir.samplerMirrorClampToEdge;
+    V.adv_blend = x_adv; V.conservative = x_cons; V.mirror_clamp_edge = f12.samplerMirrorClampToEdge;   // Vulkan 1.2 core feature, enabled with f12
     VLOG("[re4-batch2-v1] custom_border=%d adv_blend=%d (coherent %d) conservative=%d mirror_clamp_edge=%d", V.custom_border, V.adv_blend, (int)fadv.advancedBlendCoherentOperations, V.conservative, V.mirror_clamp_edge);
     VLOG("fragment shader barycentric (VK_KHR_fragment_shader_barycentric): extension %d, fragmentShaderBarycentric %d; PerVertexKHR / barycentric pixel shaders %s (components: pixel in %u, geometry in %u, out %u, total %u)",
          x_bary, (int)fbary.fragmentShaderBarycentric,
