@@ -221,19 +221,6 @@ namespace Ryujinx.Graphics.Shader.Instructions
             return context.ConditionalSelect(inside, soa, context.ShiftRightU32(address, Const(2)));
         }
 
-        // w / n for every w below words: reciprocal when exact for all of them, else division (InstEmitAmpereMem.cs AosVertex)
-        private static Operand AosVertex(EmitterContext context, Operand w, int n, uint words)
-        {
-            uint m = ((1u << 18) + (uint)n - 1) / (uint)n;
-            bool exact = (ulong)words * m < (1ul << 32);
 
-            for (uint k = 0; exact && k < words; k++)
-            {
-                exact = (k * m) >> 18 == k / (uint)n;
-            }
-
-            return exact ? context.ShiftRightU32(context.IMultiply(w, Const((int)m)), Const(18))
-                : context.Add(IntermediateRepresentation.Instruction.Divide, Local(), w, Const(n));
-        }
     }
 }
