@@ -2818,3 +2818,68 @@ fail:
     return NULL;
 #undef FAIL
 }
+
+// [re4-iface-v1] The interface census (vka_spvpatch.h). One pass collecting types, constants, variables, names and
+// decorations, then the footprints: an array variable at location L covers L .. L + length - 1
+int vka_spv_iface_census(const uint32_t *w, size_t nw, vka_spv_iface *out) {
+    memset(out, 0, sizeof *out);
+    if (nw < 5 || w[0] != 0x07230203u) return -1;
+    uint32_t bound = w[3];
+    if (!bound || bound > (1u << 22)) return -1;
+    // per id: type kind/operands packed in small arrays; ids past the bound in a malformed module are ignored
+    uint32_t *t_op = calloc(bound, 4), *t_a = calloc(bound, 4), *t_b = calloc(bound, 4), *konst = calloc(bound, 4);
+    uint32_t *var_ptr = calloc(bound, 4), *var_sc = calloc(bound, 4), *loc = malloc(bound * 4);
+    uint8_t *is_const = calloc(bound, 1), *flat = calloc(bound, 1), *nopersp = calloc(bound, 1), *is_pad = calloc(bound, 1);
+    if (!t_op || !t_a || !t_b || !konst || !var_ptr || !var_sc || !loc || !is_const || !flat || !nopersp || !is_pad) goto oom;
+    for (uint32_t i = 0; i < bound; i++) loc[i] = ~0u;
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (!len || i + len > nw) goto bad;
+        const uint32_t *x = w + i;
+        if (op >= 19 && op <= 39 && len >= 2 && x[1] < bound) { t_op[x[1]] = op; t_a[x[1]] = len > 2 ? x[2] : 0; t_b[x[1]] = len > 3 ? x[3] : 0; }
+        else if (op == 43 && len >= 4 && x[2] < bound) { konst[x[2]] = x[3]; is_const[x[2]] = 1; }   // OpConstant
+        else if (op == OpVariable && len >= 4 && x[2] < bound) { var_ptr[x[2]] = x[1]; var_sc[x[2]] = x[3]; }
+        else if (op == OpName && len >= 3 && x[1] < bound) {   // "dm_pad<loc>": the name's first two words
+            if (len >= 4 && x[2] == 0x705f6d64u /* "dm_p" */ && (x[3] & 0xffffu) == 0x6461u /* "ad" */) is_pad[x[1]] = 1;
+        }
+        else if (op == OpDecorate && len >= 3 && x[1] < bound) {
+            if (x[2] == DecLocation && len >= 4) loc[x[1]] = x[3];
+            else if (x[2] == 14) flat[x[1]] = 1;        // Flat
+            else if (x[2] == 13) nopersp[x[1]] = 1;     // NoPerspective
+        }
+        i += len;
+    }
+    for (uint32_t id = 0; id < bound; id++) {
+        if (!var_ptr[id] || loc[id] == ~0u || (var_sc[id] != 1 && var_sc[id] != 3)) continue;   // Input / Output, located
+        uint32_t ptr = var_ptr[id];
+        if (ptr >= bound || t_op[ptr] != OpTypePointer) continue;
+        uint32_t t = t_b[ptr];
+        if (t >= bound || t_op[t] != 28) continue;   // not an array variable (OpTypeArray)
+        uint32_t elem = t_a[t], len_id = t_b[t];
+        uint32_t n = len_id < bound && is_const[len_id] ? konst[len_id] : 0;
+        if (flat[id]) out->flat_array++;
+        if (nopersp[id]) out->nopersp_array++;
+        if (n == 32 && elem < bound && t_op[elem] == OpTypeVector && t_b[elem] == 4 && t_a[elem] < bound
+                && t_op[t_a[elem]] == OpTypeFloat && t_a[t_a[elem]] == 32) {
+            if (var_sc[id] == 1) out->vec4_32_in++; else out->vec4_32_out++;
+        }
+        // dm_pad overlap: a pad of this storage class inside this array's footprint, or on its first location
+        if (n > 1 && n <= 1024) for (uint32_t p = 0; p < bound; p++)
+            if (is_pad[p] && var_ptr[p] && var_sc[p] == var_sc[id] && loc[p] != ~0u && loc[p] >= loc[id] && loc[p] < loc[id] + n) out->pad_overlap++;
+    }
+    // a pad sharing a plain variable's location of the same class is an overlap too
+    for (uint32_t p = 0; p < bound; p++) {
+        if (!is_pad[p] || !var_ptr[p] || loc[p] == ~0u) continue;
+        for (uint32_t id = 0; id < bound; id++)
+            if (id != p && !is_pad[id] && var_ptr[id] && var_sc[id] == var_sc[p] && loc[id] == loc[p]) { out->pad_overlap++; break; }
+    }
+    free(t_op); free(t_a); free(t_b); free(konst); free(var_ptr); free(var_sc); free(loc);
+    free(is_const); free(flat); free(nopersp); free(is_pad);
+    return 0;
+bad:
+    memset(out, 0, sizeof *out);
+oom:
+    free(t_op); free(t_a); free(t_b); free(konst); free(var_ptr); free(var_sc); free(loc);
+    free(is_const); free(flat); free(nopersp); free(is_pad);
+    return -1;
+}

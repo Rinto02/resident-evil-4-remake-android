@@ -261,7 +261,12 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             // We can replace any use by a FSWZADD with DDX/DDY, when
             // the following conditions are true:
-            // - The mask should be 0b10100101 for DDY, or 0b10011001 for DDX.
+            // - The mask should be 0b10100101 for DDY, or 0b10011001 for DDX (Maxwell).
+            // - [re4-iface-v1] Ampere's masks are the complements, 0x5a for DDY and 0x66 for DDX: read through
+            //   GenerateSwizzleAdd's per-lane coefficients (mask field 2 = +a -b, 1 = -a +b, a the shuffled
+            //   neighbour and b the lane itself), 0x66 over an x shuffle gives right - left in every lane of
+            //   the quad and 0x5a over a y shuffle gives bottom - top, which is the assignment folded here.
+            //   The shuffle amount already fixes the axis, so a mask of the other axis never folds.
             // - The first source operand must be the shuffle output.
             // - The second source operand must be the shuffle first source operand.
             INode[] uses = operation.Dest.UseOps.ToArray();
@@ -299,8 +304,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                 int mask = fswzaddSrc3.Value;
 
-                if ((isDdx && mask != 0b10011001) ||
-                    (isDdy && mask != 0b10100101))
+                if ((isDdx && mask != 0b10011001 && mask != 0x66) ||
+                    (isDdy && mask != 0b10100101 && mask != 0x5a))
                 {
                     continue;
                 }

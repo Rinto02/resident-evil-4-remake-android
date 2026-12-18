@@ -162,7 +162,9 @@ void mtl_set_frame(uint64_t f) {
           char a[512], b[1024], c[640];   // c: the write log and [re4-pooltex-v1] counters
           void vka_pso_scene_stats(char *, size_t), vka_draw_scene_stats(char *, size_t), vka_tex_scene_stats(char *, size_t);
           vka_pso_scene_stats(a, sizeof a); vka_draw_scene_stats(b, sizeof b); vka_tex_scene_stats(c, sizeof c);
-          VLOG("[re4-scene-v1] frame %llu: %s; %s; %s", (unsigned long long)f, a, b, c); } }
+          VLOG("[re4-scene-v1] frame %llu: %s; %s; %s", (unsigned long long)f, a, b, c);
+          char d[2048]; void vka_iface_census_stats(char *, size_t); vka_iface_census_stats(d, sizeof d);   // [re4-iface-v1]
+          VLOG("[re4-iface-v1] frame %llu: %s", (unsigned long long)f, d); } }
     static uint64_t f0, d0, rp0, b0, sb0, ub0, s0, r0, o0, pc0, ch0;
     int on = VKA_ENV("DM_VK_STATS", 1) != 0;
     if (on && f - f0 >= 300) {

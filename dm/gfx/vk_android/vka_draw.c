@@ -66,6 +66,7 @@ _Atomic uint64_t vka_sc_ubo_sparse, vka_sc_cpu_sparse, vka_sc_tbuf_sparse, vka_s
 _Atomic uint64_t vka_sc_cpu_sparse_mapped, vka_sc_cpu_sparse_unmapped;   // [re4-sparse-v2]
 _Atomic uint64_t vka_sc_cpu_sparse_mapped_bytes, vka_sc_cpu_sparse_unmapped_bytes;   // [re4-sparse-v2]
 static _Atomic uint64_t g_sc_mdi_gpu, g_sc_mdi_cpu, g_sc_mdi_fb_unres, g_sc_mdi_fb_split, g_sc_mdi_fb_count, g_sc_mdi_fb_align;
+_Atomic uint64_t vka_iface_alpha_no_test, vka_iface_blend_fcomp;   // [re4-iface-v1] alpha_func draws whose pixel shader has no alpha test; blended attachments whose write mask the fcomp fix narrowed (vka_shader.c census line)
 
 // [re4-hangdraw-v2] Every recorded draw and dispatch, with its segment, part and shader keys (vka_hangdraw.h), so a GPU hang
 // names the stuck submission's shaders and not only its segment-local draw range. exec sets the segment at a segment's begin
@@ -3146,6 +3147,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
         }
     }
     if (fs && (fs->e->flags & DMSH_VK_F_ALPHA_TEST) && d->color.alpha_func != NVN_ALPHA_FUNC_ALWAYS) k.alpha_func = (uint8_t)d->color.alpha_func;
+    else if (fs && d->color.alpha_func && d->color.alpha_func != NVN_ALPHA_FUNC_ALWAYS) SC_INC(vka_iface_alpha_no_test);   // [re4-iface-v1] a test function (never..gequal) on a shader with no test: counted, not guessed
     // A float output into an integer attachment: the base module with exactly the outputs at the pipeline's UINT / SINT attachments retyped as the integer vectors of their
     // bits (VKA_FS_RETYPE, vka_spv_fout_retype), which is what the hardware writes. DM_VK_FOUT_RETYPE=0: not written (test only)
     // Only a module that was rewritten is used (one the rewrite refuses falls back to the base module, whose float outputs those targets then do not take: written = 0 below).
@@ -3176,7 +3178,8 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
             blend_st b = adv_blend(d->blend[i]);
             if (variant != DMSH_VK_MOD_DUAL && (is_src1(b.src_rgb) || is_src1(b.dst_rgb) || is_src1(b.src_a) || is_src1(b.dst_a))) {   // no second source: it reads as zero
                 src1_used = 1; b.src_rgb = zero_src1(b.src_rgb); b.dst_rgb = zero_src1(b.dst_rgb); b.src_a = zero_src1(b.src_a); b.dst_a = zero_src1(b.dst_a); }
-            k.att[i] = (typeof(k.att[i])){1, (uint8_t)bfac(b.src_rgb), (uint8_t)bfac(b.dst_rgb), (uint8_t)bop(b.eq_rgb), (uint8_t)bfac(b.src_a), (uint8_t)bfac(b.dst_a), (uint8_t)bop(b.eq_a), (uint8_t)m};
+            if ((m & fs->fcomp[i]) != m) SC_INC(vka_iface_blend_fcomp);   // [re4-iface-v1] the blended mask below keeps fcomp, as the unblended one does
+            k.att[i] = (typeof(k.att[i])){1, (uint8_t)bfac(b.src_rgb), (uint8_t)bfac(b.dst_rgb), (uint8_t)bop(b.eq_rgb), (uint8_t)bfac(b.src_a), (uint8_t)bfac(b.dst_a), (uint8_t)bop(b.eq_a), (uint8_t)(m & fs->fcomp[i])};
         }
     }
     if (src1_used) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 4)

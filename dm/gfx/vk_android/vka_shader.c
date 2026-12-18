@@ -621,9 +621,66 @@ static uint32_t *lib_words(const vka_shlib *L, const dmsh_vk_entry *e, const dms
     return w;
 }
 static void resolve_uniform_images(vka_shader *s, uint32_t *w, size_t nw, int only_lower);
-static VkShaderModule spv_module_(const vka_shlib *L, const dmsh_vk_entry *e, const dmsh_vk_module *m, uint64_t key, const char **why, char *err, size_t errn, uint8_t *fcomp, vka_shader *compute) {
+// [re4-iface-v1] The Play census: every shader made (a reused library's too) counted once, by ABI stage, for the
+// interface shapes the bundled fix could not prove away (vka_exec.c, every 300 frames). Counts only
+static _Atomic uint64_t g_iface_shaders[8], g_iface_v32in[8], g_iface_v32out[8], g_iface_pad[8], g_iface_flat[8], g_iface_nopersp[8];
+static _Atomic uint64_t g_iface_bind[8][32], g_iface_skind[8][32];   // binding records with count > 1, by kind / sampler kind
+static void iface_module_census(const dmsh_vk_entry *e, const uint32_t *w, size_t nw) {
+    int st = e->stage < 8 ? e->stage : 0;
+    vka_spv_iface c; if (vka_spv_iface_census(w, nw, &c)) return;
+    #define IF_ADD(c_, v) atomic_fetch_add_explicit(&(c_), (v), memory_order_relaxed)
+    IF_ADD(g_iface_v32in[st], c.vec4_32_in); IF_ADD(g_iface_v32out[st], c.vec4_32_out);
+    IF_ADD(g_iface_pad[st], c.pad_overlap); IF_ADD(g_iface_flat[st], c.flat_array); IF_ADD(g_iface_nopersp[st], c.nopersp_array);
+    #undef IF_ADD
+}
+static void iface_census(const dmsh_vk_entry *e, const dmsh_vk_bind *bs) {
+    int st = e->stage < 8 ? e->stage : 0;
+    atomic_fetch_add_explicit(&g_iface_shaders[st], 1, memory_order_relaxed);
+    if (bs) for (unsigned i = 0; i < e->bind_count; i++) if (bs[i].count > 1) {
+        if (bs[i].kind < 32) atomic_fetch_add_explicit(&g_iface_bind[st][bs[i].kind], 1, memory_order_relaxed);
+        if (bs[i].skind && bs[i].skind < 32) atomic_fetch_add_explicit(&g_iface_skind[st][bs[i].skind], 1, memory_order_relaxed);
+    }
+}
+void vka_iface_census_stats(char *out, size_t n) {
+    if (!n) return;
+    static const char *stg[8] = {"vs", "tcs", "tes", "gs", "fs", "cs", "ts", "ms"};
+    static const char *kind[32] = {0, "cbuf", "c1", "drvcb", "support", "sbuf", "sbuf_ubo", "ubo_ptr", "tex", "tbuf", "img", "samp", "samp_tex",
+                                   "samp_id", "tex_ubo", "samp_ubo", "tex_c2a", "samp_c2a", "tex_pool", "samp_pool", "gmem_map", "gmem_log",
+                                   "shared_spill", "img_ubo", "tbuf_ubo"};
+    size_t u = 0;
+    #define IF_PUT(...) do { if (u < n) { int r = snprintf(out + u, n - u, __VA_ARGS__); if (r > 0) u += (size_t)r < n - u ? (size_t)r : n - u; } } while (0)
+    #define IF_GET(c) (unsigned long long)atomic_load_explicit(&(c), memory_order_relaxed)
+    const char *names[6] = {"shaders", "vec4_32_in", "vec4_32_out", "pad_overlap", "flat_array", "nopersp_array"};
+    _Atomic uint64_t *tab[6] = {g_iface_shaders, g_iface_v32in, g_iface_v32out, g_iface_pad, g_iface_flat, g_iface_nopersp};
+    for (int t = 0; t < 6; t++) {
+        IF_PUT("%s%s=", t ? " " : "", names[t]);
+        int any = 0;
+        for (int s = 0; s < 8; s++) if (IF_GET(tab[t][s])) { IF_PUT("%s%s:%llu", any ? "," : "", stg[s], IF_GET(tab[t][s])); any = 1; }
+        if (!any) IF_PUT("0");
+    }
+    for (int t = 0; t < 2; t++) {
+        IF_PUT(" %s=", t ? "skind_gt1" : "bind_gt1");
+        int any = 0;
+        for (int s = 0; s < 8; s++) for (int k = 1; k < 32; k++) {
+            unsigned long long v = IF_GET(t ? g_iface_skind[s][k] : g_iface_bind[s][k]);
+            if (v) { IF_PUT("%s%s:%s:%llu", any ? "," : "", stg[s], kind[k] ? kind[k] : "?", v); any = 1; }
+        }
+        if (!any) IF_PUT("0");
+    }
+    vka_desc_repeat_stats rp; vka_desc_repeat_stats_get(&rp);
+    IF_PUT(" desc_repeat=");
+    int any = 0;
+    for (int k = 1; k < 32; k++) if (rp.kind[k]) { IF_PUT("%s%s:%llu", any ? "," : "", kind[k] ? kind[k] : "?", (unsigned long long)rp.kind[k]); any = 1; }
+    for (int k = 1; k < 32; k++) if (rp.skind[k]) { IF_PUT("%sskind_%s:%llu", any ? "," : "", kind[k] ? kind[k] : "?", (unsigned long long)rp.skind[k]); any = 1; }
+    if (!any) IF_PUT("0");
+    IF_PUT(" alpha_no_test=%llu blend_fcomp=%llu", IF_GET(vka_iface_alpha_no_test), IF_GET(vka_iface_blend_fcomp));
+    #undef IF_PUT
+    #undef IF_GET
+}
+static VkShaderModule spv_module_(const vka_shlib *L, const dmsh_vk_entry *e, const dmsh_vk_module *m, uint64_t key, const char **why, char *err, size_t errn, uint8_t *fcomp, vka_shader *compute, int census) {
     size_t nb = 0; uint32_t *w = lib_words(L, e, m, &nb, err, errn);
     if (!w) { *why = err; return VK_NULL_HANDLE; }
+    if (census) iface_module_census(e, w, nb / 4);   // [re4-iface-v1] the base module as built, before the replay's rewrites
     if (compute) resolve_uniform_images(compute, w, nb / 4, 0);
     if (fcomp && vka_spv_fout_comps(w, nb / 4, fcomp)) memset(fcomp, 0xf, 8);   // a pixel shader's output components (the colour write mask: vka_draw.c)
     prep_words(e, key, &w, &nb);
@@ -634,7 +691,7 @@ static VkShaderModule spv_module_(const vka_shlib *L, const dmsh_vk_entry *e, co
     if (r) { snprintf(err, errn, "vkCreateShaderModule %d (variant %u of %016llx)", r, m->variant, (unsigned long long)key); *why = err; return VK_NULL_HANDLE; }
     return mod;
 }
-static VkShaderModule spv_module(const vka_shlib *L, const dmsh_vk_entry *e, const dmsh_vk_module *m, uint64_t key, const char **why, char *err, size_t errn) { return spv_module_(L, e, m, key, why, err, errn, NULL, NULL); }
+static VkShaderModule spv_module(const vka_shlib *L, const dmsh_vk_entry *e, const dmsh_vk_module *m, uint64_t key, const char **why, char *err, size_t errn) { return spv_module_(L, e, m, key, why, err, errn, NULL, NULL, 0); }
 // An instanced variant (vka_draw.c's instanced runs): the base module with the uniform block at `binding` read at data[i + d] (vka_spv_instance), made from the
 // library's SPIR-V; the caller caches it. VK_NULL_HANDLE (the reason logged a few times) when the shader cannot take it
 VkShaderModule vka_shader_inst_module(vka_shader *s, uint32_t binding, uint32_t loc) {
@@ -1087,8 +1144,12 @@ static vka_shader *make_new(const vka_shlib *L, uint64_t key) {
         if (!why && !m) why = "no base module";
         vka_shader *compute = e->stage == DMSH_VK_STAGE_CS && !vka_shlib_module(L, e, DMSH_VK_MOD_SHUFFLE_LDS) ? s : NULL;
         memset(s->fcomp, 0xf, sizeof s->fcomp);
-        if (m && V.memu && (e->stage == DMSH_VK_STAGE_TS || e->stage == DMSH_VK_STAGE_MS)) {}   // drawn through compute: its converted modules are made at its first draw (vka_memu.c)
-        else if (m) s->mods[DMSH_VK_MOD_BASE] = spv_module_(L, e, m, key, &why, err, sizeof err, e->stage == DMSH_VK_STAGE_FS && VKA_ENV("DM_VK_FOUT_COMPS", 1) ? s->fcomp : NULL, compute);
+        if (m) iface_census(e, s->b);   // [re4-iface-v1] shaders + count > 1 bindings; the module itself below
+        if (m && V.memu && (e->stage == DMSH_VK_STAGE_TS || e->stage == DMSH_VK_STAGE_MS)) {   // drawn through compute: its converted modules are made at its first draw (vka_memu.c)
+            size_t nb = 0; char e2[128] = ""; uint32_t *w = lib_words(L, e, m, &nb, e2, sizeof e2);   // [re4-iface-v1] its base module still counts
+            if (w) { iface_module_census(e, w, nb / 4); free(w); }
+        }
+        else if (m) s->mods[DMSH_VK_MOD_BASE] = spv_module_(L, e, m, key, &why, err, sizeof err, e->stage == DMSH_VK_STAGE_FS && VKA_ENV("DM_VK_FOUT_COMPS", 1) ? s->fcomp : NULL, compute, 1);
         if (!why && e->stage == DMSH_VK_STAGE_GS && VKA_ENV("DM_VK_GS_CLAIM", 1)) {   // memory writes: made once per primitive (vka_spv_gs_claim)
             char e2[256] = ""; s->gs_fx = gs_words(s, NULL, NULL, e2, sizeof e2);
             if (s->gs_fx < 0) VRED("geometry shader %016llx: memory writes not put under a claim (%s): drawn as it is, its writes repeated by the device's runs of each primitive", (unsigned long long)key, e2);

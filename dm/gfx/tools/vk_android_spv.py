@@ -185,6 +185,20 @@ class Module:
             if DEC_LOCATION in d: out[d[DEC_LOCATION][0]] = (vid, self.pointee(ptr)[1])
         return out
 
+    def array_len(self, t):
+        """[re4-iface-v1] The length of a one-level OpTypeArray type, else 1 (a runtime array or a nested one: 1, its
+        footprint is not a run of locations this code may claim)"""
+        if self.op(t) != OP_TYPE_ARRAY: return 1
+        elem, n = self.strip_arrays(t)
+        return n if n and self.op(self.types[t][2]) != OP_TYPE_ARRAY else 1
+
+    def io_locations(self, sc):
+        """[re4-iface-v1] Every location an Input / Output variable covers: an array variable at location L (the
+        indexed attributes' vec4[32]) covers L .. L + length - 1, which io() alone does not say"""
+        out = set()
+        for loc, (_vid, t) in self.io(sc).items(): out.update(range(loc, loc + self.array_len(t)))
+        return out
+
     def builtin_var(self, sc, builtin):
         """(variable, member index or None) of a builtin in the interface: a variable decorated with it, or a block member"""
         for vid in self.interface():
@@ -237,14 +251,17 @@ def vec4_const(m, f32, vals):
 
 def init_outputs(m, extra_locations=()):
     """Vertex outputs start as (0, 0, 0, 1) before the body runs, as an unwritten component reads on the hardware (dmsh_build.py vs_init); extra_locations get new
-    vec4 outputs holding that value, for paired pixel shaders that read what this shader does not write (vs_pad). → the locations added"""
+    vec4 outputs holding that value, for paired pixel shaders that read what this shader does not write (vs_pad). → the locations added.
+    [re4-iface-v1] Array outputs (the indexed attributes' vec4[32] at one location, covering that many locations) are
+    initialised whole, and no dm_pad is added inside their footprint: a pad there would share a location with an array
+    element, which Vulkan forbids and a driver may resolve either way"""
     outs = m.io(SC_OUTPUT)
     f32 = m.find_type(OP_TYPE_FLOAT, 32)
     if f32 is None: return []
     one = vec4_const(m, f32, (0.0, 0.0, 0.0, 1.0))
     vt = m.find_type(OP_TYPE_VECTOR, f32, 4)
     added = []
-    for loc in sorted(set(extra_locations) - set(outs)):
+    for loc in sorted(set(extra_locations) - m.io_locations(SC_OUTPUT)):
         ptr = m.add_type(OP_TYPE_POINTER, SC_OUTPUT, vt)
         v = m.new_id(); m._insert_decl([4 << 16 | OP_VARIABLE, ptr, v, SC_OUTPUT]); m.vars[v] = (ptr, SC_OUTPUT)
         at = next(k for k, y in enumerate(m.ins) if y[0] & 0xffff == OP_DECORATE)
@@ -252,8 +269,16 @@ def init_outputs(m, extra_locations=()):
         name = lit_string(f'dm_pad{loc}'); m.ins.insert(at, [(2 + len(name)) << 16 | OP_NAME, v, *name])
         ep = m.entry; ep.append(v); ep[0] = len(ep) << 16 | OP_ENTRY_POINT
         outs[loc] = (v, vt); added.append(loc)
-    k = first_block_insert_point(m, m.entry_function())
-    stores = [[3 << 16 | OP_STORE, v, one] for loc, (v, t) in sorted(outs.items()) if t == vt]
+    stores = []
+    for loc, (v, t) in sorted(outs.items()):
+        if t == vt: stores.append([3 << 16 | OP_STORE, v, one])
+        elif m.op(t) == OP_TYPE_ARRAY and m.types[t][2] == vt and 1 < m.array_len(t) <= 64:   # [re4-iface-v1] a vec4 array output, whole
+            n = m.array_len(t)
+            arr = next((x[2] for x in m.ins if x[0] & 0xffff == OP_CONSTANT_COMPOSITE and x[1] == t and x[3:] == [one] * n), None)
+            if arr is None:
+                arr = m.new_id(); m._insert_decl([(3 + n) << 16 | OP_CONSTANT_COMPOSITE, t, arr] + [one] * n)
+            stores.append([3 << 16 | OP_STORE, v, arr])
+    k = first_block_insert_point(m, m.entry_function())   # after any constant above was declared (it shifts the function)
     m.ins[k:k] = stores
     return added
 
@@ -1045,11 +1070,17 @@ def alpha_test(m, spec_id):
     comparison fails. The function is a uint specialization constant spec_id (NVN_ALPHA_FUNC_*: 1 never, 2 less … 7 gequal, 8 always; default 0 = no test, which the driver
     folds away), part of the pipeline as the colour state is; the reference is per draw, the float bits of the support buffer's word 0 (Ryujinx's unused alpha_test field), so a
     reference that changes every draw (a dissolve) keeps the pipeline. The test runs before every return of the entry function. → True when added (a float vec4 colour 0 and
-    the support buffer present)"""
+    the support buffer present). [re4-iface-v1] A half vec4 colour 0 takes the test too, its alpha widened to float
+    (the one extension whose alpha value is unambiguous: a vec3 or integer colour 0 has no float alpha to compare,
+    so those stay without the test and the replay counts alpha_func draws on them, [re4-iface-v1] alpha_no_test)"""
     outs = m.io(SC_OUTPUT)
     if 0 not in outs: return False
     c0, t = outs[0]; fv = _float_vec(m, t)
-    if not fv or fv[0] != 4: return False
+    half = None
+    if not fv or fv[0] != 4:
+        s = m.scalar_of(t)
+        if m.op(t) != OP_TYPE_VECTOR or m.types[t][3] != 4 or m.op(s) != OP_TYPE_FLOAT or m.types[s][2] != 16: return False
+        half = s; fv = (4, m.add_type(OP_TYPE_FLOAT, 32))
     f32 = fv[1]
     sb = next((v for v, (p, sc) in m.vars.items() if sc == SC_UNIFORM and m.names.get(v) == 'support_buffer'), None)
     if sb is None: return False
@@ -1071,8 +1102,10 @@ def alpha_test(m, spec_id):
     for k, x in enumerate(m.ins):
         if a < k < e and x[0] & 0xffff == OP_RETURN:
             col, al, pw, rw, ref = (m.new_id() for _ in range(5))
-            out += [[4 << 16 | OP_LOAD, vt, col, c0], [5 << 16 | OP_COMPOSITE_EXTRACT, f32, al, col, 3],
-                    [5 << 16 | OP_ACCESS_CHAIN, pu, pw, sb, zero], [4 << 16 | OP_LOAD, u32, rw, pw], [4 << 16 | OP_BITCAST, f32, ref, rw]]
+            out += [[4 << 16 | OP_LOAD, vt, col, c0], [5 << 16 | OP_COMPOSITE_EXTRACT, half or f32, al, col, 3]]
+            if half:   # [re4-iface-v1] widen the half alpha (OpFConvert 109) before the comparison
+                al32 = m.new_id(); out.append([4 << 16 | 109, f32, al32, al]); al = al32
+            out += [[5 << 16 | OP_ACCESS_CHAIN, pu, pw, sb, zero], [4 << 16 | OP_LOAD, u32, rw, pw], [4 << 16 | OP_BITCAST, f32, ref, rw]]
             res = t_   # an unknown function (0, 8 always) passes
             for fn in [1] + list(ALPHA_CMP):
                 is_fn, cmp_, r2 = m.new_id(), m.new_id(), m.new_id()

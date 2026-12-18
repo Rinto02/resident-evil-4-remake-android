@@ -195,9 +195,60 @@ class Library:
                         (b[0]==VK['KIND_SBUF_UBO'] and struct.unpack_from('<h',b,8)[0]==-2): out.add(f'{key:016x}'); break
         return out
 
+    def iface_keys(self, zstd):
+        """[re4-iface-v1] Keys whose base module declares a vec4[32] array Input or Output (the indexed attributes:
+        a physical ALD / AST, whose components the translator read and wrote at one element before the
+        imm11 + index * 4 fix), in the stages that have them (vertex, tessellation, geometry, mesh; a pixel
+        shader's array input is its vertex partner's output and retranslates with it through the pair closure
+        only when that partner changed, so pixel entries are not scanned). A repair retranslates these instead
+        of reusing the wrong components byte for byte. Modules that cannot be read are left to the reuse path's
+        own error, not silently selected or dropped here"""
+        out = set()
+        for i in range(self.ne):
+            o = self.eo + ENTRY.size * i
+            if self.m[o + 16] not in (VK['STAGE_VS'], VK['STAGE_TCS'], VK['STAGE_TES'], VK['STAGE_GS'], VK['STAGE_MS']): continue
+            key, _e, _b, _c1, mods = self.entry(i)
+            for variant, size, stored, codec in mods:
+                if variant != VK['MOD_BASE']: continue
+                try: data = spirv(stored, codec, zstd)
+                except Exception: break
+                if len(data) == size and spv_vec4_32_io(data): out.add(key)
+                break
+        return out
+
     def close(self):
         if self.payload is not self.m and isinstance(self.payload, mmap.mmap): self.payload.close()
         self.m.close()
+
+
+def spv_vec4_32_io(data):
+    """[re4-iface-v1] Whether a SPIR-V module declares an Input or Output variable of type vec4[32] (float):
+    the indexed-attribute array. Pure, on the module's words alone"""
+    if len(data) % 4 or len(data) < 20: return False
+    w = struct.unpack(f'<{len(data) // 4}I', data)
+    if w[0] != 0x07230203: return False
+    types, consts, vars_, loc = {}, {}, {}, set()
+    i = 5
+    while i < len(w):
+        n, op = w[i] >> 16, w[i] & 0xffff
+        if not n or i + n > len(w): return False
+        x = w[i:i + n]
+        if 19 <= op <= 39 and n >= 2: types[x[1]] = x
+        elif op == 43 and n >= 4: consts[x[2]] = x[3]          # OpConstant
+        elif op == 59 and n >= 4: vars_[x[2]] = (x[1], x[3])   # OpVariable: pointer type, storage class
+        elif op == 71 and n >= 4 and x[2] == 30: loc.add(x[1])  # OpDecorate Location
+        i += n
+    for vid, (ptr, sc) in vars_.items():
+        if sc not in (1, 3) or vid not in loc: continue        # Input / Output, located
+        p = types.get(ptr)
+        if not p or p[0] & 0xffff != 32 or len(p) < 4: continue
+        arr = types.get(p[3])
+        if not arr or arr[0] & 0xffff != 28 or len(arr) < 4 or consts.get(arr[3]) != 32: continue
+        vec = types.get(arr[2])
+        if not vec or vec[0] & 0xffff != 23 or len(vec) < 4 or vec[3] != 4: continue
+        flt = types.get(vec[2])
+        if flt and flt[0] & 0xffff == 22 and len(flt) >= 3 and flt[2] == 32: return True
+    return False
 
 
 def library_hashes(path, zstd, nj=8):

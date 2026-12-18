@@ -894,6 +894,47 @@ class Repair(unittest.TestCase):
             finally:
                 lib.close()
 
+    def test_iface_keys_selects_indexed_io(self):
+        # [re4-iface-v1] a vertex entry whose base module declares a vec4[32] array output (indexed attributes)
+        # is retranslated by a repair, so the phys ALD/AST component fix reaches it; an ordinary vertex entry
+        # and a pixel entry with the same array input are reused (the pixel shader follows its vertex partner)
+        def words(*ins):
+            w = [0x07230203, 0x00010000, 0, 32, 0]
+            for op, *ops in ins:
+                w += [(1 + len(ops)) << 16 | op, *ops]
+            return struct.pack(f'<{len(w)}I', *w)
+        array_io = words((71, 11, 30, 0),          # OpDecorate %11 Location 0
+                         (22, 2, 32),              # OpTypeFloat %2 32
+                         (23, 3, 2, 4),            # OpTypeVector %3 %2 4
+                         (21, 4, 32, 0),           # OpTypeInt %4 32 0
+                         (43, 4, 5, 32),           # OpConstant %4 %5 32
+                         (28, 6, 3, 5),            # OpTypeArray %6 %3 %5
+                         (32, 7, 3, 6),            # OpTypePointer %7 Output %6
+                         (59, 7, 11, 3))           # OpVariable %7 %11 Output
+        ordinary = words((71, 11, 30, 0), (22, 2, 32), (23, 3, 2, 4), (32, 7, 3, 3), (59, 7, 11, 3))
+        rows = [(f'{1:016x}', VK['STAGE_VS'], array_io), (f'{2:016x}', VK['STAGE_VS'], ordinary),
+                (f'{3:016x}', VK['STAGE_FS'], array_io)]
+        entries, binds, mods, blob = bytearray(), bytearray(), bytearray(), bytearray()
+        for i, (key, stage, mod) in enumerate(rows):
+            binds += bind(0)
+            mods += delta.MOD.pack(len(blob), len(mod), len(mod), VK['MOD_BASE'], VK['CODEC_RAW'], 0)
+            blob += mod
+            entries += entry(key, stage=stage, nmods=1, nb=1, m0=i, b0=i)
+        eo = 128; bo = eo + len(entries); mo = bo + len(binds); blo = (mo + len(mods) + 15) // 16 * 16
+        pad = lambda t: t.encode().ljust(16, b'\0')
+        head = delta.HEAD.pack(VK['LIB_MAGIC'], VK['LIB_VERSION'], pad('11111111111c'), pad('111111111111'), pad(GAME),
+                               pad('5dd843bed8d1'), len(rows), eo, len(rows), bo, len(rows), mo, blo, len(blob), 64, 64,
+                               delta.abi_digest().encode().ljust(12, b'\0'))
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'dmsh_vk.lib'
+            path.write_bytes(head + entries + binds + mods + b'\0' * (blo - mo - len(mods)) + blob)
+            lib = delta.Library(str(path))
+            try:
+                self.assertEqual(lib.iface_keys(None), {f'{1:016x}'},
+                                 'the indexed-IO vertex entry is retranslated, the rest reused')
+            finally:
+                lib.close()
+
     def test_synthetic_library_merge(self):
         source = (REPO / 'dm/gfx/tools/vk_android_build.py').read_text(encoding='utf-8')
         names = {'_write_library', 'stored_bytes', 'key_int', 'Stored', 'entry_parts'}

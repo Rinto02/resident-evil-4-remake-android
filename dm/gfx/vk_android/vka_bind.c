@@ -88,6 +88,22 @@ void vka_pool_base_stats_get(vka_pool_base_stats *out) {
     out->tex_overflow = atomic_load_explicit(&g_pool_tex_overflow, memory_order_relaxed);
     out->samp_overflow = atomic_load_explicit(&g_pool_samp_overflow, memory_order_relaxed);
 }
+// The [re4-iface-v1] descriptor-repeat counters (vka_bind.h): elements past the first that repeat element 0
+static _Atomic uint64_t g_desc_repeat_kind[32], g_desc_repeat_skind[32];
+void vka_desc_repeat_stats_get(vka_desc_repeat_stats *out) {
+    for (int i = 0; i < 32; i++) {
+        out->kind[i] = atomic_load_explicit(&g_desc_repeat_kind[i], memory_order_relaxed);
+        out->skind[i] = atomic_load_explicit(&g_desc_repeat_skind[i], memory_order_relaxed);
+    }
+}
+static int desc_repeat_kind(uint8_t kind) {
+    switch (kind) {
+    case DMSH_VK_KIND_CBUF: case DMSH_VK_KIND_SBUF: case DMSH_VK_KIND_UBO_PTR:
+    case DMSH_VK_KIND_TEX: case DMSH_VK_KIND_TBUF: case DMSH_VK_KIND_IMG:
+    case DMSH_VK_KIND_SAMP: case DMSH_VK_KIND_SAMP_TEX: return 1;
+    default: return 0;
+    }
+}
 static int refuse(char *why, size_t n, const char *fmt, ...) {
     if (why && n) { va_list ap; va_start(ap, fmt); vsnprintf(why, n, fmt, ap); va_end(ap); }
     return VKA_WALK_REFUSE;
@@ -108,6 +124,10 @@ int vka_walk(const vka_bstate *s, int st, const dmsh_vk_entry *e, const dmsh_vk_
             vka_res r = {.desc = b->desc, .flags = b->flags, .dim = b->dim, .binding = b->binding, .elem = (uint16_t)k, .kind = b->kind, .reg = (int16_t)b->reg, .off = b->off};
             int reg = b->reg;
             int noslot = (b->flags & DMSH_VK_BF_NOSLOT) || reg < 0;   // [re4-literal-base-v1] an older library's SBUF_UBO reg -2 is no slot here: c[1] is literals, never a base
+            if (k && desc_repeat_kind(b->kind) && b->kind < 32)   // [re4-iface-v1] this element repeats element 0 (vka_bind.h)
+                atomic_fetch_add_explicit(&g_desc_repeat_kind[b->kind], 1, memory_order_relaxed);
+            if (k && b->skind && desc_repeat_kind(b->skind) && b->skind < 32 && b->kind != b->skind)
+                atomic_fetch_add_explicit(&g_desc_repeat_skind[b->skind], 1, memory_order_relaxed);
             switch (b->kind) {
             case DMSH_VK_KIND_CBUF:
                 if (!noslot && reg < 16 && s->ubo[st][reg].addr) { r.what = VKA_R_BUF; r.addr = s->ubo[st][reg].addr; r.size = s->ubo[st][reg].size; }
@@ -126,10 +146,11 @@ int vka_walk(const vka_bstate *s, int st, const dmsh_vk_entry *e, const dmsh_vk_
                     // is a plain 8-byte address. Bounded by the kind's logical size, so a compute record never reads a graphics-only block; outside it
                     // binds nothing and is counted, never a read past the state
                     int cs = st == 5;
+                    uint32_t off = (uint32_t)b->off + ubo_elem(b, k);   // [re4-iface-v1] element k's address is the k-th 8-byte word, as the handle arrays'
                     atomic_fetch_add_explicit(&g_reg21_seen[cs], 1, memory_order_relaxed);
-                    if ((uint32_t)b->off + 8 > dm_push_logical_size(cs)) atomic_fetch_add_explicit(&g_reg21_oob[cs], 1, memory_order_relaxed);
+                    if (off + 8 > dm_push_logical_size(cs)) atomic_fetch_add_explicit(&g_reg21_oob[cs], 1, memory_order_relaxed);
                     else {
-                        memcpy(&a, s->push[cs] + b->off, 8);
+                        memcpy(&a, s->push[cs] + off, 8);
                         uint64_t nz = atomic_fetch_add_explicit(a ? &g_reg21_nonzero[cs] : &g_reg21_zero[cs], 1, memory_order_relaxed);
                         if (a && rd && !(nz & 63)) {   // one in 64: the first word's class at the bound address (push_blocks.h), never its value
                             uint32_t w = 0;
@@ -137,7 +158,7 @@ int vka_walk(const vka_bstate *s, int st, const dmsh_vk_entry *e, const dmsh_vk_
                             atomic_fetch_add_explicit(&g_reg21_first[cs][cls], 1, memory_order_relaxed);
                         }
                     }
-                } else if (!noslot) a = ubo_word(s, st, reg, b->off, 8, rd, ctx);
+                } else if (!noslot) a = ubo_word(s, st, reg, b->off + ubo_elem(b, k), 8, rd, ctx);   // [re4-iface-v1] element k at off + 8k
                 if (a) { r.what = VKA_R_BUF; r.addr = a; r.size = 0; }   // the size is not known: to the end of the chunk (the storage alignment below is the ordinary one)
                 break; }
             case DMSH_VK_KIND_TEX: case DMSH_VK_KIND_TEX_UBO: case DMSH_VK_KIND_TEX_C2A: {

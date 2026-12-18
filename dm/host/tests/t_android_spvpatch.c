@@ -1258,6 +1258,45 @@ int main(void) {
         berr[0] = 0;
         CHECK(!vka_spv_bary_flat(bad, nw, &bn, NULL, NULL, berr, sizeof berr) && strstr(berr, "opcode 62"), "a pointer that escapes a load is refused: %s", berr);
     }
+    {   // [re4-iface-v1] the interface census: vec4[32] in (Flat) and out, a dm_pad inside the output footprint,
+        // a vec4[4] input NoPerspective, an ordinary input (not counted)
+        static const uint32_t shader[] = {
+            0x07230203, 0x00010000, 0, 32, 0,
+            0x00020011, 1,                                  // OpCapability Shader
+            0x0003000e, 0, 1,                               // OpMemoryModel Logical GLSL450
+            0x00040005, 16, 0x705f6d64, 0x356461,           // OpName %16 "dm_pad5"
+            0x00040047, 14, 30, 0,                          // Location 0 (array in)
+            0x00030047, 14, 14,                            // Flat
+            0x00040047, 15, 30, 0,                          // Location 0 (array out)
+            0x00040047, 16, 30, 5,                          // Location 5 (dm_pad5)
+            0x00040047, 17, 30, 40,                         // Location 40 (vec4[4] in)
+            0x00030047, 17, 13,                            // NoPerspective
+            0x00040047, 18, 30, 50,                         // Location 50 (ordinary in)
+            0x00030016, 2, 32,                             // OpTypeFloat %2 32
+            0x00040017, 3, 2, 4,                           // OpTypeVector %3 %2 4
+            0x00040015, 4, 32, 0,                          // OpTypeInt %4 32 0
+            0x0004002b, 4, 5, 32,                          // OpConstant %4 %5 32
+            0x0004002b, 4, 6, 4,                           // OpConstant %4 %6 4
+            0x0004001c, 7, 3, 5,                           // OpTypeArray %7 %3 %5
+            0x0004001c, 8, 3, 6,                           // OpTypeArray %8 %3 %6
+            0x00040020, 9, 1, 7,                           // OpTypePointer %9 Input %7
+            0x00040020, 10, 3, 7,                          // OpTypePointer %10 Output %7
+            0x00040020, 11, 1, 8,                          // OpTypePointer %11 Input %8
+            0x00040020, 12, 1, 3,                          // OpTypePointer %12 Input %3
+            0x00040020, 13, 3, 3,                          // OpTypePointer %13 Output %3
+            0x0004003b, 9, 14, 1,                          // OpVariable %9 %14 Input
+            0x0004003b, 10, 15, 3,                         // OpVariable %10 %15 Output
+            0x0004003b, 13, 16, 3,                         // OpVariable %13 %16 Output
+            0x0004003b, 11, 17, 1,                         // OpVariable %11 %17 Input
+            0x0004003b, 12, 18, 1,                         // OpVariable %12 %18 Input
+        };
+        vka_spv_iface c;
+        CHECK(!vka_spv_iface_census(shader, sizeof shader / sizeof *shader, &c), "iface census reads the module");
+        CHECK(c.vec4_32_in == 1 && c.vec4_32_out == 1, "vec4[32] in/out counted (%u/%u)", c.vec4_32_in, c.vec4_32_out);
+        CHECK(c.pad_overlap == 1, "dm_pad inside the array footprint counted (%u)", c.pad_overlap);
+        CHECK(c.flat_array == 1 && c.nopersp_array == 1, "Flat/NoPerspective arrays counted (%u/%u)", c.flat_array, c.nopersp_array);
+        CHECK(vka_spv_iface_census(shader, 4, &c) == -1, "a truncated module is refused");
+    }
     printf("t_android_spvpatch: %s%s\n", g_fail ? "FAILED" : "ok", val ? "" : " (no spirv-val: structure only)");
     return g_fail != 0;
 }

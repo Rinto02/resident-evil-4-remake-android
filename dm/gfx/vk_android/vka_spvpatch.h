@@ -45,6 +45,12 @@ uint32_t *vka_spv_gs_fill(const uint32_t *w, size_t nw, size_t *out_nw, char *er
 int vka_spv_compute_empty(const uint32_t *w, size_t nw);
 // A pixel shader's colour outputs: the components each location's stores can write (bit c of comp[loc]), for the colour write mask: 0, or -1 when the module is not read
 int vka_spv_fout_comps(const uint32_t *w, size_t nw, uint8_t comp[8]);
+// [re4-iface-v1] One module's interface census, counted at Play for every shader made (reused libraries included):
+// vec4[32] array Input / Output variables (the indexed attributes), dm_pad variables whose location lies inside an
+// array variable's footprint of the same storage class (or on another variable's location), and array Input /
+// Output variables decorated Flat / NoPerspective. Counts only; 0, or -1 when the module is not read
+typedef struct { uint32_t vec4_32_in, vec4_32_out, pad_overlap, flat_array, nopersp_array; } vka_spv_iface;
+int vka_spv_iface_census(const uint32_t *w, size_t nw, vka_spv_iface *out);
 // Texture-use feedback for the texture pool (vka_spvpatch.c vka_spv_pool_fb): before each read of the pool (a one-index access chain into the sampled-image array at set
 // `set` binding `tex_binding`) the module sets bit (id & 31) of word id >> 5 of a storage buffer at set `fb_set` binding `fb_binding`, id the index's low 20 bits: an atomic
 // OR when a load finds the bit clear. flags: VKA_PFB_VTX_STORES (the device has vertexPipelineStoresAndAtomics: vertex, tessellation and geometry modules may take it),

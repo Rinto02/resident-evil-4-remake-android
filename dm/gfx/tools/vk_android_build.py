@@ -883,7 +883,11 @@ def facts_of(key, stage, m, job, res):
     fn = spv.functions_named(m)
     if 'dmsh_hmma16816_f16' in fn: f |= VK['F_HMMA']
     if job.get('no_facts'): f |= VK['F_NO_FACTS']
-    vin = {loc: t for loc, (_, t) in m.io(spv.SC_INPUT).items()} if stage == 'vs' else {}
+    vin = {}
+    if stage == 'vs':   # [re4-iface-v1] an array input (indexed attributes, vec4[32]) covers that many locations: each takes its attribute or the default
+        for loc, (_, t) in m.io(spv.SC_INPUT).items(): vin[loc] = m.strip_arrays(t)[0]
+        for loc, (_, t) in m.io(spv.SC_INPUT).items():
+            for l in range(loc, min(32, loc + m.array_len(t))): vin.setdefault(l, m.strip_arrays(t)[0])
     fout = {loc: t for loc, (_, t) in m.io(spv.SC_OUTPUT).items()} if stage == 'ps' else {}
     def ty(t):
         it = m.int_type(m.scalar_of(t))
@@ -998,7 +1002,7 @@ def finish(key, w, job, c1):
     if stage == 'vs':
         want_in = {location for p in padding_partners(key) for location in PS_INPUTS.get(p, ())}
         pad = spv.init_outputs(m, want_in)
-    elif stage == 'ps': PS_INPUTS[key] = set(m.io(spv.SC_INPUT))
+    elif stage == 'ps': PS_INPUTS[key] = m.io_locations(spv.SC_INPUT)   # [re4-iface-v1] an array input's whole footprint, for the vertex pads
     prim = spv.per_primitive_inputs(m, MESH_PRIM[key]) if stage == 'ps' and key in MESH_PRIM else []
     gl = stage in ('vs', 'ds', 'gs') and spv.gl_depth(m, VK['SPEC_GL_DEPTH'])
     if stage == 'ms':   # the translator adds the constant itself (job gl_depth_spec: a mesh program may not read its outputs back)
@@ -1607,8 +1611,10 @@ if _repair_lib:
                             _ln = _ln.removeprefix('# cover: ')
                             if _ln.strip() and not _ln.startswith('#'): _v, _p = _ln.split(); _prev_pairs[_v].add(_p)
             except (OSError, ValueError) as _e: _repair_stop(f'the previous tables cannot be read ({_e})')
-        REPAIR = delta.repair_keys(keys, _L.index, STAGE_OF, FACTS, _prev_facts, PAIRS, _prev_pairs, VS_OF, _L.noslot_keys())
+        _iface = _L.iface_keys(zstd)   # [re4-iface-v1] indexed-attribute (vec4[32] array IO) shaders: the phys ALD/AST component fix must reach them
+        REPAIR = delta.repair_keys(keys, _L.index, STAGE_OF, FACTS, _prev_facts, PAIRS, _prev_pairs, VS_OF, _L.noslot_keys() | _iface)
         print(f"[re4-storage-v1] repair retranslates {len(REPAIR['changed'])} changed/noslot shaders; census histogram below names cb_slot/cb_offset", flush=True)
+        print(f"[re4-iface-v1] repair indexed-IO shaders in the base library: {len(_iface & set(keys))} (vec4[32] array IO, retranslated for the phys ALD/AST offset)", flush=True)
         if len(REPAIR['failed']) * 4 > len(keys):
             _repair_stop(f"{len(REPAIR['failed'])} of {len(keys)} shaders are not in the base library, past the quarter a repair may hold")
         if len(REPAIR['closure']) * 4 > len(keys):
@@ -1820,7 +1826,7 @@ def translate_keys(ks, count=True):
                             if open_packs([k]): run_batch([k], False)
                             continue
                         _b = next(m for m in _r[1] if m[0] == VK['MOD_BASE'])
-                        PS_INPUTS[k] = set(spv.Module(delta.spirv(stored_bytes(_b[2]), _b[3], zstd)).io(spv.SC_INPUT))
+                        PS_INPUTS[k] = spv.Module(delta.spirv(stored_bytes(_b[2]), _b[3], zstd)).io_locations(spv.SC_INPUT)   # [re4-iface-v1]
         batches = [_phase[i:i + BATCH] for i in range(0, len(_phase), BATCH)]
         if not batches: continue
         pool = pool_for(-(-len(ks) // BATCH))

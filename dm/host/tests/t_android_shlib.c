@@ -763,6 +763,39 @@ static void test_later_pool(void) {
     }
 }
 
+// [re4-iface-v1] descriptor arrays: SBUF_UBO element k reads the address at off + 8k (uniform and pushed forms);
+// a kind with no proven element encoding repeats element 0 and is counted, never guessed
+static void test_iface_walk(void) {
+    static vka_bstate s; memset(&s, 0, sizeof s);
+    s.ubo[1][0] = (vka_range){0x10000, 256};
+    s.tex[1][1] = 7 | 3u << 20;
+    for (int k = 0; k < 3; k++) {
+        uint64_t a = 0x30000 + 0x1000 * (uint64_t)k; memcpy(g_mem + 0x20 + 8 * k, &a, 8);
+        uint64_t p = 0x40000 + 0x1000 * (uint64_t)k; memcpy(s.push[0] + 16 + 8 * k, &p, 8);
+    }
+    dmsh_vk_bind b[] = {
+        {.kind = DMSH_VK_KIND_SBUF_UBO, .desc = 7, .binding = 256, .count = 3, .reg = 0, .off = 0x20},
+        {.kind = DMSH_VK_KIND_SBUF_UBO, .desc = 7, .binding = 257, .count = 3, .reg = DM_PUSH_SBUF_UBO_REG, .off = 16},
+        {.kind = DMSH_VK_KIND_TEX, .desc = 1, .binding = 258, .count = 3, .reg = 1, .skind = DMSH_VK_KIND_SAMP_TEX, .sreg = 1, .dim = 1},
+    };
+    dmsh_vk_entry e = {.stage = DMSH_VK_STAGE_FS, .bind_count = sizeof b / sizeof *b};
+    vka_desc_repeat_stats before, after; vka_desc_repeat_stats_get(&before);
+    vka_res r[16]; char why[200] = "";
+    int n = vka_walk(&s, 1, &e, b, DMSH_VK_SSBO_ALIGN, 64, rd, NULL, r, 16, NULL, why, sizeof why);
+    CHECK(n == 9, "iface walk: %d results (%s)", n, why);
+    if (n == 9) {
+        for (int k = 0; k < 3; k++) {
+            CHECK(r[k].what == VKA_R_BUF && r[k].addr == 0x30000 + 0x1000 * (uint64_t)k, "sbuf_ubo element %d at off + 8k: %llx", k, (unsigned long long)r[k].addr);
+            CHECK(r[3 + k].what == VKA_R_BUF && r[3 + k].addr == 0x40000 + 0x1000 * (uint64_t)k, "pushed sbuf_ubo element %d at off + 8k: %llx", k, (unsigned long long)r[3 + k].addr);
+            CHECK(r[6 + k].what == VKA_R_TEX && r[6 + k].tid == 7, "tex element %d repeats element 0", k);
+        }
+    }
+    vka_desc_repeat_stats_get(&after);
+    CHECK(after.kind[DMSH_VK_KIND_TEX] - before.kind[DMSH_VK_KIND_TEX] == 2, "tex repeats counted");
+    CHECK(after.skind[DMSH_VK_KIND_SAMP_TEX] - before.skind[DMSH_VK_KIND_SAMP_TEX] == 2, "samp_tex repeats counted");
+    CHECK(after.kind[DMSH_VK_KIND_SBUF_UBO] == before.kind[DMSH_VK_KIND_SBUF_UBO], "sbuf_ubo stride is not a repeat");
+}
+
 int main(void) {
     test_made();
     test_entry_hash(); test_extract(); test_split();
@@ -772,6 +805,7 @@ int main(void) {
     test_push();
     test_c1_storage();
     test_later_pool();
+    test_iface_walk();   // after test_push: its pushed walks would shift that test's one-in-64 sampling phase
     test_real();
     if (g_fail) { printf("t_android_shlib: %d failures\n", g_fail); return 1; }
     printf("t_android_shlib: ok\n");

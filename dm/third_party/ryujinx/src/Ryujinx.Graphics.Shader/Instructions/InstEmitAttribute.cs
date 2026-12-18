@@ -47,7 +47,11 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
                 if (phys)
                 {
-                    Operand offset = context.ISubtract(GetSrcReg(context, srcA), Const(AttributeConsts.UserAttributeBase));
+                    // [re4-iface-v1] The physical address is Ra + imm11, and a multi-component access steps 4 bytes a component, as the
+                    // fixed form's imm11 + index * 4 does: without both, every component read the first one's element (Ampere's
+                    // a[Ra + addr] form; Maxwell's phys has imm11 = 0 by construction, so only its index step was missing)
+                    int delta = imm11 + index * 4 - AttributeConsts.UserAttributeBase;
+                    Operand offset = delta == 0 ? GetSrcReg(context, srcA) : context.IAdd(GetSrcReg(context, srcA), Const(delta));
                     Operand vecIndex = context.ShiftRightU32(offset, Const(4));
                     Operand elemIndex = context.BitwiseAnd(context.ShiftRightU32(offset, Const(2)), Const(3));
 
@@ -127,7 +131,9 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
                 if (phys)
                 {
-                    Operand offset = context.ISubtract(GetSrcReg(context, srcA), Const(AttributeConsts.UserAttributeBase));
+                    // [re4-iface-v1] As EmitAld: Ra + imm11 + index * 4, not Ra alone for every component
+                    int delta = imm11 + index * 4 - AttributeConsts.UserAttributeBase;
+                    Operand offset = delta == 0 ? GetSrcReg(context, srcA) : context.IAdd(GetSrcReg(context, srcA), Const(delta));
                     Operand vecIndex = context.ShiftRightU32(offset, Const(4));
                     Operand elemIndex = context.BitwiseAnd(context.ShiftRightU32(offset, Const(2)), Const(3));
                     Operand invocationId = AttributeMap.HasInvocationId(context.TranslatorContext.Definitions.Stage, isOutput: true)

@@ -83,6 +83,13 @@ void vka_drv_fill(const vka_bstate *s, int nvn_stage, int bank, int pool, uint8_
 // shader's pool array and the handle field 4K: such a field keeps its pool-local ID and is counted, never wrapped into another pool's sampler)
 typedef struct { uint64_t tex_based, samp_based, tex_overflow, samp_overflow; } vka_pool_base_stats;
 void vka_pool_base_stats_get(vka_pool_base_stats *out);
+// [re4-iface-v1] Descriptor array elements (count > 1) the walk filled by repeating element 0, by binding kind and by
+// sampler kind (DMSH_VK_KIND_* under 32): the kinds whose element encoding is not proven in this path (a slot array's
+// index is a handle ID here, not a slot), counted loud and bounded instead of guessed. Kinds with a proven 8-byte
+// stride (the *_UBO / *_C2A handle arrays, SBUF_UBO's addresses) and the by-construction repeats (C1, SUPPORT,
+// DRVCB, the gmem segments, SHARED_SPILL, SAMP_ID, IMG_UBO's uniform-index mirror) are not counted
+typedef struct { uint64_t kind[32], skind[32]; } vka_desc_repeat_stats;
+void vka_desc_repeat_stats_get(vka_desc_repeat_stats *out);
 size_t vka_drv_size(int bank);
 // The handle the driver's c2 holds at byte off for a stage (nvn_mtl.m c2_handle), and a combined texture slot's handle (tex_slot_h: past slot 31 an image slot shares the word)
 uint64_t vka_c2_handle(const vka_bstate *s, int nvn_stage, unsigned off);
