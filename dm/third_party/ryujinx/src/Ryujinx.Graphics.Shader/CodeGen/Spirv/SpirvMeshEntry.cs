@@ -608,7 +608,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 SpvInstruction isVertex = context.ULessThan(tBool, word, U((uint)mesh.PrimitiveBaseWord));
                 SpvInstruction vertexValue = FromCopy(word, mesh.VertexChunkWords, mesh.MaxVertices, vertexSlots, vertexCopy, mesh.Planes);
                 SpvInstruction primValue = FromCopy(context.ISub(tU32, word, U((uint)mesh.PrimitiveBaseWord)), mesh.PrimitiveChunkWords, mesh.MaxPrimitives, primSlots, primCopy, mesh.PrimitivePlanes);
-                context.Return(context.Select(tU32, isVertex, vertexValue, primValue));
+                context.ReturnValue(context.Select(tU32, isVertex, vertexValue, primValue));
                 context.FunctionEnd();
             }
 
