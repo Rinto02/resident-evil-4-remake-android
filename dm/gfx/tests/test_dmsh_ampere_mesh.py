@@ -236,7 +236,7 @@ class Mesh(unittest.TestCase):
         (_, ops), res = self.translate(self.AOS, stage='ms', local=[32, 1, 1], mesh=[32, 16, 128, 0, 1, 2, 3])
         self.assertEqual([e[0] for e in ops[OP_ENTRY_POINT]], [MODEL_MESH])
         payload = [v for v in ops[OP_VARIABLE] if v[2] == SC_TASK_PAYLOAD]
-        self.assertEqual(len(payload), 1)   # the task read declares it; the AoS store never touches it
+        self.assertEqual(len(payload), 0)   # word-0 task read declares no payload; the AoS store never touches it
 
     def test_refused_outside_task_and_mesh(self):
         self.refused(program(stage(STAGE_STORE, PLANES, rb=0)), 'outside a task / mesh program', stage='vs')
