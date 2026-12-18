@@ -699,7 +699,7 @@ final class Ondevice {
         private void maybeResumeAfterGame() {
             if (!resumed || job == null) return;
             if (!"paused".equals(job.state()) || !"game".equals(job.reason())) { gamePausedResumedAt = -1; return; }
-            if (alive() || gameRunning(a) || Profile.missing(job.titleId(), job.name()) != null) return;
+            if (alive() || Profile.missing(job.titleId(), job.name()) != null) return;   // [re4-resume-v1] tick runs only while the launcher shows: a :game process left over is suspended
             if (!android.os.Environment.isExternalStorageManager() && !CopyPlan.inApp(AppStorage.root(a), job.dump().getPath())) return;
             long u = job.updated();
             if (u == gamePausedResumedAt) return;
@@ -1227,7 +1227,7 @@ final class Ondevice {
             // Android 13+: the progress notification needs the user's yes; the job runs either way (without it the notification shows only in the task manager)
             if (android.os.Build.VERSION.SDK_INT >= 33 && a.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
                 a.requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, ASK_NOTIFY);
-            a.startForegroundService(new Intent(a, PackService.class).setAction(PackService.ACTION_START).putExtra(PackService.EXTRA_JOB, j.file.getPath()));
+            a.startForegroundService(new Intent(a, PackService.class).setAction(PackService.ACTION_START).putExtra(PackService.EXTRA_JOB, j.file.getPath()).putExtra(PackService.EXTRA_USER_RESUME, true));   // [re4-resume-v1]
             if (!bound) bound = a.bindService(new Intent(a, PackService.class), this, 0);
             resumedAt = SystemClock.elapsedRealtime();
         }

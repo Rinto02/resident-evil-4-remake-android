@@ -59,6 +59,8 @@ public final class PackService extends Service {
     /** Go on anyway: the heat pause is lifted (PackPolicy) until the job stops in this service; EXTRA_FROM says who asked */
     static final String ACTION_GO_ON = "dev.nxnative.android.pack.GO_ON";
     static final String EXTRA_JOB = "job";
+    /** [re4-resume-v1] The launcher (foreground, so any :game process is suspended) asked to Resume: that process must not block the job again */
+    static final String EXTRA_USER_RESUME = "user_resume";
     /** ACTION_PAUSE's sender, for the logs (a job paused with reason "user"): notification, launcher or adb; missing = an intent from elsewhere */
     static final String EXTRA_FROM = "from";
     static final int MSG_REGISTER = 1, MSG_UNREGISTER = 2, MSG_STATE = 3, MSG_SURVEY = 4;
@@ -113,6 +115,7 @@ public final class PackService extends Service {
     private final Runnable watchdog = this::watchTool;
     private PrepareText.Failure failure;   // what the last step that failed said for the card (step() sets it with its reason; the worker thread only)
     private volatile boolean heatOverride;   // Go on anyway: the heat pause is lifted while this service runs the job
+    private volatile String gameOverrideJob;   // [re4-resume-v1] job file a launcher Resume unblocked despite a suspended :game process; cleared when a game actually starts
     private int batteryPct = 100, thermal;
     private boolean charging = true;
     private long lastNote, lastSave, lastSend;
@@ -179,6 +182,7 @@ public final class PackService extends Service {
             return START_STICKY;
         }
         if (ACTION_GAME_START.equals(action)) {
+            gameOverrideJob = null;
             String from = intent.getStringExtra(EXTRA_FROM);
             boolean running = worker != null && worker.isAlive();
             Job j = job;
@@ -198,6 +202,10 @@ public final class PackService extends Service {
         }
         String path = intent == null ? null : intent.getStringExtra(EXTRA_JOB);
         Job requested = path == null ? null : readJob(new File(path));
+        if (requested != null && intent != null && intent.getBooleanExtra(EXTRA_USER_RESUME, false)) {
+            gameOverrideJob = requested.file.getAbsolutePath();
+            stepLog(requested, "[re4-resume-v1] Resume from the launcher: a suspended game process does not block this job; finished shader results are kept");
+        }
         if (requested != null && (!"done".equals(requested.state()) || requested.apkChanged()) &&
                 !pending.contains(requested.file.getAbsolutePath())) {
             requested.endedAll();
@@ -220,7 +228,7 @@ public final class PackService extends Service {
             return START_NOT_STICKY;
         }
         if (worker != null) {
-            boolean forGame = "game".equals(PackPolicy.reason(batteryPct, charging, thermal, autoReason, heatOverride, Ondevice.gameRunning(this)));
+            boolean forGame = gameBlocks(job);
             if (forGame && !"game".equals(stopReason)) {
                 Job runningJob = job;
                 stepLog(runningJob, "pausing: game: a game is running; " + readings());
@@ -235,7 +243,7 @@ public final class PackService extends Service {
             if (intent != null) startForeground(job);
             return forGame ? START_NOT_STICKY : START_STICKY;
         }
-        if ("game".equals(PackPolicy.reason(batteryPct, charging, thermal, autoReason, heatOverride, Ondevice.gameRunning(this)))) {
+        if (gameBlocks(j)) {
             stepLog(j, "pausing: game: a game is running (" + (intent == null ? "sticky restart deferred" : "start deferred") + "); " + readings());
             j.state("paused", "game", null);
             j.reasonDetail(readings(), false);
@@ -263,6 +271,12 @@ public final class PackService extends Service {
         worker = new Thread(this::work, "nxpack-job");
         worker.start();
         return START_STICKY;
+    }
+
+    /** Whether a :game process blocks this job: not after a launcher Resume for it ([re4-resume-v1]), because the launcher in front means that game is suspended, not playing */
+    private boolean gameBlocks(Job j) {
+        return (j == null || !j.file.getAbsolutePath().equals(gameOverrideJob))
+                && "game".equals(PackPolicy.reason(batteryPct, charging, thermal, autoReason, heatOverride, Ondevice.gameRunning(this)));
     }
 
     private Job readJob(File file) {
@@ -549,7 +563,7 @@ public final class PackService extends Service {
             while ((i = j.next()) >= 0) {
                 if (!waitWhileAuto(j)) break;
                 if (!waitForLayer(j, Job.STEPS[i])) break;
-                if ("game".equals(PackPolicy.reason(batteryPct, charging, thermal, autoReason, heatOverride, Ondevice.gameRunning(this)))) {
+                if (gameBlocks(j)) {
                     stepLog(j, "pausing: game: a game is running; " + readings());
                     stopReason = "game";
                     break;

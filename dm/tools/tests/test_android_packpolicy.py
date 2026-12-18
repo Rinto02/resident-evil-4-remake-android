@@ -71,6 +71,12 @@ class Policy(unittest.TestCase):
         job = (REPO / 'android/app/src/ondevice/java/dev/nxnative/android/Job.java').read_text(encoding='utf-8')
         self.assertIn('PackService.pauseForGame(', ondev)
         self.assertIn('maybeResumeAfterGame();', ondev)
+        self.assertIn('EXTRA_USER_RESUME, true', ondev)   # [re4-resume-v1] launcher Resume unblocks a suspended :game process
+        self.assertNotIn('alive() || gameRunning(a)', ondev)
+        svc = SERVICE.read_text(encoding='utf-8')
+        self.assertIn('[re4-resume-v1]', svc)
+        self.assertIn('gameOverrideJob = null;', svc)   # a game actually starting blocks again
+        self.assertIn('private boolean gameBlocks(Job j)', svc)
         self.assertIn('!"game".equals(job.reason())', ondev)
         self.assertIn('pausePrepareIfRunning();', game)
         self.assertIn('"dev.nxnative.android.pack.GAME_START"', game)

@@ -33,6 +33,7 @@ jobs:
         run: |
           python3 dm/tools/tests/test_android_generated_profile.py -v
           python3 dm/tools/tests/test_android_ondemand.py -v
+          python3 dm/tools/tests/test_android_packpolicy.py -v
           python3 dm/gfx/tests/test_vk_per_vertex.py -v
           python3 dm/gfx/tools/test_shader_diag_census.py -v
           python3 dm/gfx/tests/test_vk_ubo_tables.py -v
