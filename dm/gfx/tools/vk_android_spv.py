@@ -330,12 +330,12 @@ def split_array_io(m, classes=(SC_INPUT, SC_OUTPUT)):
             v = m.new_id()
             m._insert_decl([4 << 16 | OP_VARIABLE, eptr, v, sc]); m.vars[v] = (eptr, sc)
             at = next(k for k, y in enumerate(m.ins) if y[0] & 0xffff == OP_DECORATE)
-            name = lit_string(f'dm_io{loc + i}')
-            m.ins.insert(at, [(2 + len(name)) << 16 | OP_NAME, v, *name])
             for d, vals in sorted(decos.items()):
                 if d == DEC_LOCATION:
                     vals = [loc + i]
                 m.ins.insert(at, [(3 + len(vals)) << 16 | OP_DECORATE, v, d, *vals])
+            name = lit_string(f'dm_io{loc + i}')   # after the decorations at the same index: the name lands before them (layout sections)
+            m.ins.insert(at, [(2 + len(name)) << 16 | OP_NAME, v, *name])
             m.decos[v] = {d: ([loc + i] if d == DEC_LOCATION else vals) for d, vals in decos.items()}
             m.names[v] = f'dm_io{loc + i}'
             vars_.append(v)
