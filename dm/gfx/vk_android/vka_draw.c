@@ -3422,7 +3422,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     } else if (dw) {
         if (ind) { VkBuffer b, cb; VkDeviceSize o, co; if (ind_peek(sh, ind, mdi, mdi_n, mdi_st, 0)) { g_skipped++; return; }
                    VRED_ONCE("indirect draws: outside vertex shaders, the driver segment's base instance (c0 + 0x644) reads the record's, not the GPU's");
-                   if (mdi_n) { if (mdi_ranges(ind, mdi, mdi_n, mdi_st, 16, &b, &o, &cb, &co)) PSQ(vk.vkCmdDrawIndirectCount(g_cb, b, o, cb, co, mdi_n, mdi_st)); else PSQ(mdi_cpu(0, ind, mdi, mdi_n, mdi_st));   // [re4-gpuprof-v3] MDI inside pstats }
+                   if (mdi_n) { if (mdi_ranges(ind, mdi, mdi_n, mdi_st, 16, &b, &o, &cb, &co)) PSQ(vk.vkCmdDrawIndirectCount(g_cb, b, o, cb, co, mdi_n, mdi_st)); else PSQ(mdi_cpu(0, ind, mdi, mdi_n, mdi_st)); }   // [re4-gpuprof-v3] MDI inside pstats
                    else { if (!addr_need(ind, 16, &b, &o, "indirect draw arguments") || (o & 3)) SKIPD(VKS_GUESTMEM, "indirect draw arguments at %#llx are not in placed guest RAM: skipped", (unsigned long long)ind);
                           PSQ(vk.vkCmdDrawIndirect(g_cb, b, o, 1, 16)); } }
         else {
@@ -3482,7 +3482,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
         } else if (!addr_need(di->ibuf, ind ? isz : isz * (uint64_t)(di->count > 0 ? di->count : 1), &ib, &io, "an index buffer") || io % isz) SKIPD(VKS_GUESTMEM, "index buffer at %#llx is not in placed guest RAM: skipped", (unsigned long long)di->ibuf);
         ib_bind(ib, io, it);
         if (ind) { VkBuffer b, cb; VkDeviceSize o, co; if (ind_peek(sh, ind, mdi, mdi_n, mdi_st, 1)) { g_skipped++; return; }
-                   if (mdi_n) { if (mdi_ranges(ind, mdi, mdi_n, mdi_st, 20, &b, &o, &cb, &co)) PSQ(vk.vkCmdDrawIndexedIndirectCount(g_cb, b, o, cb, co, mdi_n, mdi_st)); else PSQ(mdi_cpu(1, ind, mdi, mdi_n, mdi_st));   // [re4-gpuprof-v3] }
+                   if (mdi_n) { if (mdi_ranges(ind, mdi, mdi_n, mdi_st, 20, &b, &o, &cb, &co)) PSQ(vk.vkCmdDrawIndexedIndirectCount(g_cb, b, o, cb, co, mdi_n, mdi_st)); else PSQ(mdi_cpu(1, ind, mdi, mdi_n, mdi_st)); }   // [re4-gpuprof-v3]
                    else { if (!addr_need(ind, 20, &b, &o, "indirect draw arguments") || (o & 3)) SKIPD(VKS_GUESTMEM, "indirect draw arguments at %#llx are not in placed guest RAM: skipped", (unsigned long long)ind);
                           PSQ(vk.vkCmdDrawIndexedIndirect(g_cb, b, o, 1, 20)); } }
         else if (istart) {   // the run's first draw: indirect, its instance count raised by the draws that join
