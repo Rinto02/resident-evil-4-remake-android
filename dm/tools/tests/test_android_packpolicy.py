@@ -72,7 +72,8 @@ class Policy(unittest.TestCase):
         self.assertIn('PackService.pauseForGame(', ondev)
         self.assertIn('maybeResumeAfterGame();', ondev)
         self.assertIn('EXTRA_USER_RESUME, true', ondev)   # [re4-resume-v1] launcher Resume unblocks a suspended :game process
-        self.assertNotIn('alive() || gameRunning(a)', ondev)
+        resume = ondev[ondev.index('maybeResumeAfterGame() {'):] if 'maybeResumeAfterGame() {' in ondev else ondev[ondev.index('void maybeResumeAfterGame'):]
+        self.assertNotIn('alive() || gameRunning(a)', resume[:1200])   # a suspended :game must not block Resume (autoCodeUpdate's own guard is unrelated)
         svc = SERVICE.read_text(encoding='utf-8')
         self.assertIn('[re4-resume-v1]', svc)
         self.assertIn('gameOverrideJob = null;', svc)   # a game actually starting blocks again
