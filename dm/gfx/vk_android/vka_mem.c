@@ -887,6 +887,7 @@ int vka_gpu_addr(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off) 
 // Raw global memory's sink (dmsh_abi.h DMSH_GMEM_MAP_*, entry 0's words 6 and 7; vk_android_spv.py gmem_sink): the device address of a buffer of its own that the library's
 // branchless helpers load from and store to when an address lies in no pool, so such an access touches no guest memory (the translator's helpers skipped it in a branch).
 // The buffer is 16 KiB, the sink the 8 KiB-aligned address in it. Made once; 0 without buffer device addresses or when it could not be made (logged)
+static uint32_t *g_sink_map; static size_t g_sink_off;   // [re4-gmem-v1] the sink mapped when its memory allows: its store trace (vka_mem_sink_stats)
 uint64_t vka_mem_sink(void) {
     static uint64_t bda; static int tried;
     if (tried || !V.bda) return bda;
@@ -895,15 +896,36 @@ uint64_t vka_mem_sink(void) {
     VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 2 * VKA_GMEM_SINK_ALIGN, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT};
     if (vk.vkCreateBuffer(V.dev, &bi, NULL, &b)) { VRED("raw global memory sink: vkCreateBuffer failed"); return 0; }
     vk.vkGetBufferMemoryRequirements(V.dev, b, &mr);
-    uint32_t t = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+    // Host-visible and coherent when the device offers it beside device-local, so a store to the sink can be counted from the host
+    // ([re4-gmem-v1] vka_mem_sink_stats); the sink's loads still read zeros, as before
+    uint32_t t = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
+    if (t == UINT32_MAX) t = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
+    if (t == UINT32_MAX) t = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
     if (t == UINT32_MAX) t = vka_mem_type(mr.memoryTypeBits, 0, 0);
     VkMemoryAllocateFlagsInfo af = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
     VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &af, .allocationSize = mr.size, .memoryTypeIndex = t};
     if (t == UINT32_MAX || vk.vkAllocateMemory(V.dev, &ai, NULL, &mem)) { VRED("raw global memory sink: no memory"); vk.vkDestroyBuffer(V.dev, b, NULL); return 0; }
     vk.vkBindBufferMemory(V.dev, b, mem, 0);
     VkBufferDeviceAddressInfo bdi = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = b};
-    bda = vka_gmem_sink_at(vk.vkGetBufferDeviceAddress(V.dev, &bdi));   // 8 KiB aligned inside the buffer: its low word never reads as a hint (vka_gmem.h)
+    uint64_t raw = vk.vkGetBufferDeviceAddress(V.dev, &bdi);
+    bda = vka_gmem_sink_at(raw);   // 8 KiB aligned inside the buffer: its low word never reads as a hint (vka_gmem.h)
+    void *map = NULL;
+    int coherent = t < V.memp.memoryTypeCount && (V.memp.memoryTypes[t].propertyFlags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) == (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (coherent && vk.vkMapMemory && !vk.vkMapMemory(V.dev, mem, 0, 2 * VKA_GMEM_SINK_ALIGN, 0, &map) && map) {
+        memset(map, 0, 2 * VKA_GMEM_SINK_ALIGN);   // before any draw can store there: a nonzero word after this is a sink store
+        g_sink_map = map; g_sink_off = (size_t)(bda - raw);
+    }
     return bda;   // (kept for the process's life)
+}
+// [re4-gmem-v1] Whether raw accesses actually reached the sink in this run, as far as the host can see: the nonzero words from the sink
+// address to the buffer's end. A store in no pool lands there and shows; a load there reads zeros and leaves no trace, so zero words do
+// not prove no sink load happened (that needs shader instrumentation, a chain change). Counts only, for the scene line
+void vka_mem_sink_stats(char *out, size_t n) {
+    if (!n) return;
+    if (!g_sink_map) { snprintf(out, n, "gmem_sink_store_words=unmapped"); return; }
+    unsigned nz = 0;
+    for (size_t i = g_sink_off / 4; i < 2 * VKA_GMEM_SINK_ALIGN / 4; i++) nz += g_sink_map[i] != 0;
+    snprintf(out, n, "gmem_sink_store_words=%u", nz);
 }
 
 // The placed segments in address order (raw global memory's table, vka_draw.c gmem_map): at most max, the count returned.

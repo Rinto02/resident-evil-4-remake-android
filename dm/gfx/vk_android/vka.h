@@ -290,6 +290,7 @@ int vka_pool_bda(uint64_t addr, VkDeviceAddress *bda);   // the device address o
 void *vka_mem_mapped(size_t n);   // no placed maps: a mapped allocation as a segment where the driver maps it (the selftest on an emulator)
 int vka_mem_chunks(uint64_t *lo, uint64_t *hi, uint64_t *bda, int max);   // the placed segments by address (guest range and device address); the count
 uint64_t vka_mem_sink(void);   // raw global memory's sink for accesses in no pool (entry 0 of its table); 0 if none
+void vka_mem_sink_stats(char *out, size_t n);   // [re4-gmem-v1] the sink's store trace for the scene line: nonzero words past the sink address (a store there; a load leaves none), or unmapped
 uint64_t vka_mem_placed_bytes(uint64_t *peak);     // bytes of placed Vulkan memory now (and the peak)
 
 // ---------- Textures (vka_tex.c) ----------

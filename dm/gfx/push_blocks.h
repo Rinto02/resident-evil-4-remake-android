@@ -39,6 +39,8 @@ static inline int dm_push_replay_ok(int compute, uint32_t off, uint32_t n) {
 typedef struct { uint64_t accepted[2][DM_PUSH_BLOCKS_GFX], invalid[2]; } dm_push_stats;
 void dm_push_stats_get(dm_push_stats *out);
 // Bind side (vk_android/vka_bind.c): SBUF_UBO reg DM_PUSH_SBUF_UBO_REG walks by kind (0 graphics, 1 compute), the address word nonzero, zero, or the
-// record's offset outside the kind's logical size
-typedef struct { uint64_t seen[2], nonzero[2], zero[2], oob[2]; } dm_push_reg21_stats;
+// record's offset outside the kind's logical size. first[2][3]: of the nonzero addresses, one walk in 64 sampled for the class of the first word at the
+// bound address (0 unreadable, 1 zero, 2 nonzero; counts only, never the word or the address), so a c[24] address naming empty or absent memory is
+// told from one naming live data without a line a draw
+typedef struct { uint64_t seen[2], nonzero[2], zero[2], oob[2], first[2][3]; } dm_push_reg21_stats;
 void dm_push_reg21_stats_get(dm_push_reg21_stats *out);

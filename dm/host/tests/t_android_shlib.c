@@ -376,7 +376,23 @@ static void test_walk(void) {
     uint32_t w; memcpy(&w, d + DMSH_C2_TEX + 8, 4); CHECK(w == (7 | 3u << 20), "c2 combined slot 1");
     memcpy(&w, d + DMSH_C2_IMG + 16, 4); CHECK(w == 13, "c2 image slot 2");
     memcpy(&w, d + DMSH_C2_SAMP + 40, 4); CHECK(w == 11u << 20, "c2 sampler slot 5");
-    vka_drv_fill(&s, 1, 2, 1, d); memcpy(&w, d + DMSH_C2_TEX + 8, 4); CHECK(w == (7 | 3u << 20), "c2 of a pool reader holds the game's own IDs: %#x", w);
+    // [re4-pool-base-v1] a pool reader's c2 fields carry the bound pools' bases (tex 100, samp 200), as the walk's own IDs do; a non-pool
+    // reader's above held the game's own. Zero and all-ones fields stay, and a sampler base past the 12-bit field is counted, not wrapped
+    vka_pool_base_stats pb0, pb1; vka_pool_base_stats_get(&pb0);
+    s.tex[1][2] = 0xffffffffu; s.tex[1][3] = 24;
+    vka_drv_fill(&s, 1, 2, 1, d); memcpy(&w, d + DMSH_C2_TEX + 8, 4); CHECK(w == (107 | 203u << 20), "c2 of a pool reader holds based IDs: %#x", w);
+    memcpy(&w, d + DMSH_C2_IMG + 16, 4); CHECK(w == 113, "c2 image slot based: %u", w);
+    memcpy(&w, d + DMSH_C2_SAMP + 40, 4); CHECK(w == 211u << 20, "c2 sampler slot based: %#x", w);
+    memcpy(&w, d + DMSH_C2_SEPTEX + 16, 4); CHECK(w == 109, "c2 separate texture based: %u", w);
+    memcpy(&w, d + DMSH_C2_TEX + 16, 4); CHECK(w == 0xffffffffu, "c2 all-ones handle unbased: %#x", w);
+    memcpy(&w, d + DMSH_C2_TEX + 24, 4); CHECK(w == 124, "c2 sampler-0 field stays 0: %#x", w);
+    s.samp_base = 8192; vka_drv_fill(&s, 1, 2, 1, d);
+    memcpy(&w, d + DMSH_C2_SAMP + 40, 4); CHECK(w == 11u << 20, "c2 sampler past 12 bits keeps its local ID: %#x", w);
+    memcpy(&w, d + DMSH_C2_TEX + 8, 4); CHECK(w == (107 | 3u << 20), "c2 texture still based beside an unformable sampler: %#x", w);
+    s.samp_base = 200; vka_pool_base_stats_get(&pb1);
+    CHECK(pb1.tex_based > pb0.tex_based && pb1.samp_based > pb0.samp_based && pb1.samp_overflow > pb0.samp_overflow,
+          "pool-base counters: tex %llu samp %llu overflow %llu", (unsigned long long)(pb1.tex_based - pb0.tex_based),
+          (unsigned long long)(pb1.samp_based - pb0.samp_based), (unsigned long long)(pb1.samp_overflow - pb0.samp_overflow));
     s.push[0][4] = 0x5a; vka_drv_fill(&s, 0, DMSH_PUSH_BANK, 0, d); CHECK(d[4] == 0x5a && vka_drv_size(DMSH_PUSH_BANK) == DM_PUSH_SIZE_GFX, "push blocks");
     static uint8_t sup[65536]; vka_support_fill(sup, sizeof sup); float one; memcpy(&one, sup + 192 + 16 * 72, 4); CHECK(one == 1.0f && sup[0] == 0, "support buffer");
     CHECK(vka_vk_stage(1) == DMSH_VK_STAGE_FS && vka_vk_stage(2) == DMSH_VK_STAGE_GS && vka_nvn_stage(DMSH_VK_STAGE_TCS) == 3 && vka_nvn_stage(vka_vk_stage(4)) == 4, "stage maps");
@@ -464,6 +480,20 @@ static void test_push(void) {
     CHECK(after.seen[0] - before.seen[0] == 5 && after.nonzero[0] - before.nonzero[0] == 3 && after.zero[0] - before.zero[0] == 1 && after.oob[0] - before.oob[0] == 1
           && after.seen[1] - before.seen[1] == 3 && after.nonzero[1] - before.nonzero[1] == 2 && after.zero[1] - before.zero[1] == 0 && after.oob[1] - before.oob[1] == 1,
           "the reg21 proof counters by kind");
+    // The first word's class at a pushed address, sampled one walk in 64 (push_blocks.h): the addresses above are unreadable; 64 walks at a
+    // zero word and 64 at a nonzero one each take exactly one sample of their class
+    CHECK(after.first[0][0] - before.first[0][0] == 1 && after.first[1][0] - before.first[1][0] == 1, "reg21 first word unreadable, sampled");
+    dmsh_vk_bind fb = {.kind = DMSH_VK_KIND_SBUF_UBO, .desc = 7, .binding = 256, .count = 1, .reg = DM_PUSH_SBUF_UBO_REG, .off = 0x510};
+    dmsh_vk_entry fe = {.stage = DMSH_VK_STAGE_FS, .bind_count = 1};
+    uint32_t hw = 5 | 6u << 20; memcpy(g_mem + 0x10, &hw, 4); memset(g_mem + 0x80, 0, 4);
+    for (int c = 1; c <= 2; c++) {
+        a = c == 1 ? 0x10080 : 0x10010; memcpy(s.push[0] + 0x510, &a, 8);
+        dm_push_reg21_stats_get(&before);
+        for (int i = 0; i < 64; i++) vka_walk(&s, 1, &fe, &fb, DMSH_VK_SSBO_ALIGN, 64, rd, NULL, r, 16, NULL, why, sizeof why);
+        dm_push_reg21_stats_get(&after);
+        CHECK(after.first[0][c] - before.first[0][c] == 1, "reg21 first word class %d sampled once in 64: %llu", c,
+              (unsigned long long)(after.first[0][c] - before.first[0][c]));
+    }
     CHECK(VKA_BF_ATOMIC64 == 32 && !(VKA_BF_ATOMIC64 & (DMSH_VK_BF_RW | DMSH_VK_BF_ATOMIC | DMSH_VK_BF_FETCH1D | DMSH_VK_BF_NOSLOT | DMSH_VK_BF_SAMP_RAW | VKA_IMAGE_UNIFORM_INDEX)),
           "the atomic64 binding bit is 32 and free");
 }

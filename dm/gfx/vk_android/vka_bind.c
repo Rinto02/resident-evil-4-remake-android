@@ -60,14 +60,22 @@ static int samp_of(const vka_bstate *s, int st, const dmsh_vk_bind *b, unsigned 
 }
 
 // The [re4-push-v1] bind counters (push_blocks.h): a storage buffer address the game pushed, by kind. Any walking thread, counts only
-static _Atomic uint64_t g_reg21_seen[2], g_reg21_nonzero[2], g_reg21_zero[2], g_reg21_oob[2];
+static _Atomic uint64_t g_reg21_seen[2], g_reg21_nonzero[2], g_reg21_zero[2], g_reg21_oob[2], g_reg21_first[2][3];
 void dm_push_reg21_stats_get(dm_push_reg21_stats *out) {
     for (int k = 0; k < 2; k++) {
         out->seen[k] = atomic_load_explicit(&g_reg21_seen[k], memory_order_relaxed);
         out->nonzero[k] = atomic_load_explicit(&g_reg21_nonzero[k], memory_order_relaxed);
         out->zero[k] = atomic_load_explicit(&g_reg21_zero[k], memory_order_relaxed);
         out->oob[k] = atomic_load_explicit(&g_reg21_oob[k], memory_order_relaxed);
+        for (int c = 0; c < 3; c++) out->first[k][c] = atomic_load_explicit(&g_reg21_first[k][c], memory_order_relaxed);
     }
+}
+// The [re4-pool-base-v1] counters (vka_bind.h): c2 fields based for a pool reader, and sampler fields no 12-bit field can hold based
+static _Atomic uint64_t g_pool_tex_based, g_pool_samp_based, g_pool_samp_overflow;
+void vka_pool_base_stats_get(vka_pool_base_stats *out) {
+    out->tex_based = atomic_load_explicit(&g_pool_tex_based, memory_order_relaxed);
+    out->samp_based = atomic_load_explicit(&g_pool_samp_based, memory_order_relaxed);
+    out->samp_overflow = atomic_load_explicit(&g_pool_samp_overflow, memory_order_relaxed);
 }
 static int refuse(char *why, size_t n, const char *fmt, ...) {
     if (why && n) { va_list ap; va_start(ap, fmt); vsnprintf(why, n, fmt, ap); va_end(ap); }
@@ -111,7 +119,12 @@ int vka_walk(const vka_bstate *s, int st, const dmsh_vk_entry *e, const dmsh_vk_
                     if ((uint32_t)b->off + 8 > dm_push_logical_size(cs)) atomic_fetch_add_explicit(&g_reg21_oob[cs], 1, memory_order_relaxed);
                     else {
                         memcpy(&a, s->push[cs] + b->off, 8);
-                        atomic_fetch_add_explicit(a ? &g_reg21_nonzero[cs] : &g_reg21_zero[cs], 1, memory_order_relaxed);
+                        uint64_t nz = atomic_fetch_add_explicit(a ? &g_reg21_nonzero[cs] : &g_reg21_zero[cs], 1, memory_order_relaxed);
+                        if (a && rd && !(nz & 63)) {   // one in 64: the first word's class at the bound address (push_blocks.h), never its value
+                            uint32_t w = 0;
+                            int cls = !rd(ctx, a, &w, 4) ? 0 : w ? 2 : 1;
+                            atomic_fetch_add_explicit(&g_reg21_first[cs][cls], 1, memory_order_relaxed);
+                        }
                     }
                 } else if (!noslot) a = ubo_word(s, st, reg, b->off, 8, rd, ctx);
                 if (a) { r.what = VKA_R_BUF; r.addr = a; r.size = 0; }   // the size is not known: to the end of the chunk (the storage alignment below is the ordinary one)
@@ -190,6 +203,18 @@ static void c0_sample_rows(uint8_t *d, uint32_t samples) {
     memcpy(d + DMSH_C0_SAMPLE_TABLE, pos[l], DMSH_C0_SAMPLE_BYTES); memcpy(d + DMSH_C0_SAMPLE_INFO, info, sizeof info);
 }
 
+// One c2 handle word with the bound pools' bases in its fields ([re4-pool-base-v1] at vka_drv_fill): tex / samp say which fields the word holds
+static uint32_t c2_based(const vka_bstate *s, uint32_t h, int tex, int samp) {
+    if (!h || h == HANDLE_NONE) return h;
+    uint32_t t = h & 0xfffff, x = h >> 20;
+    if (tex && t && s->tex_base) { t += (uint32_t)s->tex_base; atomic_fetch_add_explicit(&g_pool_tex_based, 1, memory_order_relaxed); }
+    if (samp && x && s->samp_base) {
+        if (x + (uint32_t)s->samp_base <= 0xfff) { x += (uint32_t)s->samp_base; atomic_fetch_add_explicit(&g_pool_samp_based, 1, memory_order_relaxed); }
+        else atomic_fetch_add_explicit(&g_pool_samp_overflow, 1, memory_order_relaxed);   // unformable in 12 bits: pool-local stands, counted
+    }
+    return (t & 0xfffff) | x << 20;
+}
+
 size_t vka_drv_size(int bank) { return bank == DMSH_PUSH_BANK ? DM_PUSH_SIZE_GFX : DMSH_DRV_SIZE; }   // no stage here: a compute push segment is the graphics size with zeros past DM_PUSH_SIZE_CS
 void vka_drv_fill(const vka_bstate *s, int st, int bank, int pool, uint8_t *d) {
     if (bank == DMSH_PUSH_BANK) { memcpy(d, s->push[st == 5], DM_PUSH_SIZE_GFX); return; }
@@ -213,15 +238,23 @@ void vka_drv_fill(const vka_bstate *s, int st, int bank, int pool, uint8_t *d) {
             }
         }
     } else if (bank == 2) {
-        // A shader that reads the pools indexes them with the IDs it reads, which are the bound pool's own: its c2 holds the handles as the game bound them, without the bases
+        // [re4-pool-base-v1] A shader that reads the pools (set 1) indexes the host's one table per kind with the ID it extracts from a handle, so
+        // its c2 fields carry the bound pools' bases, as the host walk's own IDs do (ubo_tex_id / ubo_samp_id): pool-local, they named the first
+        // pool's registrations whenever the bound pool was a later one. A shader that reads no pool gets the game's own handles. The texture
+        // field is 20 bits and the pool ranges keep base + ID inside it (nvn_dpool.h reserves the all-ones ID past base 0); the sampler field is
+        // 12 bits while the host table holds 16K samplers (vka_tex.c bindless_init) and the shader's pool array 4K (DMSH_VK_POOL_SAMP_COUNT), so
+        // a based sampler ID past 0xFFF cannot be formed in the word at all: it keeps its pool-local ID, counted, never wrapped. A zero field and
+        // the all-ones "none" handle stay as they are (a based zero would name another pool's slot 0). Handles the shader reads from a uniform
+        // buffer or game memory are the game's own words and cannot be based here; the scene line counts pool draws under a nonzero base, which
+        // is where those still read pool-local
         const uint64_t *tx = s->tex[st], *im = s->img[st];
-        for (int r = 0; r < DMSH_C2_IMG_SLOTS; r++) { uint32_t ih = (uint32_t)im[r]; memcpy(d + DMSH_C2_IMG + DMSH_C2_ROW * r, &ih, 4); }
+        for (int r = 0; r < DMSH_C2_IMG_SLOTS; r++) { uint32_t ih = (uint32_t)im[r]; if (pool) ih = c2_based(s, ih, 1, 0); memcpy(d + DMSH_C2_IMG + DMSH_C2_ROW * r, &ih, 4); }
         for (int r = 0; r < DMSH_C2_TEX_SLOTS; r++) {   // a combined slot past 31 is written when it is bound and the image slot it shares is not
             if (r >= 32 && (!tx[r] || (r - 32 < DMSH_C2_IMG_SLOTS && im[r - 32]))) continue;
-            uint32_t v = (uint32_t)tx[r]; memcpy(d + DMSH_C2_TEX + DMSH_C2_ROW * r, &v, 4);
+            uint32_t v = (uint32_t)tx[r]; if (pool) v = c2_based(s, v, 1, 1); memcpy(d + DMSH_C2_TEX + DMSH_C2_ROW * r, &v, 4);
         }
-        for (int r = 0; r < DMSH_C2_SEP_SLOTS; r++) { uint64_t h = tx[DMSH_SEPTEX_SLOT0 + r]; uint32_t v = (uint32_t)h; memcpy(d + DMSH_C2_SEPTEX + DMSH_C2_ROW * r, &v, 4); }
-        for (int r = 0; r < DMSH_C2_SEP_SLOTS; r++) { uint64_t h = s->samp[st][r]; uint32_t v = (uint32_t)h; memcpy(d + DMSH_C2_SAMP + DMSH_C2_ROW * r, &v, 4); }
+        for (int r = 0; r < DMSH_C2_SEP_SLOTS; r++) { uint64_t h = tx[DMSH_SEPTEX_SLOT0 + r]; uint32_t v = (uint32_t)h; if (pool) v = c2_based(s, v, 1, 1); memcpy(d + DMSH_C2_SEPTEX + DMSH_C2_ROW * r, &v, 4); }
+        for (int r = 0; r < DMSH_C2_SEP_SLOTS; r++) { uint64_t h = s->samp[st][r]; uint32_t v = (uint32_t)h; if (pool) v = c2_based(s, v, 0, 1); memcpy(d + DMSH_C2_SAMP + DMSH_C2_ROW * r, &v, 4); }
     }
 }
 

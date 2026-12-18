@@ -73,8 +73,15 @@ int vka_walk(const vka_bstate *s, int nvn_stage, const dmsh_vk_entry *e, const d
              uint32_t ssbo_align, uint64_t dev_align, vka_read_fn rd, void *rd_ctx,
              vka_res *out, int max, int *uses_pool, char *why, size_t whyn);
 // Fills a driver segment as the GPU's driver would (nvn_mtl.m encode_args NVN_RB_DRV0 / DRV2 / PUSH): DMSH_DRV_SIZE bytes for banks 0 and 2, DM_PUSH_SIZE_GFX for the push bank (a compute stage's bytes past DM_PUSH_SIZE_CS are zero).
-// pool: the shader reads the pools (c2 then holds the handles without the pools' bases, as the game wrote them)
+// pool: the shader reads the pools (set 1, the host's one table per kind), so a c2 handle it extracts an ID from must carry the bound pool's base
+// ([re4-pool-base-v1], vka_bind.c): without it the ID indexes the first pool's registrations. A shader that reads no pool gets the game's own
+// pool-local handles, as the driver wrote them
 void vka_drv_fill(const vka_bstate *s, int nvn_stage, int bank, int pool, uint8_t *d);
+// The [re4-pool-base-v1] counters (vka_draw.c's scene line): c2 handle words a pool reader's fill based (texture / sampler fields), and sampler
+// fields whose base + ID passes the handle's 12 bits (the host table holds 16K samplers, the shader's pool array and the handle field 4K: such a
+// field keeps its pool-local ID and is counted, never wrapped into another pool's sampler)
+typedef struct { uint64_t tex_based, samp_based, samp_overflow; } vka_pool_base_stats;
+void vka_pool_base_stats_get(vka_pool_base_stats *out);
 size_t vka_drv_size(int bank);
 // The handle the driver's c2 holds at byte off for a stage (nvn_mtl.m c2_handle), and a combined texture slot's handle (tex_slot_h: past slot 31 an image slot shares the word)
 uint64_t vka_c2_handle(const vka_bstate *s, int nvn_stage, unsigned off);

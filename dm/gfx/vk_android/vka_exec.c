@@ -108,12 +108,14 @@ static void push_proof_log(const char *when) {
     uint64_t any = a.invalid[0] + a.invalid[1] + r.seen[0] + r.seen[1];
     for (int k = 0; k < 2; k++) for (int b = 0; b < DM_PUSH_BLOCKS_GFX; b++) any += a.accepted[k][b];
     if (!any) return;
-    VLOG("[re4-push-v1] %s: graphics blocks %llu/%llu/%llu/%llu/%llu/%llu invalid %llu, compute blocks %llu/%llu invalid %llu; reg21 graphics seen %llu nonzero %llu zero %llu oob %llu, compute seen %llu nonzero %llu zero %llu oob %llu",
+    VLOG("[re4-push-v1] %s: graphics blocks %llu/%llu/%llu/%llu/%llu/%llu invalid %llu, compute blocks %llu/%llu invalid %llu; reg21 graphics seen %llu nonzero %llu zero %llu oob %llu first unreadable/zero/nonzero %llu/%llu/%llu, compute seen %llu nonzero %llu zero %llu oob %llu first %llu/%llu/%llu (first word sampled 1 in 64)",
          when, (unsigned long long)a.accepted[0][0], (unsigned long long)a.accepted[0][1], (unsigned long long)a.accepted[0][2], (unsigned long long)a.accepted[0][3],
          (unsigned long long)a.accepted[0][4], (unsigned long long)a.accepted[0][5], (unsigned long long)a.invalid[0],
          (unsigned long long)a.accepted[1][0], (unsigned long long)a.accepted[1][1], (unsigned long long)a.invalid[1],
          (unsigned long long)r.seen[0], (unsigned long long)r.nonzero[0], (unsigned long long)r.zero[0], (unsigned long long)r.oob[0],
-         (unsigned long long)r.seen[1], (unsigned long long)r.nonzero[1], (unsigned long long)r.zero[1], (unsigned long long)r.oob[1]);
+         (unsigned long long)r.first[0][0], (unsigned long long)r.first[0][1], (unsigned long long)r.first[0][2],
+         (unsigned long long)r.seen[1], (unsigned long long)r.nonzero[1], (unsigned long long)r.zero[1], (unsigned long long)r.oob[1],
+         (unsigned long long)r.first[1][0], (unsigned long long)r.first[1][1], (unsigned long long)r.first[1][2]);
 }
 static _Atomic uint64_t g_fstart[64], g_fstart_f[64];   // when the replay began recording each frame's first submission (its number mod 64): the adaptive floor's spans
 static uint64_t g_job_frame; static int g_job_frame_set;   // the frame of the submission the worker replays (vka_exec_sub_frame)
@@ -151,7 +153,7 @@ void mtl_set_frame(uint64_t f) {
     { static int last; int v = VKA_ENV("DM_VK_QS_TRACE_DUMP", 0); if (v && v != last) vka_qtrace_dump(0); last = v; }   // diagnostic: the GPU-wait trace now, once per new value
     { static uint64_t pf; if (f >= pf + 300) { pf = f; push_proof_log("every 300 frames"); } }   // (not an exact frame: frames can skip; the first at frame 300)
     { static uint64_t sf; if (f >= sf + 300) { sf = f;   // [re4-scene-v1]: why a scene may still be missing work, in counts only (the pipeline queue and what its skipped records stand for, multi-draw paths, mesh, unbound storage, write logs); the queue's own zero line is in vka_pso.c
-          char a[512], b[768], c[192];
+          char a[512], b[1024], c[192];
           void vka_pso_scene_stats(char *, size_t), vka_draw_scene_stats(char *, size_t), vka_tex_scene_stats(char *, size_t);
           vka_pso_scene_stats(a, sizeof a); vka_draw_scene_stats(b, sizeof b); vka_tex_scene_stats(c, sizeof c);
           VLOG("[re4-scene-v1] frame %llu: %s; %s; %s", (unsigned long long)f, a, b, c); } }

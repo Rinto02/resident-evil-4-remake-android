@@ -5,7 +5,10 @@
 // ended it (file:line), the draws in it and the pass's attachments. Gaps between submissions and parts (the GPU waiting for recording) are left out.
 // Each step also names what ran in it (vka_gp_note from vka_draw / vka_dispatch): vertex, mesh and compute counts and the most used shaders (geometry key / pixel key,
 // with their draws or workgroups); a "by compute shader" line sums the dispatch steps' time by compute shader key (every dispatch ends in a full barrier: its own step).
-// It costs a stall per profiled frame (timestamps), nothing when off (one cached switch read per submission).
+// It costs a stall per profiled frame (timestamps), nothing when off (one cached switch read per submission). With DM_VK_GPUPROF unset, a
+// bounded default profiles a slow frame instead ([re4-gpuprof-v1]): at most one frame in 300, only while the recent GPU frame time passes
+// 50 ms, and at most 6 such blocks a run, so a scene at a few frames a second names its costly passes without a switch set by hand and a
+// fast game pays nothing. DM_VK_GPUPROF=0 turns even that off; a set value is taken as before, unbounded
 // DM_VK_GPUPROF_SPLIT=n (live, 0 = off): in the profiled frame only, a render pass is ended after every n draws (vka_exec.c chunk_check) and the next draw opens it again over
 // the same targets (loadOp LOAD, as DM_VK_CHUNK_PASS does), so each step holds n draws (one with n = 1) and the frame's draws get a GPU time each. A pass cannot be timed
 // inside on a tiler (its draws run bin by bin), so this is the per-draw split. Each split adds the pass's load and store (and on a tiler a binning pass) to its step: the
@@ -226,8 +229,14 @@ void vka_gp_sub_begin(VkCommandBuffer cb, uint64_t frame) {
     if (g_state == 1 && frame != g_frame) { g_state = 2; vka_gp_active = 0; g_cb = VK_NULL_HANDLE; }
     if (g_state == 2 && vka_done() >= g_fence) { report(); g_state = 0; }
     if (g_state == 0) {
-        int every = VKA_ENV("DM_VK_GPUPROF", 0);
+        static int auto_reports;   // [re4-gpuprof-v1] the bounded default's blocks this run
+        int every = VKA_ENV("DM_VK_GPUPROF", -1);
+        if (every < 0) {   // unset: one slow frame in 300, at most 6 blocks (the header comment)
+            if (auto_reports >= 6 || frame < 9 || mtl_gpu_ms(frame - 9) <= 50) return;
+            every = 300;
+        }
         if (every <= 0 || frame == g_frame || (g_last_frame && frame < g_last_frame + (uint64_t)every) || !init()) return;
+        if (VKA_ENV("DM_VK_GPUPROF", -1) < 0) auto_reports++;
         g_state = 1; g_frame = g_last_frame = frame; g_n = 0; vka_gp_active = 1; g_pass_new = 0; memset(&g_w, 0, sizeof g_w);
         g_split = VKA_ENV("DM_VK_GPUPROF_SPLIT", 0); if (g_split < 0) g_split = 0;
         g_reset(cb, g_qp, 0, NQ);

@@ -59,6 +59,8 @@ static uint64_t g_skip_dev[VKS_N];   // the skips the warning counts by cause (v
 // multi-draws by path (mdi_ranges / mdi_cpu below)
 static _Atomic uint64_t g_sc_skip_ord, g_sc_skip_ind, g_sc_skip_mdi, g_sc_mesh, g_sc_storage_unbound, g_sc_storage_noslot;
 static _Atomic uint64_t g_sc_storage_null, g_sc_storage_addr, g_sc_storage_other, g_sc_storage_sparse_null;   // [re4-storage-v1] the unbound split by reason (stage_writes): nothing bound there / an address not in placed guest RAM / the rest
+static _Atomic uint64_t g_sc_pool_draws, g_sc_pool_nonzero_base;   // [re4-pool-base-v1] draws/dispatches reading the pools, and of those under a nonzero bound base (where a handle from a uniform buffer or game memory still reads pool-local: vka_bind.c)
+static _Atomic int g_sc_tex_base, g_sc_samp_base;                  // the last bound pools' bases (OP_SET_TEX_POOL / OP_SET_SAMP_POOL)
 static _Atomic uint32_t g_sc_skip_mdi_max;
 static _Atomic uint64_t g_sc_mdi_gpu, g_sc_mdi_cpu, g_sc_mdi_fb_unres, g_sc_mdi_fb_split, g_sc_mdi_fb_count, g_sc_mdi_fb_align;
 
@@ -164,6 +166,7 @@ int vka_state_op(vka_dstate *d, uint32_t op, const void *a) {
     if (op != OP_BIND_UBO && op != OP_BIND_UBO_SMALL) { d->bind_gen++; }
     switch (op) {
     case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: { int tex = op == OP_SET_TEX_POOL, b = nvn_dpool_base(((const p_set_pool *)a)->pool, tex); if (tex) d->b.tex_base = b; else d->b.samp_base = b;
+        atomic_store_explicit(tex ? &g_sc_tex_base : &g_sc_samp_base, b, memory_order_relaxed);   // [re4-pool-base-v1] the scene line's bases
         for (int st = 0; st < VKA_NSTAGE; st++) d->s_tex[st] = vka_stamp();
         break; }
     case OP_BIND_PROGRAM: { const p_bind_program *b = a; int stages = b->stages;
@@ -1981,6 +1984,7 @@ static int bind_sets(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], cons
         g_w.w[k] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = VKA_GS_CLAIM_BINDING, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &g_w.bi[k]};
     }
     if (sh[0] && sh[0]->memu == 2 && bp == VK_PIPELINE_BIND_POINT_GRAPHICS) memu_bind_arena();   // a mesh draw through compute: the arena it draws (vka_memu_draw.inc)
+    if (any_pool) { SC_INC(g_sc_pool_draws); if (d->b.tex_base || d->b.samp_base) SC_INC(g_sc_pool_nonzero_base); }   // [re4-pool-base-v1]
     if (g_sets_dry) { g_dry_pool = any_pool; return 1; }   // DM_VK_INSTANCE: the writes only (sets_push binds them)
     return sets_push(lay, bp, any_pool);
 }
@@ -4172,15 +4176,21 @@ void vka_dispatch_stats(vka_dispatch_counts *out) { *out = g_disp; }
 void vka_draw_scene_stats(char *out, size_t n) {
     if (!n) return;
     #define SC(c) (unsigned long long)atomic_load_explicit(&(c), memory_order_relaxed)
+    vka_pool_base_stats pb; vka_pool_base_stats_get(&pb);   // [re4-pool-base-v1]
+    char sink[48]; vka_mem_sink_stats(sink, sizeof sink);   // [re4-gmem-v1]
     snprintf(out, n, "skip_ordinary=%llu skip_indirect=%llu skip_mdi_first=%llu skip_mdi_max=%u mesh_draws=%llu storage_unbound=%llu storage_noslot=%llu "
              "storage_null=%llu storage_addr=%llu storage_sparse_null=%llu storage_other=%llu "
              "mdi_gpu=%llu mdi_cpu=%llu mdi_fb_unresolved=%llu mdi_fb_split=%llu mdi_fb_count=%llu mdi_fb_align=%llu mdi_resolved=%llu mdi_dropped=%llu "
-             "mdi_cpu_zero=%llu mdi_cpu_unreadable=%llu mdi_ineligible=%llu mdi_ineligible_dropped=%llu draws=%llu dispatches=%llu skipped=%llu",
+             "mdi_cpu_zero=%llu mdi_cpu_unreadable=%llu mdi_ineligible=%llu mdi_ineligible_dropped=%llu draws=%llu dispatches=%llu skipped=%llu "
+             "pool_tex_base=%d pool_samp_base=%d pool_draws=%llu pool_nonzero_base=%llu c2_tex_based=%llu c2_samp_based=%llu c2_samp_overflow=%llu %s",
              SC(g_sc_skip_ord), SC(g_sc_skip_ind), SC(g_sc_skip_mdi), atomic_load_explicit(&g_sc_skip_mdi_max, memory_order_relaxed),
              SC(g_sc_mesh), SC(g_sc_storage_unbound), SC(g_sc_storage_noslot),
              SC(g_sc_storage_null), SC(g_sc_storage_addr), SC(g_sc_storage_sparse_null), SC(g_sc_storage_other),
              SC(g_sc_mdi_gpu), SC(g_sc_mdi_cpu), SC(g_sc_mdi_fb_unres), SC(g_sc_mdi_fb_split), SC(g_sc_mdi_fb_count), SC(g_sc_mdi_fb_align),
-             SC(g_sc_mdi_resolved), SC(g_sc_mdi_dropped), SC(g_sc_mdi_cpu_zero), SC(g_sc_mdi_cpu_unread), SC(g_sc_mdi_inelig), SC(g_sc_mdi_inelig_dropped), (unsigned long long)g_draws, (unsigned long long)g_dispatches, (unsigned long long)g_skipped);
+             SC(g_sc_mdi_resolved), SC(g_sc_mdi_dropped), SC(g_sc_mdi_cpu_zero), SC(g_sc_mdi_cpu_unread), SC(g_sc_mdi_inelig), SC(g_sc_mdi_inelig_dropped), (unsigned long long)g_draws, (unsigned long long)g_dispatches, (unsigned long long)g_skipped,
+             atomic_load_explicit(&g_sc_tex_base, memory_order_relaxed), atomic_load_explicit(&g_sc_samp_base, memory_order_relaxed),
+             SC(g_sc_pool_draws), SC(g_sc_pool_nonzero_base),
+             (unsigned long long)pb.tex_based, (unsigned long long)pb.samp_based, (unsigned long long)pb.samp_overflow, sink);
     #undef SC
 }
 void vka_draw_stats(uint64_t *draws, uint64_t *skipped, uint64_t *dispatches, uint64_t *pipelines) {
