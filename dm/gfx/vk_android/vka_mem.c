@@ -941,7 +941,7 @@ int nvn_sparse_runs(uint64_t *lo, uint64_t *hi, uint64_t *phys, int32_t *cls, in
 uint64_t vka_gmem_gen(void) {
     return vka_mem_gen() * 0x9E3779B97F4A7C15ull ^ nvn_sparse_gen() * 0xC2B2AE3D27D4EB4Full ^
            (uint64_t)(VKA_ENV("DM_VK_GMEM_VPOOL", 1) != 0) * 0x165667B19E3779F9ull ^
-           (uint64_t)(uint32_t)VKA_ENV("DM_VK_GMEM_PLACE_ALL_MB", 1280) * 0x27D4EB2F165667C5ull ^
+           (uint64_t)(uint32_t)VKA_ENV("DM_VK_GMEM_PLACE_ALL_MB", 1536) * 0x27D4EB2F165667C5ull ^
            (uint64_t)(uint32_t)VKA_ENV("DM_VK_GMEM_PLACE_MB", 384);
 }
 // The placed segments with a device address, by address, at most max: the count; *more when segments were left out
@@ -970,7 +970,7 @@ int vka_mem_chunks(uint64_t *lo, uint64_t *hi, uint64_t *bda, int max) {
     }
     // [re4-gmem-v3] Place the physical backing of mapped runs raw loads would otherwise read as sink zeros, lowest
     // virtual address first (the runs arrive sorted; the buffer region sorts before the high texture region), under a
-    // cumulative cap on the run bytes this path newly covers. DM_VK_GMEM_PLACE_ALL_MB (default 1280) places every
+    // cumulative cap on the run bytes this path newly covers. DM_VK_GMEM_PLACE_ALL_MB (default 1536) places every
     // storage class, compressible texture pages (0x120/0x140) included: [re4-gmem-v2] placed buffer-class (0x100) runs
     // only (DM_VK_GMEM_PLACE_MB, default 384) and the rest still read the sink, so a material record or a texel block a
     // raw load reaches through a compressible mapping shaded black with correct geometry. PLACE_ALL_MB=0 is that old
@@ -982,9 +982,13 @@ int vka_mem_chunks(uint64_t *lo, uint64_t *hi, uint64_t *bda, int max) {
     static _Atomic uint64_t g_gmem_placed_bytes[2]; static _Atomic int g_gmem_placed_runs[2];
     int placed_runs_now[2] = {0, 0}; uint64_t placed_bytes_now[2] = {0, 0};
     int place_all = 0;
-    uint64_t cap = vka_gmem_place_cap(VKA_ENV("DM_VK_GMEM_PLACE_ALL_MB", 1280), VKA_ENV("DM_VK_GMEM_PLACE_MB", 384), &place_all);
-    for (int i = 0; i < nb && cap; i++) {
+    uint64_t cap = vka_gmem_place_cap(VKA_ENV("DM_VK_GMEM_PLACE_ALL_MB", 1536), VKA_ENV("DM_VK_GMEM_PLACE_MB", 384), &place_all);
+    // [re4-gmem-v4] buffer-class runs first, then texture/other: CI30 hit the 1280 MiB cap with 114 MiB of
+    // buffer-class sink left (lighting/material records read zeros, textured-but-dark Leon) while 942 MiB of
+    // texture-class was placed; cap raised to 1536 and buffer priority means sink, if any, is texture-class
+    for (int pass = 0; pass < 2 && cap; pass++) for (int i = 0; i < nb; i++) {
         if (!vka_gmem_place_eligible(bcls[i], place_all)) continue;
+        if ((bcls[i] == 0x100) != (pass == 0)) continue;
         uint64_t len = bhi[i] - blo[i];
         uint64_t covered = vka_gmem_coverage(bphys[i], len, bcls[i], alo, ahi, abda, na);
         if (covered >= len) continue;
@@ -1037,7 +1041,7 @@ int vka_mem_chunks(uint64_t *lo, uint64_t *hi, uint64_t *bda, int max) {
                             (uint64_t)atomic_load_explicit(&g_gmem_placed_runs[1], memory_order_relaxed),
                             sink[0] >> 10, sink[1] >> 10, sink[2] >> 10, cap >> 20 | (uint64_t)place_all << 32};
         if (memcmp(cur, last, sizeof cur) && nlog < 96) { memcpy(last, cur, sizeof cur); nlog++;
-            VLOG("[re4-gmem-v3] raw global table: %d entries (%d placed segments, %d virtual-pool pieces of %d mapped runs, %d runs with sink %.3f MiB (buffer %llu + texture/other %llu + tail/table %llu = %llu sink bytes, target 0), placed by this path buffer %d runs %.1f MiB + texture/other %d runs %.1f MiB in all (%d+%d runs %.1f+%.1f MiB now, cap %.0f MiB %s), %d overlap-dropped, %d past the table; DM_VK_GMEM_VPOOL, DM_VK_GMEM_PLACE_ALL_MB, DM_VK_GMEM_PLACE_MB)",
+            VLOG("[re4-gmem-v4] raw global table: %d entries (%d placed segments, %d virtual-pool pieces of %d mapped runs, %d runs with sink %.3f MiB (buffer %llu + texture/other %llu + tail/table %llu = %llu sink bytes, target 0), placed by this path buffer %d runs %.1f MiB + texture/other %d runs %.1f MiB in all (%d+%d runs %.1f+%.1f MiB now, cap %.0f MiB %s), %d overlap-dropped, %d past the table; DM_VK_GMEM_VPOOL, DM_VK_GMEM_PLACE_ALL_MB, DM_VK_GMEM_PLACE_MB)",
                  n, na, nv - dropped > 0 ? nv - dropped : 0, total, sink_runs, sink_total / 1048576.0,
                  (unsigned long long)sink[0], (unsigned long long)sink[1], (unsigned long long)sink[2],
                  (unsigned long long)sink_total,
