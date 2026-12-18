@@ -393,6 +393,17 @@ static void test_walk(void) {
     CHECK(pb1.tex_based > pb0.tex_based && pb1.samp_based > pb0.samp_based && pb1.samp_overflow > pb0.samp_overflow,
           "pool-base counters: tex %llu samp %llu overflow %llu", (unsigned long long)(pb1.tex_based - pb0.tex_based),
           (unsigned long long)(pb1.samp_based - pb0.samp_based), (unsigned long long)(pb1.samp_overflow - pb0.samp_overflow));
+    // [re4-pool-base-v2] a based texture ID at or past the reserved all-ones 0xFFFFF becomes 0xFFFFF, counted, never wrapped
+    // into another pool's texture; the last usable ID (0xFFFFE) still bases, and the sampler field beside it still bases
+    s.tex_base = 0xffff0; s.tex[1][3] = 0x20 | 3u << 20;   // 0x20 + 0xFFFF0 wraps past 0xFFFFF
+    vka_pool_base_stats_get(&pb0); vka_drv_fill(&s, 1, 2, 1, d); vka_pool_base_stats_get(&pb1);
+    memcpy(&w, d + DMSH_C2_TEX + 24, 4);
+    CHECK(w == (0xfffffu | 203u << 20) && pb1.tex_overflow > pb0.tex_overflow,
+          "c2 texture past 0xFFFFF is the none ID, counted: %#x overflow +%llu", w, (unsigned long long)(pb1.tex_overflow - pb0.tex_overflow));
+    s.tex[1][3] = 0xe | 3u << 20;   // 0xE + 0xFFFF0 = 0xFFFFE, the last usable ID
+    vka_drv_fill(&s, 1, 2, 1, d); memcpy(&w, d + DMSH_C2_TEX + 24, 4);
+    CHECK(w == (0xffffeu | 203u << 20), "c2 texture at 0xFFFFE still based: %#x", w);
+    s.tex_base = 100;
     s.push[0][4] = 0x5a; vka_drv_fill(&s, 0, DMSH_PUSH_BANK, 0, d); CHECK(d[4] == 0x5a && vka_drv_size(DMSH_PUSH_BANK) == DM_PUSH_SIZE_GFX, "push blocks");
     static uint8_t sup[65536]; vka_support_fill(sup, sizeof sup); float one; memcpy(&one, sup + 192 + 16 * 72, 4); CHECK(one == 1.0f && sup[0] == 0, "support buffer");
     CHECK(vka_vk_stage(1) == DMSH_VK_STAGE_FS && vka_vk_stage(2) == DMSH_VK_STAGE_GS && vka_nvn_stage(DMSH_VK_STAGE_TCS) == 3 && vka_nvn_stage(vka_vk_stage(4)) == 4, "stage maps");

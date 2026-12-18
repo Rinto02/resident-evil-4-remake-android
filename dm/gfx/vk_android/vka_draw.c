@@ -64,57 +64,79 @@ static _Atomic int g_sc_tex_base, g_sc_samp_base;                  // the last b
 static _Atomic uint32_t g_sc_skip_mdi_max;
 static _Atomic uint64_t g_sc_mdi_gpu, g_sc_mdi_cpu, g_sc_mdi_fb_unres, g_sc_mdi_fb_split, g_sc_mdi_fb_count, g_sc_mdi_fb_align;
 
-// [re4-hangdraw-v1] Every recorded draw and dispatch, with its segment, part and shader keys (vka_hangdraw.h), so a GPU hang names
-// the stuck part's shaders and not only its segment-local draw range. exec sets the segment at a segment's begin and the part after
-// each cut (chunk); the push is one ring write a recorded draw, the dump runs once at a hang
+// [re4-hangdraw-v2] Every recorded draw and dispatch, with its segment, part and shader keys (vka_hangdraw.h), so a GPU hang
+// names the stuck submission's shaders and not only its segment-local draw range. exec sets the segment at a segment's begin
+// and the part after each cut (chunk); the push is one ring write a recorded draw, the dump runs once at a hang. The dump is
+// in fence order from the first fence not done (exec sorts the in-flight slots; slot order named later submissions first and
+// buried the stuck one): the compute predecessors recorded before that submission first (they wrote its indirect counts and
+// storage), then every in-flight submission's aggregate over all its ring entries, with the first one's entries listed
 static vkhd_ring g_hd;
 static uint64_t g_hd_segment;
 static uint32_t g_hd_part = 1;
 void vka_hangdraw_segment(uint64_t segment, unsigned slot) { (void)slot; g_hd_segment = segment; g_hd_part = 1; }
 void vka_hangdraw_part(uint32_t part) { g_hd_part = part; }
-void vka_hangdraw_dump(unsigned slot, uint64_t segment, uint32_t part, uint64_t frame, uint64_t fence, uint32_t part_draws) {
-    enum { HD_MAX = 128 };
-    static vkhd_ent out[HD_MAX];
-    uint32_t found = vkhd_collect(&g_hd, segment, part, out, HD_MAX);
-    uint32_t shown = found < HD_MAX ? found : HD_MAX;
-    VRED("[re4-hangdraw-v1] slot %u segment %llu part %u (frame %llu, fence %llu): %u recorded draws/dispatches in the ring for this part"
-         " (the part held %u draw records; skipped draws and a wrapped ring leave fewer), distinct vs=%u fs=%u gs=%u task=%u mesh=%u cs=%u"
-         " among the %u shown%s",
-         slot, (unsigned long long)segment, part, (unsigned long long)frame, (unsigned long long)fence, found, part_draws,
-         vkhd_distinct(out, shown, offsetof(vkhd_ent, vs)), vkhd_distinct(out, shown, offsetof(vkhd_ent, fs)),
-         vkhd_distinct(out, shown, offsetof(vkhd_ent, gs)), vkhd_distinct(out, shown, offsetof(vkhd_ent, task)),
-         vkhd_distinct(out, shown, offsetof(vkhd_ent, mesh)), vkhd_distinct(out, shown, offsetof(vkhd_ent, cs)), shown,
-         found > shown ? " (the rest not named: set DM_VK_CHUNK=65 and DM_VK_CHUNK_PASS=65 for a short part)" : "");
-    for (uint32_t i = 0; i < shown; i++) {
-        char b[320];
-        vkhd_describe(&out[i], b, sizeof b);
-        VRED("[re4-hangdraw-v1] segment %llu part %u %u/%u: %s", (unsigned long long)segment, part, i + 1, found, b);
-    }
-    if (!found) VRED("[re4-hangdraw-v1] no ring entries for segment %llu part %u: the ring wrapped past it, or its draws were all skipped",
-                     (unsigned long long)segment, part);
+static void hd_agg_log(const char *what, const vkhd_agg *a) {
+    VRED("[re4-hangdraw-v2] %s: %u entries (%u draws, %u dispatches, %u indirect, %u GPU indirect-count mdi_max_sum=%llu mdi_max_max=%u, "
+         "%u bary_gs), direct verts=%llu groups=%llu, distinct vs=%u fs=%u gs=%u task=%u mesh=%u cs=%u, %u shader pairs",
+         what, a->found, a->draws, a->dispatches, a->indirect, a->mdi, (unsigned long long)a->mdi_max, a->mdi_max_max, a->bary,
+         (unsigned long long)a->verts, (unsigned long long)a->groups,
+         a->distinct[0], a->distinct[1], a->distinct[2], a->distinct[3], a->distinct[4], a->distinct[5], a->pairs);
+    for (uint32_t i = 0; i < VKHD_TOP && a->top[i].n; i++)
+        VRED("[re4-hangdraw-v2] %s top%u: %016llx/%016llx x%u (indirect %u, mdi_max_sum=%llu, bary_gs %u, direct verts=%llu)",
+             what, i + 1, (unsigned long long)a->top[i].a, (unsigned long long)a->top[i].b, a->top[i].n, a->top[i].ind,
+             (unsigned long long)a->top[i].mdi_max, a->top[i].bary, (unsigned long long)a->top[i].verts);
 }
-// A lost device (frame 3068's hang): the part timestamps cannot be read (vkGetQueryPoolResults on a lost device is not called), so
-// no stuck part can be named. The earliest in-flight segment's ring entries are dumped instead, oldest first, every part: the GPU
-// stopped in or after that segment, and its first draws are the shortest list a bisect can work from. An observation, not proof of
-// which draw faulted: later segments may already have been recorded, and the ring may have wrapped past the segment
-void vka_hangdraw_dump_segment(unsigned slot, uint64_t segment, uint64_t frame, uint64_t fence) {
-    enum { HD_MAX = 128 };
-    static vkhd_ent out[HD_MAX];
-    uint32_t found = vkhd_collect(&g_hd, segment, 0, out, HD_MAX);
-    uint32_t shown = found < HD_MAX ? found : HD_MAX;
-    VRED("[re4-hangdraw-v1] device lost, no part timestamps read: earliest in-flight slot %u segment %llu (frame %llu, fence %llu): %u recorded draws/dispatches in the ring for this segment, oldest first, distinct vs=%u fs=%u gs=%u task=%u mesh=%u cs=%u among the %u shown%s",
-         slot, (unsigned long long)segment, (unsigned long long)frame, (unsigned long long)fence, found,
-         vkhd_distinct(out, shown, offsetof(vkhd_ent, vs)), vkhd_distinct(out, shown, offsetof(vkhd_ent, fs)),
-         vkhd_distinct(out, shown, offsetof(vkhd_ent, gs)), vkhd_distinct(out, shown, offsetof(vkhd_ent, task)),
-         vkhd_distinct(out, shown, offsetof(vkhd_ent, mesh)), vkhd_distinct(out, shown, offsetof(vkhd_ent, cs)), shown,
-         found > shown ? " (the rest not named: the segment held more than the dump shows)" : "");
-    for (uint32_t i = 0; i < shown; i++) {
-        char b[320];
-        vkhd_describe(&out[i], b, sizeof b);
-        VRED("[re4-hangdraw-v1] segment %llu part %u %u/%u: %s", (unsigned long long)segment, out[i].part, i + 1, found, b);
+void vka_hangdraw_dump_order(uint64_t first_fence, const vka_hangdraw_sub *subs, unsigned n, int lost) {
+    enum { HD_SHOW = 128, HD_PRED_SHOW = 32 };
+    static vkhd_ent out[VKHD_N];
+    if (!n) { VRED("[re4-hangdraw-v2] %s: no in-flight submission to dump from first-not-done fence %llu (every slot done or unrecorded)",
+                   lost ? "device lost, no part timestamps read" : "no progress", (unsigned long long)first_fence); return; }
+    VRED("[re4-hangdraw-v2] %s: %u in-flight submission%s in fence order from first-not-done fence %llu; aggregates cover every ring "
+         "entry, entries listed for the first submission and the last compute predecessors only (an observation, not proof of which draw faulted)",
+         lost ? "device lost, no part timestamps read" : "no progress", n, n == 1 ? "" : "s", (unsigned long long)first_fence);
+    {   // the compute predecessors of the first not-done submission, aggregate over all of them in the ring
+        uint32_t found = vkhd_collect_before(&g_hd, subs[0].segment, out, VKHD_N);
+        uint32_t kept = found < VKHD_N ? found : VKHD_N;
+        vkhd_agg a; vkhd_aggregate(out, kept, &a);
+        char what[128];
+        snprintf(what, sizeof what, "compute predecessors before segment %llu (%u in ring)", (unsigned long long)subs[0].segment, found);
+        hd_agg_log(what, &a);
+        uint32_t from = kept > HD_PRED_SHOW ? kept - HD_PRED_SHOW : 0;
+        for (uint32_t i = from; i < kept; i++) {
+            char b[320]; vkhd_describe(&out[i], b, sizeof b);
+            VRED("[re4-hangdraw-v2] predecessor %u/%u segment %llu part %u: %s", i + 1, found,
+                 (unsigned long long)out[i].segment, out[i].part, b);
+        }
+        if (!found) VRED("[re4-hangdraw-v2] no compute predecessors in the ring before segment %llu: none recorded, or the ring wrapped past them",
+                         (unsigned long long)subs[0].segment);
     }
-    if (!found) VRED("[re4-hangdraw-v1] no ring entries for segment %llu: the ring wrapped past it, or its draws were all skipped",
-                     (unsigned long long)segment);
+    uint64_t tot_entries = 0, tot_mdi = 0, tot_verts = 0;
+    for (unsigned i = 0; i < n; i++) {
+        const vka_hangdraw_sub *u = &subs[i];
+        uint32_t found = vkhd_collect(&g_hd, u->segment, u->part, out, VKHD_N);
+        uint32_t kept = found < VKHD_N ? found : VKHD_N;
+        vkhd_agg a; vkhd_aggregate(out, kept, &a);
+        tot_entries += a.found; tot_mdi += a.mdi_max; tot_verts += a.verts;
+        char what[192];
+        if (u->part) snprintf(what, sizeof what, "fence-order %u/%u slot %u segment %llu part %u (frame %llu, fence %llu, part held %u draw records)",
+                              i + 1, n, u->slot, (unsigned long long)u->segment, u->part, (unsigned long long)u->frame,
+                              (unsigned long long)u->fence, u->part_draws);
+        else snprintf(what, sizeof what, "fence-order %u/%u slot %u segment %llu whole (frame %llu, fence %llu)",
+                      i + 1, n, u->slot, (unsigned long long)u->segment, (unsigned long long)u->frame, (unsigned long long)u->fence);
+        hd_agg_log(what, &a);
+        if (!found) VRED("[re4-hangdraw-v2] no ring entries for segment %llu%s: the ring wrapped past it, or its draws were all skipped",
+                         (unsigned long long)u->segment, u->part ? " part" : "");
+        if (i) continue;   // entries listed for the first not-done submission only; the rest are aggregate-only
+        uint32_t shown = kept < HD_SHOW ? kept : HD_SHOW;
+        for (uint32_t j = 0; j < shown; j++) {
+            char b[320]; vkhd_describe(&out[j], b, sizeof b);
+            VRED("[re4-hangdraw-v2] segment %llu part %u %u/%u: %s", (unsigned long long)u->segment, out[j].part, j + 1, found, b);
+        }
+        if (found > shown) VRED("[re4-hangdraw-v2] segment %llu: %u entries past the %u listed are in the aggregate above, not named",
+                                (unsigned long long)u->segment, found - shown, shown);
+    }
+    VRED("[re4-hangdraw-v2] fence-order total: %llu entries in %u submission%s, mdi_max_sum=%llu, direct verts=%llu",
+         (unsigned long long)tot_entries, n, n == 1 ? "" : "s", (unsigned long long)tot_mdi, (unsigned long long)tot_verts);
 }
 static _Atomic uint64_t g_sc_mdi_resolved, g_sc_mdi_dropped, g_sc_mdi_cpu_zero, g_sc_mdi_cpu_unread, g_sc_mdi_inelig, g_sc_mdi_inelig_dropped;
 #define SC_INC(c) atomic_fetch_add_explicit(&(c), 1, memory_order_relaxed)
@@ -2874,6 +2896,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     }
     if (!d->inited) vka_dstate_reset(d);
     uint64_t mdi = dw ? dw->mdi_cnt : di->mdi_cnt; int mdi_i = dw ? dw->mdi_i : di->mdi_i; uint32_t mdi_n = 0, mdi_st = 0;
+    uint64_t mdi_gpu0 = atomic_load_explicit(&g_sc_mdi_gpu, memory_order_relaxed);   // [re4-hangdraw-v2] a GPU indirect-count recorded by this draw moves it
     if (mdi && vka_mdi_gpu(di != NULL, dw ? dw->mdi_n : di->mdi_n, dw ? dw->mdi_stride : di->mdi_stride)) {   // made whole at its first record, the count read by the GPU
         if (mdi_i) return;   // (vka_exec.c passes the later records over)
         mdi_n = dw ? dw->mdi_n : di->mdi_n; mdi_st = dw ? dw->mdi_stride : di->mdi_stride;
@@ -3339,7 +3362,8 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     vka_fgui_draw_log(mesh ? 0 : sh[0] ? sh[0]->key : 0, sh[1] ? sh[1]->key : 0, R.nci && R.cim[0] ? R.cim[0]->serial : 0);   // DM_FG_UI_T2T_LOG
     // The draw
     uint32_t inst = (uint32_t)((dw ? dw->instances : di->instances) > 0 ? (dw ? dw->instances : di->instances) : 1), binst = d->b.base_instance;
-    if (vka_gp_active) vka_gp_note(mesh ? 'm' : 'v', mesh ? sh[7]->key : sh[0] ? sh[0]->key : 0, sh[1] ? sh[1]->key : 0, mesh ? (ind ? 0 : (uint64_t)dw->count) : (uint64_t)(dw ? dw->count : di->count) * inst);
+    if (vka_gp_active) vka_gp_note(mesh ? 'm' : 'v', mesh ? sh[7]->key : sh[0] ? sh[0]->key : 0, sh[1] ? sh[1]->key : 0,
+                                   ind ? 0 : mesh ? (uint64_t)dw->count : (uint64_t)(dw ? dw->count : di->count) * inst, ind != 0, mdi_n, bary_gs_draw);   // [re4-gpuprof-v2] an indirect draw's vertices are the GPU's: work 0, mdi_max names the bound
     // DM_VK_GPUPROF_PSTATS: the draw call inside a pipeline statistics query of the profiled frame (vka_gprof.c)
     #define PSQ(call) do { int q_ = vka_gp_active ? vka_gp_draw_begin(g_cb, sh[0] ? sh[0]->key : 0, sh[1] ? sh[1]->key : 0, (uint32_t)(vp.width < 0 ? -vp.width : vp.width), \
                                                                     (uint32_t)(vp.height < 0 ? -vp.height : vp.height), \
@@ -3460,7 +3484,8 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     g_draws++; if (mesh || memu_e) SC_INC(g_sc_mesh);
     vkhd_push(&g_hd, g_hd_segment, g_slot, g_hd_part, VKHD_DRAW, ind != 0, sh[0] ? sh[0]->key : 0, sh[1] ? sh[1]->key : 0,
               sh[2] ? sh[2]->key : 0, sh[6] ? sh[6]->key : 0, sh[7] ? sh[7]->key : 0, 0,
-              (uint32_t)(dw ? dw->count : di->count), inst);   // [re4-hangdraw-v1]
+              (uint32_t)(dw ? dw->count : di->count), inst,
+              mdi_n && atomic_load_explicit(&g_sc_mdi_gpu, memory_order_relaxed) != mdi_gpu0 ? mdi_n : 0, bary_gs_draw);   // [re4-hangdraw-v2] mdi_max only for a GPU indirect-count actually recorded (mdi_ranges), not a CPU fallback
     if (icand && !istart && !RUN.open) { if (inst_snap(&g_ia, p, i_ib, i_io, i_it, di, d)) g_ia.mark = vka_enc_total(); } else g_ia.valid = 0;   // a run may start from this draw
     PT(8);
     if (vka_nan_on() >= 2 && vka_nan_split(R.cim, R.nci)) vka_rp_end();   // DM_VK_NANSCAN=2: a scan inside the game's pass
@@ -4138,7 +4163,7 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
     if (lg) VLOG("dispatch %llu: %016llx groups %d,%d,%d%s local %u,%u,%u shared %u flags %#x%s", di, (unsigned long long)sh[5]->key, dp->x, dp->y, dp->z, dp->ind ? " (indirect)" : "",
                  sh[5]->e->local[0], sh[5]->e->local[1], sh[5]->e->local[2], sh[5]->e->shared, sh[5]->e->flags, skip ? " SKIPPED" : "");
     if (skip) { vka_barrier(g_cb); g_dispatches++; return; }
-    if (vka_gp_active) vka_gp_note('c', sh[5]->key, 0, dp->ind ? 0 : (uint64_t)(dp->x > 0 ? dp->x : 0) * (uint64_t)(dp->y > 0 ? dp->y : 0) * (uint64_t)(dp->z > 0 ? dp->z : 0));
+    if (vka_gp_active) vka_gp_note('c', sh[5]->key, 0, dp->ind ? 0 : (uint64_t)(dp->x > 0 ? dp->x : 0) * (uint64_t)(dp->y > 0 ? dp->y : 0) * (uint64_t)(dp->z > 0 ? dp->z : 0), dp->ind != 0, 0, 0);
     vka_rw_pre(g_cb);   // DM_VK_RANGE_WATCH
     first_store_record(writes, first_count);
     vka_crumb(g_cb, CR_DISPATCH, sh[5]->key);   // DM_VK_CRUMBS=2
@@ -4165,7 +4190,7 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
               dp->ind || dp->x <= 0 || dp->y <= 0 || dp->z <= 0 ? 0
                   : (uint32_t)((uint64_t)dp->x * (uint64_t)dp->y * (uint64_t)dp->z > 0xffffffffull ? 0xffffffffull
                                                                                                    : (uint64_t)dp->x * (uint64_t)dp->y * (uint64_t)dp->z),
-              1);   // [re4-hangdraw-v1]
+              1, 0, 0);   // [re4-hangdraw-v2]
     g_dispatches++;
 }
 void vka_dispatch_stats(vka_dispatch_counts *out) { *out = g_disp; }
@@ -4182,7 +4207,7 @@ void vka_draw_scene_stats(char *out, size_t n) {
              "storage_null=%llu storage_addr=%llu storage_sparse_null=%llu storage_other=%llu "
              "mdi_gpu=%llu mdi_cpu=%llu mdi_fb_unresolved=%llu mdi_fb_split=%llu mdi_fb_count=%llu mdi_fb_align=%llu mdi_resolved=%llu mdi_dropped=%llu "
              "mdi_cpu_zero=%llu mdi_cpu_unreadable=%llu mdi_ineligible=%llu mdi_ineligible_dropped=%llu draws=%llu dispatches=%llu skipped=%llu "
-             "pool_tex_base=%d pool_samp_base=%d pool_draws=%llu pool_nonzero_base=%llu c2_tex_based=%llu c2_samp_based=%llu c2_samp_overflow=%llu %s",
+             "pool_tex_base=%d pool_samp_base=%d pool_draws=%llu pool_nonzero_base=%llu c2_tex_based=%llu c2_samp_based=%llu c2_tex_overflow=%llu c2_samp_overflow=%llu %s",
              SC(g_sc_skip_ord), SC(g_sc_skip_ind), SC(g_sc_skip_mdi), atomic_load_explicit(&g_sc_skip_mdi_max, memory_order_relaxed),
              SC(g_sc_mesh), SC(g_sc_storage_unbound), SC(g_sc_storage_noslot),
              SC(g_sc_storage_null), SC(g_sc_storage_addr), SC(g_sc_storage_sparse_null), SC(g_sc_storage_other),
@@ -4190,7 +4215,7 @@ void vka_draw_scene_stats(char *out, size_t n) {
              SC(g_sc_mdi_resolved), SC(g_sc_mdi_dropped), SC(g_sc_mdi_cpu_zero), SC(g_sc_mdi_cpu_unread), SC(g_sc_mdi_inelig), SC(g_sc_mdi_inelig_dropped), (unsigned long long)g_draws, (unsigned long long)g_dispatches, (unsigned long long)g_skipped,
              atomic_load_explicit(&g_sc_tex_base, memory_order_relaxed), atomic_load_explicit(&g_sc_samp_base, memory_order_relaxed),
              SC(g_sc_pool_draws), SC(g_sc_pool_nonzero_base),
-             (unsigned long long)pb.tex_based, (unsigned long long)pb.samp_based, (unsigned long long)pb.samp_overflow, sink);
+             (unsigned long long)pb.tex_based, (unsigned long long)pb.samp_based, (unsigned long long)pb.tex_overflow, (unsigned long long)pb.samp_overflow, sink);
     #undef SC
 }
 void vka_draw_stats(uint64_t *draws, uint64_t *skipped, uint64_t *dispatches, uint64_t *pipelines) {

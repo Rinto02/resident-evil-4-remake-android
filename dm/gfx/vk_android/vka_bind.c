@@ -71,10 +71,11 @@ void dm_push_reg21_stats_get(dm_push_reg21_stats *out) {
     }
 }
 // The [re4-pool-base-v1] counters (vka_bind.h): c2 fields based for a pool reader, and sampler fields no 12-bit field can hold based
-static _Atomic uint64_t g_pool_tex_based, g_pool_samp_based, g_pool_samp_overflow;
+static _Atomic uint64_t g_pool_tex_based, g_pool_samp_based, g_pool_tex_overflow, g_pool_samp_overflow;
 void vka_pool_base_stats_get(vka_pool_base_stats *out) {
     out->tex_based = atomic_load_explicit(&g_pool_tex_based, memory_order_relaxed);
     out->samp_based = atomic_load_explicit(&g_pool_samp_based, memory_order_relaxed);
+    out->tex_overflow = atomic_load_explicit(&g_pool_tex_overflow, memory_order_relaxed);
     out->samp_overflow = atomic_load_explicit(&g_pool_samp_overflow, memory_order_relaxed);
 }
 static int refuse(char *why, size_t n, const char *fmt, ...) {
@@ -207,7 +208,13 @@ static void c0_sample_rows(uint8_t *d, uint32_t samples) {
 static uint32_t c2_based(const vka_bstate *s, uint32_t h, int tex, int samp) {
     if (!h || h == HANDLE_NONE) return h;
     uint32_t t = h & 0xfffff, x = h >> 20;
-    if (tex && t && s->tex_base) { t += (uint32_t)s->tex_base; atomic_fetch_add_explicit(&g_pool_tex_based, 1, memory_order_relaxed); }
+    if (tex && t && s->tex_base) {
+        // [re4-pool-base-v2] The texture field is 20 bits and 0xFFFFF is the reserved all-ones "none" ID (nvn_dpool.h): a
+        // based ID at or past it cannot be formed in the word. It becomes 0xFFFFF and is counted, never wrapped into
+        // another pool's texture (the mask below wrapped it silently, as the sampler field did before its own guard)
+        if (s->tex_base < 0 || t + (uint32_t)s->tex_base >= 0xfffff) { t = 0xfffff; atomic_fetch_add_explicit(&g_pool_tex_overflow, 1, memory_order_relaxed); }
+        else { t += (uint32_t)s->tex_base; atomic_fetch_add_explicit(&g_pool_tex_based, 1, memory_order_relaxed); }
+    }
     if (samp && x && s->samp_base) {
         if (x + (uint32_t)s->samp_base <= 0xfff) { x += (uint32_t)s->samp_base; atomic_fetch_add_explicit(&g_pool_samp_based, 1, memory_order_relaxed); }
         else atomic_fetch_add_explicit(&g_pool_samp_overflow, 1, memory_order_relaxed);   // unformable in 12 bits: pool-local stands, counted

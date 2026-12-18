@@ -6,7 +6,7 @@
 #if defined(__ANDROID__)
 #include "vka.h"
 #include "vka_hangparts.h"
-#include "vka_hangdraw.h"   // [re4-hangdraw-v1] the stuck part's shaders, and the hang record's accumulated counts
+#include "vka_hangdraw.h"   // [re4-hangdraw-v2] the stuck part's shaders, and the hang record's accumulated counts
 #include "../nvn/nvn_mtl.h"
 #include "../nvn/nvn_timestamp.h"
 #include "vka_present_rot.h"
@@ -649,43 +649,69 @@ int mtl_gpu_done(uint64_t f, uint64_t *t1) {
 }
 
 void vka_perf_thread(int nice);   // vka_perf.c
-// After a hang that did not lose the device: for each submission still in flight, which of its parts the GPU started and finished (the parts' timestamp queries with
-// their availability), and the draws each held. The part named is where the GPU is stuck; vkGetQueryPoolResults on a lost device is not called (Turnip faulted in other
-// calls on one), so this runs for the no-progress hang only. Read without a lock: the replay thread may still be recording (a diagnostic)
-void vka_exec_hang_parts(void) {
-    if (g_ts_ok != 1) { VLOG("GPU hang: no part timestamps on this queue, so the stuck part cannot be named"); return; }
+// The in-flight submissions in fence order from the first fence not done ([re4-hangdraw-v2]): a slot whose fence is that fence
+// or later, plus the slot being recorded (its handed parts are in flight under its reserved fence, or the next fence when none
+// is reserved; its slot fence is the previous submission's). Slot order buried the stuck submission among later ones, and the
+// earliest segment is not the earliest fence when a submission was parked at a GPU wait. Host memory only
+static unsigned hang_subs(uint64_t fence, vka_hangdraw_sub *subs) {
+    unsigned n = 0;
     for (unsigned k = 0; k < VKA_NSLOT; k++) {
-        if (!g_slot_ts[k]) continue;
+        if (!g_slot_seq[k]) continue;   // no timestamp requirement: the ring dump stands without part timestamps
+        uint64_t eff = g_slot[k].fence;
+        if (k == g_slot_k && g_rc_rec) eff = g_cur_fence ? g_cur_fence : vka_fence_last() + 1;
+        if (eff < fence) continue;   // done already, or never handed to the queue
+        subs[n++] = (vka_hangdraw_sub){k, g_slot_seq[k], g_slot[k].frame, eff, 0, 0};
+    }
+    for (unsigned i = 1; i < n; i++) {   // fence order, then segment (one fence, several segment cuts)
+        vka_hangdraw_sub u = subs[i]; unsigned j = i;
+        while (j && (subs[j - 1].fence > u.fence || (subs[j - 1].fence == u.fence && subs[j - 1].segment > u.segment))) { subs[j] = subs[j - 1]; j--; }
+        subs[j] = u;
+    }
+    return n;
+}
+// After a hang that did not lose the device: for each submission still in flight, in fence order from the first fence not
+// done, which of its parts the GPU started and finished (the parts' timestamp queries with their availability), and the draws
+// each held. The first not-done submission's stuck part is dumped from the hangdraw ring with its compute predecessors; the
+// later submissions are aggregate-only (the GPU has not reached them). vkGetQueryPoolResults on a lost device is not called
+// (Turnip faulted in other calls on one), so this runs for the no-progress hang only. Read without a lock: the replay thread
+// may still be recording (a diagnostic)
+void vka_exec_hang_parts(uint64_t fence) {
+    vka_hangdraw_sub subs[VKA_NSLOT];
+    unsigned n = hang_subs(fence, subs);
+    if (g_ts_ok != 1) {
+        VLOG("GPU hang: no part timestamps on this queue, so the stuck part cannot be named");
+        vka_hangdraw_dump_order(fence, subs, n, 0);
+        return;
+    }
+    for (unsigned i = 0; i < n; i++) {
+        unsigned k = subs[i].slot;
         vkhp_in in; memset(&in, 0, sizeof in);
         in.np = g_slot_parts[k]; if (in.np > VKHP_MAX) in.np = VKHP_MAX;
-        for (uint32_t i = 0; i < in.np; i++) {
+        for (uint32_t j = 0; j < in.np; j++) {
             uint64_t r[2];
             for (int e = 0; e < 2; e++) {
                 r[0] = r[1] = 0;
-                qf.get(V.dev, g_qp, k * QPS + 2 * i + e, 1, sizeof r, r, sizeof r, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
-                if (r[1]) { if (e) in.bottom[i] = 1; else in.top[i] = 1; }
+                qf.get(V.dev, g_qp, k * QPS + 2 * j + e, 1, sizeof r, r, sizeof r, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+                if (r[1]) { if (e) in.bottom[j] = 1; else in.top[j] = 1; }
             }
-            in.draws[i] = g_part_draws[k][i];
+            in.draws[j] = g_part_draws[k][j];
         }
         char b[220]; vkhp_describe(&in, b, sizeof b);
-        VRED("GPU hang: slot %u (frame %llu, fence %llu): %s", k, (unsigned long long)g_slot_frame[k], (unsigned long long)g_slot[k].fence, b);
+        VRED("GPU hang: fence-order %u/%u slot %u (frame %llu, fence %llu): %s", i + 1, n, k,
+             (unsigned long long)subs[i].frame, (unsigned long long)subs[i].fence, b);
         int stuck = vkhp_stuck(&in);
-        if (stuck >= 0) vka_hangdraw_dump(k, g_slot_seq[k], (uint32_t)stuck + 1, g_slot_frame[k], g_slot[k].fence, in.draws[stuck]);   // [re4-hangdraw-v1] its shaders
+        if (!i && stuck >= 0) { subs[i].part = (uint32_t)stuck + 1; subs[i].part_draws = in.draws[stuck]; }   // [re4-hangdraw-v2] its shaders, listed
     }
+    vka_hangdraw_dump_order(fence, subs, n, 0);
 }
-// A lost device: no timestamp query is read (Turnip faulted in other calls on one), so the stuck part cannot be named. The earliest
-// in-flight segment is dumped from the hangdraw ring instead (vka_hangdraw_dump_segment): a slot whose fence is the first not done
-// or later, or the slot being recorded (its handed parts are in flight under a stale fence). Earliest by segment number (g_slot_seq).
-// fence is the first fence not done (hang_declare's at + 1). Host memory only: nothing goes to the driver
+// A lost device: no timestamp query is read (Turnip faulted in other calls on one), so the stuck part cannot be named. The
+// in-flight submissions are dumped from the hangdraw ring in fence order from the first fence not done instead, every part,
+// with the first one's compute predecessors. fence is the first fence not done (hang_declare's at + 1). Host memory only:
+// nothing goes to the driver
 void vka_exec_hang_lost(uint64_t fence) {
-    unsigned best = VKA_NSLOT;
-    for (unsigned k = 0; k < VKA_NSLOT; k++) {
-        if (!g_slot_ts[k] || !g_slot_seq[k]) continue;
-        if (g_slot[k].fence < fence && k != g_slot_k) continue;   // done already, or never handed to the queue
-        if (best == VKA_NSLOT || g_slot_seq[k] < g_slot_seq[best]) best = k;
-    }
-    if (best == VKA_NSLOT) { VRED("[re4-hangdraw-v1] device lost: no in-flight segment to dump (every slot done or unrecorded)"); return; }
-    vka_hangdraw_dump_segment(best, g_slot_seq[best], g_slot_frame[best], g_slot[best].fence);
+    vka_hangdraw_sub subs[VKA_NSLOT];
+    unsigned n = hang_subs(fence, subs);
+    vka_hangdraw_dump_order(fence, subs, n, 1);
 }
 // What each recent submission held, by fence, for the [RED] lines of a GPU hang (vka_dev.c hang_declare): every submission from the first one not done (fence) on, with
 // how long before the hang it was handed to the queue (a device loss leaves the timeline unreadable: fence is then the first after the last one published done)
@@ -906,7 +932,7 @@ void vka_rp_sub_begin(void) {
     if (!cont) { uint64_t tp0 = now_ns(); vka_tex_prepare(g_cb, g_cur_fence ? g_cur_fence : vka_fence_last() + 1); g_t_prep += now_ns() - tp0;
                  vka_barrier(g_cb); }   // the re-uploads of CPU-written textures before the submission's draws read them
     vka_draw_sub_begin(g_cb, k);
-    vka_hangdraw_segment(g_n_sub, k);   // [re4-hangdraw-v1] this segment's identity for the ring (g_slot_seq[k] names it at a hang)
+    vka_hangdraw_segment(g_n_sub, k);   // [re4-hangdraw-v2] this segment's identity for the ring (g_slot_seq[k] names it at a hang)
     { void vka_pso_pause(int on); vka_pso_pause(0); }   // the game submits: resumed (mtl_drain paused the pipeline threads)
     g_chunk_draws = VKA_ENV("DM_VK_CHUNK", 600);   // live: from the next submission
     g_nx = 0; g_chunk_d0 = g_stat_draws;
@@ -1061,7 +1087,7 @@ static void chunk(void) {
     vka_qtrace(QT_PART, S.serial, g_cur_fence, 0, part, 0, 0, 0, NULL);
     g_cb = next; vka_gbar_cb(g_cb);
     vka_draw_cb_switch(g_cb); vka_gp_part(g_cb);
-    vka_hangdraw_part((uint32_t)g_nx + 1);   // [re4-hangdraw-v1] the part now being recorded (segment-local)
+    vka_hangdraw_part((uint32_t)g_nx + 1);   // [re4-hangdraw-v2] the part now being recorded (segment-local)
     vka_crumb(g_cb, CR_PART_BEGIN, 0);
     g_chunk_d0 = g_stat_draws; g_n_chunks++;
 }

@@ -939,16 +939,16 @@ void vka_device_lost(const char *what) {
 static _Atomic int g_fault_reported;
 static void *hang_exit_main(void *arg) { (void)arg; pthread_setname_np(pthread_self(), "vk-hang"); dm_host_shutdown("GPU hang"); return NULL; }
 void vka_exec_hang_report(uint64_t fence);   // vka_exec.c: what the stuck submission held
-void vka_exec_hang_parts(void);   // vka_exec.c: which part of each submission in flight the GPU is in (not on a lost device)
-void vka_exec_hang_lost(uint64_t fence);   // vka_exec.c: a lost device's earliest in-flight segment from the hangdraw ring (no timestamps read)
+void vka_exec_hang_parts(uint64_t fence);   // vka_exec.c: which part of each submission in flight the GPU is in, fence order from the first not done (not on a lost device)
+void vka_exec_hang_lost(uint64_t fence);   // vka_exec.c: a lost device's in-flight submissions from the hangdraw ring, fence order (no timestamps read)
 static void hang_declare(uint64_t want, uint64_t at, double s, const char *what) {
     if (atomic_exchange(&g_hung, 1)) return;
     VRED("GPU hang: %s; fence %llu not reached in %.1f s (the timeline at %llu, %llu handed to the queue, %llu reserved): nothing more is submitted, every fence reads as done",
          what, (unsigned long long)want, s, (unsigned long long)at, (unsigned long long)vka_fence_queued(), (unsigned long long)vka_fence_last());
     vka_exec_hang_report(at + 1);
     vka_gate_hang_report();   // (the gates' state: whether one held the GPU)
-    if (!strstr(what, "-4")) vka_exec_hang_parts();   // (the device still answers: which parts the GPU started and finished)
-    else vka_exec_hang_lost(at + 1);   // (a lost device: no timestamp is read; the earliest in-flight segment's shaders instead)
+    if (!strstr(what, "-4")) vka_exec_hang_parts(at + 1);   // (the device still answers: which parts the GPU started and finished)
+    else vka_exec_hang_lost(at + 1);   // (a lost device: no timestamp is read; the in-flight submissions' shaders in fence order instead)
     if (strstr(what, "-4") && !atomic_exchange(&g_fault_reported, 1)) fault_report();   // (a lost device: the driver may know where the GPU faulted)
     if (!VKA_ENV("DM_VK_HANG_EXIT", 1)) { VRED("GPU hang: DM_VK_HANG_EXIT=0, the game runs on without the GPU"); return; }
     VRED("GPU hang: the host exits (DM_VK_HANG_EXIT=0 runs on without the GPU)");

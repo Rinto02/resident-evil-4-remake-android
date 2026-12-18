@@ -437,7 +437,7 @@ extern int vka_gp_active;
 int vka_gp_split(void);   // DM_VK_GPUPROF_SPLIT of the frame being profiled, 0 when none is
 void vka_gp_mark(VkCommandBuffer cb, const char *file, int line);
 void vka_gp_pass(const char *desc);
-void vka_gp_note(char k, uint64_t key, uint64_t pkey, uint64_t work);   // DM_VK_GPUPROF: a draw ('v' / 'm') or dispatch ('c') in the open step
+void vka_gp_note(char k, uint64_t key, uint64_t pkey, uint64_t work, int ind, uint32_t mdi_max, int bary);   // DM_VK_GPUPROF: a draw ('v' / 'm') or dispatch ('c') in the open step; work is direct vertices/workgroups (0 indirect), mdi_max a GPU indirect-count's bound, bary behind the synthetic barycentric geometry shader ([re4-gpuprof-v2])
 int vka_gp_draw_begin(VkCommandBuffer cb, uint64_t vs, uint64_t fs, uint32_t w, uint32_t h, uint64_t ib, uint32_t cnt, int32_t bv, float vx);   // DM_VK_GPUPROF_PSTATS: a draw call's pipeline statistics query (-1 = none)
 void vka_gp_draw_end(VkCommandBuffer cb, int q);
 void vka_gp_part(VkCommandBuffer cb);
@@ -664,12 +664,14 @@ void vka_pso_trim(void);   // called by the replay thread between submissions
 void vka_rp_end(void);
 int vka_rp_split_ok(const p_set_rt *rt, int has_rt);
 void vka_draw_cb_switch(VkCommandBuffer cb);
-// [re4-hangdraw-v1] The recorded draws/dispatches ring (vka_draw.c, vka_hangdraw.h): exec names the segment at its begin and the part
-// after each cut, and at a hang asks for the stuck part's shaders. Segment and part are segment-local (a cut at a wait restarts both)
+// [re4-hangdraw-v2] The recorded draws/dispatches ring (vka_draw.c, vka_hangdraw.h): exec names the segment at its begin and the part
+// after each cut, and at a hang hands the in-flight submissions over in fence order from the first fence not done. Segment and
+// part are segment-local (a cut at a wait restarts both); part 0 is the whole segment (a lost device, whose part timestamps
+// cannot be read, or a stuck part no timestamp named)
+typedef struct { unsigned slot; uint64_t segment, frame, fence; uint32_t part, part_draws; } vka_hangdraw_sub;
 void vka_hangdraw_segment(uint64_t segment, unsigned slot);
 void vka_hangdraw_part(uint32_t part);
-void vka_hangdraw_dump(unsigned slot, uint64_t segment, uint32_t part, uint64_t frame, uint64_t fence, uint32_t part_draws);
-void vka_hangdraw_dump_segment(unsigned slot, uint64_t segment, uint64_t frame, uint64_t fence);   // a lost device: the earliest in-flight segment, every part (no timestamps to name one)
+void vka_hangdraw_dump_order(uint64_t first_fence, const vka_hangdraw_sub *subs, unsigned n, int lost);
 void vka_compute_push_invalidate(void);
 void vka_dyn_invalidate(void);                       // the draws' dynamic state is set again in full at the next draw (another pipeline was bound)
 int vka_pass_keep(void);                             // DM_VK_PASS_KEEP=0: a SET_RT ends the pass, as before
