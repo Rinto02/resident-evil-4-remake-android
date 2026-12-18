@@ -14,7 +14,7 @@
 // chroma stays within +-32752.5, inside half's finite range; the encode/decode pair below is exact.
 #ifndef GSR2_YCOCG_H
 #define GSR2_YCOCG_H
-#if defined(__VERSION__)   // GLSL
+#ifdef GSR2_GLSL   // the shaders (convert_shader.cmake passes -DGSR2_GLSL=1; glslang leaves __VERSION__ undefined)
 #define GSR2_FN
 #else
 #define GSR2_FN static inline

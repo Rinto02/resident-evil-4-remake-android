@@ -14,11 +14,11 @@ set(DLSS_RCAS ${GFX}/vk_android/fsr/dlss_rcas.comp)
 set(DLSS_RCAS_HEADER ${GEN}/dlss_rcas_words.h)
 add_custom_command(OUTPUT ${GSR2_CONVERT_HEADER}
   COMMAND ${CMAKE_COMMAND} -E make_directory ${GEN}
-  COMMAND ${NX_GLSLC} -O --target-env=vulkan1.1 -I${GFX}/vk_android/gsr2 -mfmt=c ${GSR2_CONVERT} -o ${GSR2_CONVERT_HEADER}
+  COMMAND ${NX_GLSLC} -O --target-env=vulkan1.1 -I${GFX}/vk_android/gsr2 -DGSR2_GLSL=1 -mfmt=c ${GSR2_CONVERT} -o ${GSR2_CONVERT_HEADER}
   DEPENDS ${GSR2_CONVERT} ${GFX}/vk_android/gsr2/gsr2_ycocg.h VERBATIM)
 add_custom_command(OUTPUT ${GSR2_UPSCALE_HEADER}
   COMMAND ${CMAKE_COMMAND} -E make_directory ${GEN}
-  COMMAND ${NX_GLSLC} -O --target-env=vulkan1.1 -I${GFX}/vk_android/gsr2 -mfmt=c ${GSR2_UPSCALE} -o ${GSR2_UPSCALE_HEADER}
+  COMMAND ${NX_GLSLC} -O --target-env=vulkan1.1 -I${GFX}/vk_android/gsr2 -DGSR2_GLSL=1 -mfmt=c ${GSR2_UPSCALE} -o ${GSR2_UPSCALE_HEADER}
   DEPENDS ${GSR2_UPSCALE} ${GFX}/vk_android/gsr2/gsr2_ycocg.h VERBATIM)
 add_custom_command(OUTPUT ${DLSS_PREP_HEADER}
   COMMAND ${CMAKE_COMMAND} -E make_directory ${GEN}

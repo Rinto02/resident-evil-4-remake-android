@@ -39,6 +39,7 @@ class Gsr2Range(unittest.TestCase):
         self.assertIn('gsr2_upscale.comp', cmake)
         self.assertIn('gsr2_upscale_words.h', cmake)
         self.assertIn('gsr2_ycocg.h', cmake)
+        self.assertEqual(cmake.count('-DGSR2_GLSL=1'), 2)   # glslang leaves __VERSION__ undefined (CI34)
         self.assertNotIn('vka_gsr2_upscale', read(GSR2 / 'vka_gsr2_spv.h'))   # no stale precompiled words
         dlss = read(REPO / 'dm/gfx/vk_android/vka_dlss.c')
         self.assertIn('#include "gsr2_upscale_words.h"', dlss)
