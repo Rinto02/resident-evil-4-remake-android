@@ -1,5 +1,7 @@
 // The binding walker (vka_bind.h): nvn_mtl.m encode_args' sources for each binding kind, written once for the Vulkan replay and its Mac test
 #include "vka_bind.h"
+#include "vka_batch2.h"
+_Atomic uint64_t vka_batch2_counts[VKA_B2_N];   // [re4-batch2-v1] (vka_batch2.h)
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -40,11 +42,16 @@ static int ubo_samp_id(const vka_bstate *s, uint32_t h) { if (h == HANDLE_NONE) 
 // The sampler half of a combined image sampler (skind, sreg, soff); element k of an array
 static int samp_of(const vka_bstate *s, int st, const dmsh_vk_bind *b, unsigned k, vka_read_fn rd, void *ctx) {
     switch (b->skind) {
-    case DMSH_VK_KIND_SAMP_TEX: return b->sreg >= 0 && b->sreg + (int)k < VKA_NTEX ? ubo_samp_id(s, (uint32_t)s->tex[st][b->sreg + k]) : 0;   // [re4-iface-v1] element k: slot sreg + k, paired with the texture half
-    case DMSH_VK_KIND_SAMP: return b->sreg >= 0 && b->sreg + (int)k < 128 ? ubo_samp_id(s, (uint32_t)s->samp[st][b->sreg + k]) : 0;   // [re4-iface-v1] element k: sampler slot sreg + k
+    // [re4-batch2-v1] Sampler stride only when paired (sreg == reg) or its own SAMP array (the own-array
+    // conversion below sets sreg = reg); any other sampler half repeats element 0 until census proves stride.
+    case DMSH_VK_KIND_SAMP_TEX: { unsigned e = b->sreg == b->reg ? k : 0; if (k && !e) vka_b2_inc(VKA_B2_SAMP_REPEAT);
+        return b->sreg >= 0 && b->sreg + (int)e < VKA_NTEX ? ubo_samp_id(s, (uint32_t)s->tex[st][b->sreg + e]) : 0; }
+    case DMSH_VK_KIND_SAMP: { unsigned e = b->sreg == b->reg ? k : 0; if (k && !e) vka_b2_inc(VKA_B2_SAMP_REPEAT);
+        return b->sreg >= 0 && b->sreg + (int)e < 128 ? ubo_samp_id(s, (uint32_t)s->samp[st][b->sreg + e]) : 0; }
     case DMSH_VK_KIND_SAMP_ID: return b->sreg > 0 ? b->sreg : 0;   // a constant of the shader (nvn_mtl.m NVN_RB_SAMPI): taken as it is
     case DMSH_VK_KIND_SAMP_UBO: {
-        uint32_t word = (uint32_t)ubo_word(s, st, b->sreg, b->soff + ubo_elem(b, k), 4, rd, ctx);
+        unsigned e = b->sreg == b->reg ? k : 0; if (k && !e) vka_b2_inc(VKA_B2_SAMP_REPEAT);
+        uint32_t word = (uint32_t)ubo_word(s, st, b->sreg, b->soff + ubo_elem(b, e), 4, rd, ctx);
         if (b->flags & DMSH_VK_BF_SAMP_RAW) {
             if (word == HANDLE_NONE) return 0;
             unsigned id = word & 0xfff;
@@ -104,11 +111,16 @@ void vka_desc_repeat_stats_get(vka_desc_repeat_stats *out) {
         out->skind[i] = atomic_load_explicit(&g_desc_repeat_skind[i], memory_order_relaxed);
     }
 }
-static int desc_repeat_kind(uint8_t kind) {
+static int desc_repeat_kind(uint8_t kind) {   // striding kinds: repeat only past the slot range
     switch (kind) {
-    case DMSH_VK_KIND_CBUF: case DMSH_VK_KIND_SBUF: case DMSH_VK_KIND_UBO_PTR:
     case DMSH_VK_KIND_TEX: case DMSH_VK_KIND_TBUF: case DMSH_VK_KIND_IMG:
     case DMSH_VK_KIND_SAMP: case DMSH_VK_KIND_SAMP_TEX: return 1;
+    default: return 0;
+    }
+}
+static int desc_always_repeat(uint8_t kind) {   // [re4-batch2-v1] unproven stride reverted: every element past 0 repeats it, counted
+    switch (kind) {
+    case DMSH_VK_KIND_CBUF: case DMSH_VK_KIND_SBUF: case DMSH_VK_KIND_UBO_PTR: case DMSH_VK_KIND_SBUF_UBO: return 1;
     default: return 0;
     }
 }
@@ -132,19 +144,19 @@ int vka_walk(const vka_bstate *s, int st, const dmsh_vk_entry *e, const dmsh_vk_
             vka_res r = {.desc = b->desc, .flags = b->flags, .dim = b->dim, .binding = b->binding, .elem = (uint16_t)k, .kind = b->kind, .reg = (int16_t)b->reg, .off = b->off};
             int reg = b->reg;
             int noslot = (b->flags & DMSH_VK_BF_NOSLOT) || reg < 0;   // [re4-literal-base-v1] an older library's SBUF_UBO reg -2 is no slot here: c[1] is literals, never a base
-            if (k && desc_repeat_kind(b->kind) && b->kind < 32 && reg >= 0 && reg + (int)k >= desc_slot_limit(b->kind))   // [re4-iface-v1] element k past the slot range: binds nothing, counted (vka_bind.h)
-                atomic_fetch_add_explicit(&g_desc_repeat_kind[b->kind], 1, memory_order_relaxed);
+            if (k && b->kind < 32 && (desc_always_repeat(b->kind) || (desc_repeat_kind(b->kind) && reg >= 0 && reg + (int)k >= desc_slot_limit(b->kind)))) {
+                atomic_fetch_add_explicit(&g_desc_repeat_kind[b->kind], 1, memory_order_relaxed); vka_b2_inc(VKA_B2_DESC_REPEAT); }
             if (k && b->skind && desc_repeat_kind(b->skind) && b->skind < 32 && b->kind != b->skind && b->sreg >= 0 && b->sreg + (int)k >= desc_slot_limit(b->skind))
                 atomic_fetch_add_explicit(&g_desc_repeat_skind[b->skind], 1, memory_order_relaxed);
             switch (b->kind) {
             case DMSH_VK_KIND_CBUF:
-                if (!noslot && reg + (int)k < 16 && s->ubo[st][reg + k].addr) { r.what = VKA_R_BUF; r.addr = s->ubo[st][reg + k].addr; r.size = s->ubo[st][reg + k].size; }   // [re4-iface-v1] element k: uniform slot reg + k
+                if (!noslot && reg < 16 && s->ubo[st][reg].addr) { r.what = VKA_R_BUF; r.addr = s->ubo[st][reg].addr; r.size = s->ubo[st][reg].size; }   // [re4-batch2-v1] repeat element 0 (stride unproven)
                 break;
             case DMSH_VK_KIND_C1: r.what = VKA_R_C1; break;
             case DMSH_VK_KIND_SUPPORT: r.what = VKA_R_SUPPORT; break;
             case DMSH_VK_KIND_DRVCB: r.what = VKA_R_DRV; r.bank = (int16_t)reg; break;
             case DMSH_VK_KIND_SBUF: case DMSH_VK_KIND_UBO_PTR: {
-                const vka_range *u = noslot || reg + (int)k >= 16 ? NULL : b->kind == DMSH_VK_KIND_SBUF ? &s->ssbo[st][reg + k] : &s->ubo[st][reg + k];   // [re4-iface-v1] element k: slot reg + k
+                const vka_range *u = noslot || reg >= 16 ? NULL : b->kind == DMSH_VK_KIND_SBUF ? &s->ssbo[st][reg] : &s->ubo[st][reg];   // [re4-batch2-v1] repeat element 0
                 if (u && u->addr) { r.what = VKA_R_BUF; r.addr = u->addr; r.size = u->size; }
                 break; }
             case DMSH_VK_KIND_SBUF_UBO: {
@@ -154,7 +166,7 @@ int vka_walk(const vka_bstate *s, int st, const dmsh_vk_entry *e, const dmsh_vk_
                     // is a plain 8-byte address. Bounded by the kind's logical size, so a compute record never reads a graphics-only block; outside it
                     // binds nothing and is counted, never a read past the state
                     int cs = st == 5;
-                    uint32_t off = (uint32_t)b->off + ubo_elem(b, k);   // [re4-iface-v1] element k's address is the k-th 8-byte word, as the handle arrays'
+                    uint32_t off = (uint32_t)b->off;   // [re4-batch2-v1] repeat element 0's address word
                     atomic_fetch_add_explicit(&g_reg21_seen[cs], 1, memory_order_relaxed);
                     if (off + 8 > dm_push_logical_size(cs)) atomic_fetch_add_explicit(&g_reg21_oob[cs], 1, memory_order_relaxed);
                     else {
@@ -166,7 +178,7 @@ int vka_walk(const vka_bstate *s, int st, const dmsh_vk_entry *e, const dmsh_vk_
                             atomic_fetch_add_explicit(&g_reg21_first[cs][cls], 1, memory_order_relaxed);
                         }
                     }
-                } else if (!noslot) a = ubo_word(s, st, reg, b->off + ubo_elem(b, k), 8, rd, ctx);   // [re4-iface-v1] element k at off + 8k
+                } else if (!noslot) a = ubo_word(s, st, reg, b->off, 8, rd, ctx);   // [re4-batch2-v1] repeat element 0
                 if (a) { r.what = VKA_R_BUF; r.addr = a; r.size = 0; }   // the size is not known: to the end of the chunk (the storage alignment below is the ordinary one)
                 break; }
             case DMSH_VK_KIND_TEX: case DMSH_VK_KIND_TEX_UBO: case DMSH_VK_KIND_TEX_C2A: {
@@ -178,7 +190,8 @@ int vka_walk(const vka_bstate *s, int st, const dmsh_vk_entry *e, const dmsh_vk_
                 // the translator names the first operand the texture. A game that keeps its sampler words first (The Duskbloods Network Test's final blend: sampler IDs in
                 // one block, texture IDs in another) had the IDs taken from the wrong words: texture 0, nothing bound and a black picture. Both IDs come from the OR
                 if (b->kind == DMSH_VK_KIND_TEX_UBO && b->skind == DMSH_VK_KIND_SAMP_UBO && !(b->flags & DMSH_VK_BF_SAMP_RAW) && !noslot) {
-                    uint32_t h = (uint32_t)ubo_word(s, st, reg, b->off + ubo_elem(b, k), 4, rd, ctx) | (uint32_t)ubo_word(s, st, b->sreg, b->soff + ubo_elem(b, k), 4, rd, ctx);
+                    unsigned se = b->sreg == b->reg ? k : 0;   // [re4-batch2-v1] sampler word repeats unless paired
+                    uint32_t h = (uint32_t)ubo_word(s, st, reg, b->off + ubo_elem(b, k), 4, rd, ctx) | (uint32_t)ubo_word(s, st, b->sreg, b->soff + ubo_elem(b, se), 4, rd, ctx);
                     tid = ubo_tex_id(s, h); sid = ubo_samp_id(s, h);
                 }
                 if (tid) { r.what = VKA_R_TEX; r.tid = tid; r.sid = sid; }

@@ -787,8 +787,8 @@ static void test_iface_walk(void) {
     CHECK(n == 12, "iface walk: %d results (%s)", n, why);
     if (n == 12) {
         for (int k = 0; k < 3; k++) {
-            CHECK(r[k].what == VKA_R_BUF && r[k].addr == 0x30000 + 0x1000 * (uint64_t)k, "sbuf_ubo element %d at off + 8k: %llx", k, (unsigned long long)r[k].addr);
-            CHECK(r[3 + k].what == VKA_R_BUF && r[3 + k].addr == 0x40000 + 0x1000 * (uint64_t)k, "pushed sbuf_ubo element %d at off + 8k: %llx", k, (unsigned long long)r[3 + k].addr);
+            CHECK(r[k].what == VKA_R_BUF && r[k].addr == 0x30000, "[re4-batch2-v1] sbuf_ubo element %d repeats element 0: %llx", k, (unsigned long long)r[k].addr);
+            CHECK(r[3 + k].what == VKA_R_BUF && r[3 + k].addr == 0x40000, "[re4-batch2-v1] pushed sbuf_ubo element %d repeats element 0: %llx", k, (unsigned long long)r[3 + k].addr);
             CHECK(r[6 + k].what == VKA_R_TEX && r[6 + k].tid == 7 + k && r[6 + k].sid == 3 + k, "tex element %d is slot reg + k, sampler sreg + k: %d/%d", k, r[6 + k].tid, r[6 + k].sid);
         }
         CHECK(r[9].what == VKA_R_IMG && r[9].tid == 21 && r[10].what == VKA_R_NULL && r[11].what == VKA_R_NULL, "img elements past slot 31 bind nothing");
@@ -796,7 +796,24 @@ static void test_iface_walk(void) {
     vka_desc_repeat_stats_get(&after);
     CHECK(after.kind[DMSH_VK_KIND_IMG] - before.kind[DMSH_VK_KIND_IMG] == 2, "img elements past the slot range counted");
     CHECK(after.kind[DMSH_VK_KIND_TEX] == before.kind[DMSH_VK_KIND_TEX], "in-range tex stride is not a repeat");
-    CHECK(after.kind[DMSH_VK_KIND_SBUF_UBO] == before.kind[DMSH_VK_KIND_SBUF_UBO], "sbuf_ubo stride is not a repeat");
+    CHECK(after.kind[DMSH_VK_KIND_SBUF_UBO] - before.kind[DMSH_VK_KIND_SBUF_UBO] == 4, "[re4-batch2-v1] sbuf_ubo repeats counted (2 bindings x 2)");
+    {   // [re4-batch2-v1] an unpaired sampler repeats element 0; a paired one strides (above); CBUF repeats
+        dmsh_vk_bind b2[] = {
+            {.kind = DMSH_VK_KIND_TEX, .desc = 1, .binding = 300, .count = 3, .reg = 1, .skind = DMSH_VK_KIND_SAMP_TEX, .sreg = 5, .dim = 1},
+            {.kind = DMSH_VK_KIND_CBUF, .desc = 2, .binding = 301, .count = 3, .reg = 1},
+        };
+        s.tex[1][5] = 1 | 9u << 20; s.tex[1][6] = 1 | 10u << 20; s.tex[1][7] = 1 | 11u << 20; s.ubo[1][1] = (vka_range){0x11000, 256}; s.ubo[1][2] = (vka_range){0x12000, 256};
+        vka_desc_repeat_stats b4, af; vka_desc_repeat_stats_get(&b4);
+        dmsh_vk_entry e2 = e; e2.bind_count = 2;
+        int n2 = vka_walk(&s, 1, &e2, b2, DMSH_VK_SSBO_ALIGN, 64, rd, NULL, r, 16, NULL, why, sizeof why);
+        CHECK(n2 == 6, "batch2 walk: %d results (%s)", n2, why);
+        if (n2 == 6) {
+            for (int k = 0; k < 3; k++) CHECK(r[k].tid == 7 + k && r[k].sid == 9, "unpaired sampler element %d repeats sid 9, tex strides: %d/%d", k, r[k].tid, r[k].sid);
+            for (int k = 0; k < 3; k++) CHECK(r[3 + k].addr == 0x11000, "cbuf element %d repeats element 0: %llx", k, (unsigned long long)r[3 + k].addr);
+        }
+        vka_desc_repeat_stats_get(&af);
+        CHECK(af.kind[DMSH_VK_KIND_CBUF] - b4.kind[DMSH_VK_KIND_CBUF] == 2, "cbuf repeats counted");
+    }
 }
 
 int main(void) {

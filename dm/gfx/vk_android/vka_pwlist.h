@@ -33,7 +33,7 @@ static inline uint64_t vka_pw_fnv(const void *p, size_t n, uint64_t h) {
 static inline uint32_t vka_pw_layout(void) {
     static const uint32_t o[] = {offsetof(vka_gkey, dfmt), offsetof(vka_gkey, ncolor), offsetof(vka_gkey, samples), offsetof(vka_gkey, topo), offsetof(vka_gkey, poly_mode),
         offsetof(vka_gkey, fs_variant), offsetof(vka_gkey, alpha_func), offsetof(vka_gkey, gs_fx), offsetof(vka_gkey, vin_u), offsetof(vka_gkey, tex_u), offsetof(vka_gkey, att), offsetof(vka_gkey, vin_static),
-        offsetof(vka_gkey, va), offsetof(vka_gkey, vb), sizeof(vka_gkey), 3 /* the format's own version */};
+        offsetof(vka_gkey, adv), offsetof(vka_gkey, sample_mask), offsetof(vka_gkey, conservative), offsetof(vka_gkey, va), offsetof(vka_gkey, vb), sizeof(vka_gkey), 4 /* the format's own version */};
     return (uint32_t)vka_pw_fnv(o, sizeof o, VKA_PW_FNV0);
 }
 static inline size_t vka_pw_size(const pwrec *r) { return sizeof *r + ((r->klen + 7) & ~(size_t)7); }
@@ -59,7 +59,8 @@ static inline int vka_pw_rec_ok(const pwrec *r, const uint8_t *kb) {
     if (k.topo > VKA_PW_TOPO_MAX || k.poly_mode > VKA_PW_POLY_MAX || k.alpha_func > 8 || k.logic_op > VKA_PW_LOGIC_MAX) return 0;
     if (k.patch_cp > 32 || (k.patch_cp != 0) != (k.topo == VKA_PW_TOPO_MAX)) return 0;
     if (!vka_tess_mode_valid(k.tess_mode) || (k.tess_mode && !k.patch_cp)) return 0;
-    if (k.depth_clamp > 1 || k.a2c > 1 || k.logic_en > 1 || k.gl_depth > 1 || k.gs_fx > 1 || k.vin_static > 1) return 0;
+    if (k.depth_clamp > 1 || k.a2c > 1 || k.logic_en > 1 || k.gl_depth > 1 || k.gs_fx > 1 || k.vin_static > 1 || k.conservative > 2) return 0;
+    for (int i = 0; i < 8; i++) if ((k.adv[i] & 63) > 0x32 || (k.adv[i] >> 9)) return 0;
     for (int i = 0; i < 8; i++) if (k.att[i].en > 1 || k.att[i].src > VKA_PW_BLENDF_MAX || k.att[i].dst > VKA_PW_BLENDF_MAX || k.att[i].srca > VKA_PW_BLENDF_MAX
                                     || k.att[i].dsta > VKA_PW_BLENDF_MAX || k.att[i].op > VKA_PW_BLENDOP_MAX || k.att[i].opa > VKA_PW_BLENDOP_MAX) return 0;
     if (k.vin_static) { for (int i = 0; i < 32; i++) if (k.va[i].used > 1 || (k.va[i].used && k.va[i].binding > 32)) return 0;

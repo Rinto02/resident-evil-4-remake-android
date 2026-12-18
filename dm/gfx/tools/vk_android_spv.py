@@ -199,6 +199,19 @@ class Module:
         for loc, (_vid, t) in self.io(sc).items(): out.update(range(loc, loc + self.array_len(t)))
         return out
 
+    def io_base_locations(self, sc):
+        """[re4-batch2-v1] Base locations only: an unsplit array contributes its base, a split array's dm_io<N>
+        variables collapse to dm_io0's location. PS_INPUTS uses this so a vec4[32] never pads 32 vertex outputs."""
+        out = set()
+        for loc, (vid, _t) in self.io(sc).items():
+            name = self.names.get(vid, '')
+            if name.startswith('dm_io') and name[5:].isdigit() and int(name[5:]) != loc:
+                continue
+            if name.startswith('dm_io') and name[5:].isdigit() and int(name[5:]) > 0:
+                out.add(0); continue
+            out.add(loc)
+        return out
+
     def builtin_var(self, sc, builtin):
         """(variable, member index or None) of a builtin in the interface: a variable decorated with it, or a block member"""
         for vid in self.interface():
@@ -302,8 +315,24 @@ def split_array_io(m, classes=(SC_INPUT, SC_OUTPUT)):
         n = m.array_len(t)
         elem = m.types[t][2]
         decos = m.decos.get(vid, {})
-        if not 2 <= n <= 32 or loc + n > 64 or m.op(elem) == OP_TYPE_ARRAY or 31 in decos or 32 in decos:
-            refused += 1; continue   # Component (31) / Index (32): a split would move them
+        # [re4-batch2-v1] Exact shape only: f32 vec4[32] at location 0. Anything else (another length, element,
+        # base, a dm_pv module, another IO footprint overlapping 0..31 or another array IO, an unsafe decoration,
+        # a vertex input past the location bound) is refused whole, never split into a guessed interface.
+        scalar = m.scalar_of(elem)
+        exact = (loc == 0 and n == 32 and m.op(elem) == OP_TYPE_VECTOR and m.types[elem][3] == 4
+                 and m.op(scalar) == OP_TYPE_FLOAT and m.types[scalar][2] == 32)
+        safe_decos = set(decos) <= {DEC_LOCATION, 13, 14, 16, 17, 18, 0}   # Location, NoPerspective, Flat, Centroid, Sample, Invariant, RelaxedPrecision
+        dm_pv = any(name.startswith('dm_pv') for name in m.names.values())
+        other_bad = False
+        for sc2 in (SC_INPUT, SC_OUTPUT):
+            for loc2, (vid2, t2) in m.io(sc2).items():
+                if vid2 == vid: continue
+                if m.op(t2) == OP_TYPE_ARRAY or (loc2 < 32 and loc2 + m.array_len(t2) > 0):
+                    other_bad = True
+                if m.model == 'vs' and sc == SC_INPUT and sc2 == SC_INPUT and loc2 >= 64:
+                    other_bad = True   # vertex input bounds
+        if not exact or not safe_decos or dm_pv or other_bad:
+            refused += 1; continue
         # every use: access chains into it, whole loads/stores, its name/decorations/interface entry
         chains = {}   # chain id -> (index id, component id or None)
         ok = True
@@ -318,6 +347,8 @@ def split_array_io(m, classes=(SC_INPUT, SC_OUTPUT)):
         if ok:
             for cid in chains:
                 for x in m.ins:
+                    if (x[0] & 0xffff) in (OP_ACCESS_CHAIN, OP_IN_BOUNDS_ACCESS_CHAIN) and len(x) >= 4 and x[3] == cid:
+                        ok = False; break   # [re4-batch2-v1] nested access chain: refused
                     if cid in x[1:] and (x[0] & 0xffff) not in (OP_LOAD, OP_STORE, OP_ACCESS_CHAIN, OP_IN_BOUNDS_ACCESS_CHAIN):
                         ok = False; break
         if not ok:

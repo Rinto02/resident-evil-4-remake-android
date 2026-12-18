@@ -6,6 +6,7 @@
 // one object and a present through another meet. Every image stays in VK_IMAGE_LAYOUT_GENERAL after its first use: no layout tracking until the draw path needs it
 #if defined(__ANDROID__)
 #include "vka.h"
+#include "vka_batch2.h"
 #include "vka_cubeview.h"
 #include "vka_texcontent.h"
 #include "vka_poolslot.h"
@@ -2998,18 +2999,26 @@ static int wb_cancel_locked(vka_img *im) {   // the queue's reference, which vka
     return n;
 }
 
+// [re4-batch2-v1] Ownership-safe tiled write-back shape: IMAGE / COMPRESSIBLE included (the CPU-read compute
+// targets), but only with sole ownership: no parent/children, no other texture over the storage, no sparse /
+// virtual / CPU-no-access pool, live pool generation, placed storage. 0 = not safe (shape or ownership).
 static int tiled_wb_kind(const vka_img *im) {
     unsigned pf;
     int sparse;
     unsigned flags = im->d.flags;
-    return im->track && im->mem && im->samples == 1 && im->layers == 1
+    return im->mem && im->samples == 1 && im->layers == 1 && !im->par && !im->nkids && !im->novl
+        && !im->vpool && !im->rs && !im->base && !im->soft && !im->pdead && im->L.size
         && im->d.target == NVN_TEXTURE_TARGET_2D && im->w == im->d.width && im->h == im->d.height
         && im->f.kind < 3 && im->f.bw == 1 && im->f.bh == 1
         && im->f.bpb && !(im->f.bpb & (im->f.bpb - 1))
-        && !(flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET
-                      | NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_IMAGE))
+        && !(flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_SPARSE))
         && im->pgen && nvn_pool_live(im->pool, &pf, &sparse) == im->pgen
         && !sparse && !(pf & (NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_VIRTUAL));
+}
+static int tiled_wb_shape(const vka_img *im) {   // block-linear colour shape, ownership aside (counter split)
+    return im->mem && im->samples == 1 && im->layers == 1 && im->d.target == NVN_TEXTURE_TARGET_2D
+        && im->f.kind < 3 && im->f.bw == 1 && im->f.bh == 1 && im->f.bpb && !(im->f.bpb & (im->f.bpb - 1))
+        && !(im->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET));
 }
 
 // The profile's write-back target (game.tsv tiled_wb_target; vka_twbtgt.h): DM_VK_TILED_WB_TARGET (live) 0 off, 1 on (the default with the row); without the row nothing
@@ -3191,11 +3200,27 @@ void vka_img_written_lv_at(vka_img *im, uint32_t lv, int color_level, const char
     if (wbk) {   // a whole-image copy-back of the kind found now (im->wb_gob), or below the render-written mips of a block-linear texture
         if (!im->wb_pending) { wb_queue_locked(im); if (im->wb_pending) im->wb_gob = wbk == 2; }
     }
-    else if (color_level >= 0 && color_level < 32 && V.push_desc
-             && ((VKA_ENV("DM_VK_TILED_WB", 2) == 1 && tiled_wb_kind(im))   // off by default until the compute pass's GPU cost per submission is measured (DM_VK_TILED_WB=1 on)
-                 || twb_tgt_kind(im, color_level))) {                  // the profile's target (tiled_wb_target, DM_VK_TILED_WB_TARGET), whatever DM_VK_TILED_WB is
-        wb_queue_locked(im);
-        if (im->wb_pending) im->tiled_wb_levels |= UINT32_C(1) << color_level;
+    else if (V.push_desc && tiled_wb_shape(im)) {
+        // [re4-batch2-v1] Guarded enable, not a blind flip: DM_VK_TILED_WB=1 (all safe), the profile target, or
+        // by default only the proven CPU-read class (IMAGE / COMPRESSIBLE, or <= 1 MiB storage) with sole
+        // ownership. Store writes (level mask + color_level), copies (level mask) and renders/clears
+        // (color_level) all queue their level; anything else is counted by reason, never queued.
+        uint32_t levels = color_level >= 0 && color_level < 32 ? UINT32_C(1) << color_level : lv != ~0u ? lv : 1;
+        int store = color_level >= 0 && lv != ~0u, copy = color_level < 0 && lv != ~0u;
+        int img_comp = (im->d.flags & (NVN_TEXTURE_FLAGS_IMAGE | NVN_TEXTURE_FLAGS_COMPRESSIBLE)) != 0;
+        int guarded = img_comp || im->L.size <= (1u << 20);
+        int want = VKA_ENV("DM_VK_TILED_WB", 2) == 1 || guarded || twb_tgt_kind(im, color_level >= 0 ? color_level : 0);
+        if (want && (tiled_wb_kind(im) || twb_tgt_kind(im, color_level >= 0 ? color_level : 0))) {
+            wb_queue_locked(im);
+            if (im->wb_pending) {
+                im->tiled_wb_levels |= levels;
+                vka_b2_inc(VKA_B2_TILED_QUEUED);
+                if (img_comp) vka_b2_inc(VKA_B2_TILED_IMAGE_COMP);
+                if (store) vka_b2_inc(VKA_B2_TILED_STORE);
+                if (copy) vka_b2_inc(VKA_B2_TILED_COPY);
+            }
+        } else if (want) vka_b2_inc(VKA_B2_TILED_SKIP_UNSAFE);
+        else vka_b2_inc(VKA_B2_TILED_SKIP_SHAPE);
     }
     pthread_mutex_unlock(&g_tmu);
 }
@@ -3207,9 +3232,9 @@ void vka_tex_writeback(VkCommandBuffer cb) {
         if (!im) continue;   // cancelled (wb_cancel_locked); block-linear mips are packed by tiled_wb_record
         im->wb_pending = 0;
         if (im->tiled_wb_levels) {
-            if (tiled_wb_record(cb, im, im->tiled_wb_levels)) any = 0;   // its compute pass wrote guest storage: a later linear copy-back takes its own barrier
-            else VRED_ONCE("block-linear texture serial %llu %ux%u format %#x: rendered mips %#x not written back into its storage: the CPU reads what it held",
-                           (unsigned long long)im->serial, im->w, im->h, im->d.format, im->tiled_wb_levels);
+            if (tiled_wb_record(cb, im, im->tiled_wb_levels)) { any = 0; vka_b2_inc(VKA_B2_TILED_RECORDED); }   // [re4-batch2-v1] its compute pass wrote guest storage
+            else { vka_b2_inc(VKA_B2_TILED_SKIP_UNSAFE); VRED_ONCE("block-linear texture serial %llu %ux%u format %#x: rendered mips %#x not written back into its storage: the CPU reads what it held",
+                           (unsigned long long)im->serial, im->w, im->h, im->d.format, im->tiled_wb_levels); }
             im->tiled_wb_levels = 0;
             im->wb_gob = 0;
             unref_locked(im);
@@ -3616,7 +3641,11 @@ static VkSamplerAddressMode wrap(int w) {
     switch (w) {
     case NVN_WRAP_MODE_REPEAT: return VK_SAMPLER_ADDRESS_MODE_REPEAT; case NVN_WRAP_MODE_MIRRORED_REPEAT: return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
     case NVN_WRAP_MODE_CLAMP_TO_BORDER: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
-    case NVN_WRAP_MODE_MIRROR_CLAMP: case NVN_WRAP_MODE_MIRROR_CLAMP_TO_EDGE: case NVN_WRAP_MODE_MIRROR_CLAMP_TO_BORDER: return VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
+    case NVN_WRAP_MODE_MIRROR_CLAMP: case NVN_WRAP_MODE_MIRROR_CLAMP_TO_BORDER:   // [re4-batch2-v1] approx: clamp to border (was mirror-clamp-to-edge)
+        vka_b2_inc(VKA_B2_MIRROR_BORDER); return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+    case NVN_WRAP_MODE_MIRROR_CLAMP_TO_EDGE:
+        if (V.mirror_clamp_edge) return VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
+        vka_b2_inc(VKA_B2_BORDER_FALLBACK); return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     default: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     }
 }
@@ -3657,6 +3686,19 @@ static VkSampler sampler_of(const samp_par *p, int integer) {
         ci.anisotropyEnable = ci.compareEnable = VK_FALSE;
         ci.borderColor = white ? VK_BORDER_COLOR_INT_OPAQUE_WHITE : opaque ? VK_BORDER_COLOR_INT_OPAQUE_BLACK : VK_BORDER_COLOR_INT_TRANSPARENT_BLACK;
         ci.pNext = NULL;
+    }
+    // [re4-batch2-v1] A border colour that is not transparent/opaque black/white, on a clamp-to-border axis:
+    // VK_EXT_custom_border_color when the device has it, else the nearest stock colour above, counted.
+    VkSamplerCustomBorderColorCreateInfoEXT cbc = {VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT};
+    int border_axis = ci.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || ci.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || ci.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+    int stock = (p->border[0] == 0 && p->border[1] == 0 && p->border[2] == 0 && (p->border[3] == 0 || p->border[3] == 1)) ||
+                (p->border[0] == 1 && p->border[1] == 1 && p->border[2] == 1 && p->border[3] == 1);
+    if (border_axis && !stock) {
+        if (V.custom_border) {
+            if (integer) { for (int k = 0; k < 4; k++) cbc.customBorderColor.int32[k] = (int32_t)p->border[k]; ci.borderColor = VK_BORDER_COLOR_INT_CUSTOM_EXT; }
+            else { for (int k = 0; k < 4; k++) cbc.customBorderColor.float32[k] = p->border[k]; ci.borderColor = VK_BORDER_COLOR_FLOAT_CUSTOM_EXT; }
+            cbc.pNext = ci.pNext; ci.pNext = &cbc; vka_b2_inc(VKA_B2_BORDER_CUSTOM);
+        } else vka_b2_inc(VKA_B2_BORDER_FALLBACK);
     }
     VkSampler s = VK_NULL_HANDLE;
     if (vk.vkCreateSampler(V.dev, &ci, NULL, &s)) return VK_NULL_HANDLE;
@@ -3873,7 +3915,8 @@ static void write_tex(int id, VkCommandBuffer cb, uint64_t fence, VkWriteDescrip
         if (view == g_null_view) g_pfb_st[id] |= PFB_NULL; else g_pfb_st[id] &= (uint8_t)~PFB_NULL;
         if (want && im) { g_pfb_made++; g_pfb_made_b += im->bytes; if (g_pfb_st[id] & PFB_MADE) g_pfb_again++; g_pfb_st[id] |= PFB_MADE; }   // (again: an ID whose image a read made before, evicted since)
     }
-    if (im && e->img && writable) { pthread_mutex_unlock(&g_tmu); vka_img_written(im); pthread_mutex_lock(&g_tmu); }   // an image registration: shaders write it (vka_tex_id_view)
+    if (im && e->img && writable) { uint32_t slv = e->has_v && e->v.set_levels ? e->v.base_level : 0; pthread_mutex_unlock(&g_tmu);
+        vka_img_written_lv_at(im, slv < 32 ? 1u << slv : ~0u, (int)slv, __FILE_NAME__, __LINE__); pthread_mutex_lock(&g_tmu); }   // [re4-batch2-v1] store queue: its level
     release_view_locked(im);
     *ii = (VkDescriptorImageInfo){VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL};
     *w = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_set, .dstBinding = e->img ? 2 : 0, .dstArrayElement = (uint32_t)id, .descriptorCount = 1,
@@ -4121,7 +4164,8 @@ static VkImageView id_view(int id, VkCommandBuffer cb, uint8_t dim, int storage,
     // Bound as a shader image the shader writes (the binding's DMSH_VK_BF_RW, or a host pass's output): the GPU writes it (nvn_mtl.m mtl_tex_gpu_owned: ShaderWrite usage), so
     // its storage is no longer its content. Without this a CPU write near a tracked image's pages re-uploaded stale storage over what a compute pass wrote (DKB's 1x1 R16F
     // texture, re-uploaded in the level). A shader image only read is not a write (vka_wbfollow.h wbf_view_writes: Mario Tennis Fever's glyph cache)
-    if (writes && !im->is_video) vka_img_written(im);
+    if (writes && !im->is_video) { uint32_t slv = e.has_v && e.v.set_levels ? e.v.base_level : 0;   // [re4-batch2-v1] store queue: its level
+        vka_img_written_lv_at(im, slv < 32 ? 1u << slv : ~0u, (int)slv, __FILE_NAME__, __LINE__); }
     if (!storage && !(im->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) goto unbound;
     if (imo) *imo = im;
     // Strict (unbound rather than the image's own format) for a class reinterpretation, and for a shader image in another format than the image's: the shader declares

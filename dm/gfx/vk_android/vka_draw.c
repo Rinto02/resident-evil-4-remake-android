@@ -7,6 +7,7 @@
 // stage, or of an indirect draw, it is not (logged once)
 #if defined(__ANDROID__)
 #include "vka.h"
+#include "vka_batch2.h"
 #include "vka_tess.h"
 #include "vka_prim_restart.h"
 #include "vka_skipwarn.h"
@@ -176,6 +177,7 @@ static int draws_on(void) {
 void vka_dstate_reset(vka_dstate *d) {   // NVN's defaults (nvn_mtl.m state_reset)
     memset(d, 0, sizeof *d); d->inited = 1;
     d->patch_size = 3;   // NVN default
+    d->sample_mask = 0xffffffffu; d->conservative = 0; d->cons_dilate = 0;
     for (int i = 0; i < 8; i++) d->blend[i] = (blend_st){i, NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_ZERO, NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_ZERO, NVN_BLEND_EQUATION_ADD, NVN_BLEND_EQUATION_ADD};
     d->color = (color_st){0, NVN_LOGIC_OP_COPY, NVN_ALPHA_FUNC_ALWAYS}; d->chmask.mask = 0xffffffffu;
     d->poly = (poly_st){NVN_FACE_NONE, NVN_FRONT_FACE_CCW, NVN_POLYGON_MODE_FILL, 0};
@@ -259,6 +261,8 @@ int vka_state_op(vka_dstate *d, uint32_t op, const void *a) {
     case OP_TF_STATE: { const p_tf_state *b = a; d->tf_on = b->what == 0 || b->what == 3; break; }
     case OP_PRIM_RESTART: d->restart = *(const p_prim_restart *)a; break;
     case OP_PATCH_SIZE: d->patch_size = ((const p_patch_size *)a)->size; break;
+    case OP_SAMPLE_MASK: d->sample_mask = ((const p_sample_mask *)a)->mask; break;   // [re4-batch2-v1]
+    case OP_CONSERVATIVE: { const p_conservative *b = a; if (b->mode >= 0) d->conservative = b->mode; if (b->dilate >= 0) d->cons_dilate = b->dilate; break; }
     case OP_RAST_DISCARD: d->rast_discard = ((const p_rast_discard *)a)->on; break;
     default: return 0;
     }
@@ -1134,6 +1138,55 @@ static blend_st adv_blend(blend_st b) {
     b.src_rgb = b.adv_npm && f[0] == O ? SA : f[0]; b.dst_rgb = f[1]; b.src_a = f[2]; b.dst_a = f[3];
     b.eq_rgb = b.eq_a = NVN_BLEND_EQUATION_ADD;
     return b;
+}
+// [re4-batch2-v1] NVN advanced mode -> VK_EXT_blend_operation_advanced op (0 = no exact Vulkan op: fixed-function fallback, counted)
+static uint32_t adv_vk_op(int mode) {
+    switch (mode) {
+    case NVN_BLEND_ADVANCED_MODE_ZERO: return VK_BLEND_OP_ZERO_EXT;
+    case NVN_BLEND_ADVANCED_MODE_SRC: return VK_BLEND_OP_SRC_EXT;
+    case NVN_BLEND_ADVANCED_MODE_DST: return VK_BLEND_OP_DST_EXT;
+    case NVN_BLEND_ADVANCED_MODE_SRC_OVER: return VK_BLEND_OP_SRC_OVER_EXT;
+    case NVN_BLEND_ADVANCED_MODE_DST_OVER: return VK_BLEND_OP_DST_OVER_EXT;
+    case NVN_BLEND_ADVANCED_MODE_SRC_IN: return VK_BLEND_OP_SRC_IN_EXT;
+    case NVN_BLEND_ADVANCED_MODE_DST_IN: return VK_BLEND_OP_DST_IN_EXT;
+    case NVN_BLEND_ADVANCED_MODE_SRC_OUT: return VK_BLEND_OP_SRC_OUT_EXT;
+    case NVN_BLEND_ADVANCED_MODE_DST_OUT: return VK_BLEND_OP_DST_OUT_EXT;
+    case NVN_BLEND_ADVANCED_MODE_SRC_ATOP: return VK_BLEND_OP_SRC_ATOP_EXT;
+    case NVN_BLEND_ADVANCED_MODE_DST_ATOP: return VK_BLEND_OP_DST_ATOP_EXT;
+    case NVN_BLEND_ADVANCED_MODE_XOR: return VK_BLEND_OP_XOR_EXT;
+    case NVN_BLEND_ADVANCED_MODE_PLUS: return VK_BLEND_OP_PLUS_EXT;
+    case NVN_BLEND_ADVANCED_MODE_PLUS_CLAMPED: return VK_BLEND_OP_PLUS_CLAMPED_EXT;
+    case NVN_BLEND_ADVANCED_MODE_PLUS_CLAMPED_ALPHA: return VK_BLEND_OP_PLUS_CLAMPED_ALPHA_EXT;
+    case NVN_BLEND_ADVANCED_MODE_PLUS_DARKER: return VK_BLEND_OP_PLUS_DARKER_EXT;
+    case NVN_BLEND_ADVANCED_MODE_MULTIPLY: return VK_BLEND_OP_MULTIPLY_EXT;
+    case NVN_BLEND_ADVANCED_MODE_SCREEN: return VK_BLEND_OP_SCREEN_EXT;
+    case NVN_BLEND_ADVANCED_MODE_OVERLAY: return VK_BLEND_OP_OVERLAY_EXT;
+    case NVN_BLEND_ADVANCED_MODE_DARKEN: return VK_BLEND_OP_DARKEN_EXT;
+    case NVN_BLEND_ADVANCED_MODE_LIGHTEN: return VK_BLEND_OP_LIGHTEN_EXT;
+    case NVN_BLEND_ADVANCED_MODE_COLORDODGE: return VK_BLEND_OP_COLORDODGE_EXT;
+    case NVN_BLEND_ADVANCED_MODE_COLORBURN: return VK_BLEND_OP_COLORBURN_EXT;
+    case NVN_BLEND_ADVANCED_MODE_HARDLIGHT: return VK_BLEND_OP_HARDLIGHT_EXT;
+    case NVN_BLEND_ADVANCED_MODE_SOFTLIGHT: return VK_BLEND_OP_SOFTLIGHT_EXT;
+    case NVN_BLEND_ADVANCED_MODE_DIFFERENCE: return VK_BLEND_OP_DIFFERENCE_EXT;
+    case NVN_BLEND_ADVANCED_MODE_MINUS: return VK_BLEND_OP_MINUS_EXT;
+    case NVN_BLEND_ADVANCED_MODE_MINUS_CLAMPED: return VK_BLEND_OP_MINUS_CLAMPED_EXT;
+    case NVN_BLEND_ADVANCED_MODE_CONTRAST: return VK_BLEND_OP_CONTRAST_EXT;
+    case NVN_BLEND_ADVANCED_MODE_INVERT_OVG: return VK_BLEND_OP_INVERT_OVG_EXT;
+    case NVN_BLEND_ADVANCED_MODE_EXCLUSION: return VK_BLEND_OP_EXCLUSION_EXT;
+    case NVN_BLEND_ADVANCED_MODE_INVERT: return VK_BLEND_OP_INVERT_EXT;
+    case NVN_BLEND_ADVANCED_MODE_INVERT_RGB: return VK_BLEND_OP_INVERT_RGB_EXT;
+    case NVN_BLEND_ADVANCED_MODE_LINEARDODGE: return VK_BLEND_OP_LINEARDODGE_EXT;
+    case NVN_BLEND_ADVANCED_MODE_LINEARBURN: return VK_BLEND_OP_LINEARBURN_EXT;
+    case NVN_BLEND_ADVANCED_MODE_VIVIDLIGHT: return VK_BLEND_OP_VIVIDLIGHT_EXT;
+    case NVN_BLEND_ADVANCED_MODE_LINEARLIGHT: return VK_BLEND_OP_LINEARLIGHT_EXT;
+    case NVN_BLEND_ADVANCED_MODE_PINLIGHT: return VK_BLEND_OP_PINLIGHT_EXT;
+    case NVN_BLEND_ADVANCED_MODE_HARDMIX: return VK_BLEND_OP_HARDMIX_EXT;
+    case NVN_BLEND_ADVANCED_MODE_HSL_HUE: return VK_BLEND_OP_HSL_HUE_EXT;
+    case NVN_BLEND_ADVANCED_MODE_HSL_SATURATION: return VK_BLEND_OP_HSL_SATURATION_EXT;
+    case NVN_BLEND_ADVANCED_MODE_HSL_COLOR: return VK_BLEND_OP_HSL_COLOR_EXT;
+    case NVN_BLEND_ADVANCED_MODE_HSL_LUMINOSITY: return VK_BLEND_OP_HSL_LUMINOSITY_EXT;
+    default: return 0;
+    }
 }
 // NVN primitive → Vulkan topology; *expand: 1 quads, 2 line loop (indices made on the CPU), 0 none; -1 = not drawable
 static VkPrimitiveTopology topology(int prim, int *expand) {
@@ -3128,6 +3181,10 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     if (g_fs_sub) { int rg = vka_shader_tex_range(g_fs_sub);   // a texture retype starts from the library's module, not the moved inputs: not drawn (the colour draw then tests LEQUAL)
                     if (rg >= 0 && rg < 5 && (k.tex_u[rg] | k.tex_s[rg])) { VRED_ONCE("mesh_prepass_cut: the prepass's pixel shader %016llx reads integer textures: its depth not drawn", (unsigned long long)g_fs_sub->key); return; } }
     k.topo = mesh ? 0 : (uint8_t)topo_class(topo);
+    k.sample_mask = d->sample_mask;   // [re4-batch2-v1]
+    if (d->sample_mask != 0xffffffffu) vka_b2_inc(VKA_B2_SAMPLE_MASK);
+    if (d->conservative && V.conservative) { k.conservative = (uint8_t)d->conservative; memcpy(&k.cons_dilate_bits, &d->cons_dilate, 4); vka_b2_inc(VKA_B2_CONSERVATIVE); }
+    else if (d->conservative) vka_b2_inc(VKA_B2_CONSERVATIVE_FALLBACK);
     k.patch_cp = k.topo == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST ? (uint8_t)d->patch_size : 0;
     if (k.patch_cp && d->bst[4]) {
         k.tess_mode = (uint8_t)vka_tess_mode(vka_program_tess_decl(d->bst[4], 4),
@@ -3173,13 +3230,24 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
                                                                        out_cls == 0 ? "float" : out_cls == 1 ? "sint" : "uint", att_cls == 0 ? "float" : att_cls == 1 ? "sint" : "uint", i);
             written = 0;
         }
-        k.att[i].mask = written ? (uint8_t)(m & fs->fcomp[i]) : 0;   // outputs, and components of an output, the shader does not write leave the target as it was (Maxwell writes only the shader's outputs)
+        uint32_t fc = fs && fs->fcomp[i] ? fs->fcomp[i] : 0xf;   // [re4-batch2-v1] fail open: fcomp 0 (unknown width/shape) must not blank a written target
+        if (written && fs && !fs->fcomp[i]) vka_b2_inc(VKA_B2_FCOMP_FAILOPEN);
+        k.att[i].mask = written ? (uint8_t)(m & fc) : 0;   // outputs, and components of an output, the shader does not write leave the target as it was (Maxwell writes only the shader's outputs)
         if (written && (d->color.blend_en >> i & 1) && att_cls == DMSH_VK_TYPE_FLOAT) {
-            blend_st b = adv_blend(d->blend[i]);
+            blend_st raw = d->blend[i];
+            int adv_first = -1; for (uint32_t j = 0; j < i; j++) if (k.adv[j]) { adv_first = (int)j; break; }
+            if (raw.adv && V.adv_blend && adv_vk_op(raw.adv) && (adv_first < 0 || ((k.adv[adv_first] >> 6) & 7) == (unsigned)(raw.adv_npm | raw.adv_ovl << 1))) {
+                k.adv[i] = (uint16_t)(raw.adv | raw.adv_npm << 6 | raw.adv_ovl << 7);   // [re4-batch2-v1] EXT advanced blend (vka_pso.c)
+                k.att[i] = (typeof(k.att[i])){1, 0, 0, 0, 0, 0, 0, (uint8_t)(m & fc)};
+                vka_b2_inc(VKA_B2_ADV_EXT);
+                continue;
+            }
+            if (raw.adv) vka_b2_inc(VKA_B2_ADV_FALLBACK);
+            blend_st b = adv_blend(raw);
             if (variant != DMSH_VK_MOD_DUAL && (is_src1(b.src_rgb) || is_src1(b.dst_rgb) || is_src1(b.src_a) || is_src1(b.dst_a))) {   // no second source: it reads as zero
                 src1_used = 1; b.src_rgb = zero_src1(b.src_rgb); b.dst_rgb = zero_src1(b.dst_rgb); b.src_a = zero_src1(b.src_a); b.dst_a = zero_src1(b.dst_a); }
-            if ((m & fs->fcomp[i]) != m) SC_INC(vka_iface_blend_fcomp);   // [re4-iface-v1] the blended mask below keeps fcomp, as the unblended one does
-            k.att[i] = (typeof(k.att[i])){1, (uint8_t)bfac(b.src_rgb), (uint8_t)bfac(b.dst_rgb), (uint8_t)bop(b.eq_rgb), (uint8_t)bfac(b.src_a), (uint8_t)bfac(b.dst_a), (uint8_t)bop(b.eq_a), (uint8_t)(m & fs->fcomp[i])};
+            if ((m & fc) != m) SC_INC(vka_iface_blend_fcomp);   // [re4-iface-v1] the blended mask below keeps fcomp, as the unblended one does
+            k.att[i] = (typeof(k.att[i])){1, (uint8_t)bfac(b.src_rgb), (uint8_t)bfac(b.dst_rgb), (uint8_t)bop(b.eq_rgb), (uint8_t)bfac(b.src_a), (uint8_t)bfac(b.dst_a), (uint8_t)bop(b.eq_a), (uint8_t)(m & fc)};
         }
     }
     if (src1_used) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 4)
@@ -3525,7 +3593,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
         }
     }
     #undef PSQ
-    g_draws++; if (mesh || memu_e) SC_INC(g_sc_mesh);
+    g_draws++; if (mesh || memu_e) { SC_INC(g_sc_mesh); vka_b2_inc(VKA_B2_MESH_SEEN); }   // [re4-batch2-v1] mesh census
     vkhd_push(&g_hd, g_hd_segment, g_slot, g_hd_part, VKHD_DRAW, ind != 0, sh[0] ? sh[0]->key : 0, sh[1] ? sh[1]->key : 0,
               sh[2] ? sh[2]->key : 0, sh[6] ? sh[6]->key : 0, sh[7] ? sh[7]->key : 0, 0,
               (uint32_t)(dw ? dw->count : di->count), inst,

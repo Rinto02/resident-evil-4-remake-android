@@ -195,6 +195,26 @@ class Library:
                         (b[0]==VK['KIND_SBUF_UBO'] and struct.unpack_from('<h',b,8)[0]==-2): out.add(f'{key:016x}'); break
         return out
 
+    def batch2_keys(self, zstd):
+        """[re4-batch2-v1] Repair classes in the base library, by signature: 'vec4_32' unsplit indexed IO,
+        'split' dm_io variables from the previous split (their phys ALD/AST delta and split shape change),
+        'nonvec' located array IO that is not the exact f32 vec4[32]@0, 'alpha_half' a half vec4 colour 0
+        with no dm_alpha_func test yet. Derivative/IPA classes ride the split/vec4_32 signatures (their
+        indexed form is the same array IO); a module already carrying the alpha test is not reselected."""
+        out = {'vec4_32': set(), 'split': set(), 'nonvec': set(), 'alpha_half': set()}
+        for i in range(self.ne):
+            o = self.eo + ENTRY.size * i
+            if self.m[o + 16] not in (VK['STAGE_VS'], VK['STAGE_GS'], VK['STAGE_FS'], VK['STAGE_MS']): continue
+            key, _e, _b, _c1, mods = self.entry(i)
+            for variant, size, stored, codec in mods:
+                if variant != VK['MOD_BASE']: continue
+                try: data = spirv(stored, codec, zstd)
+                except Exception: break
+                if len(data) == size:
+                    for cls in spv_batch2_classes(data): out[cls].add(key)
+                break
+        return out
+
     def iface_keys(self, zstd):
         """[re4-iface-v1] Keys whose base module declares a vec4[32] array Input or Output (the indexed attributes:
         a physical ALD / AST, whose components the translator read and wrote at one element before the
@@ -212,7 +232,7 @@ class Library:
                 if variant != VK['MOD_BASE']: continue
                 try: data = spirv(stored, codec, zstd)
                 except Exception: break
-                if len(data) == size and spv_vec4_32_io(data): out.add(key)
+                if len(data) == size and spv_batch2_classes(data): out.add(key)   # [re4-batch2-v1] incl. already-split dm_io
                 break
         return out
 
@@ -249,6 +269,46 @@ def spv_vec4_32_io(data):
         flt = types.get(vec[2])
         if flt and flt[0] & 0xffff == 22 and len(flt) >= 3 and flt[2] == 32: return True
     return False
+
+
+def spv_batch2_classes(data):
+    """[re4-batch2-v1] Which repair classes a base module's SPIR-V shows (see Library.batch2_keys). Pure."""
+    if len(data) % 4 or len(data) < 20: return set()
+    w = struct.unpack(f'<{len(data) // 4}I', data)
+    if w[0] != 0x07230203: return set()
+    types, consts, vars_, loc, names = {}, {}, {}, {}, {}
+    i = 5
+    while i < len(w):
+        n, op = w[i] >> 16, w[i] & 0xffff
+        if not n or i + n > len(w): return set()
+        x = w[i:i + n]
+        if 19 <= op <= 39 and n >= 2: types[x[1]] = x
+        elif op == 43 and n >= 4: consts[x[2]] = x[3]
+        elif op == 59 and n >= 4: vars_[x[2]] = (x[1], x[3])
+        elif op == 71 and n >= 4 and x[2] == 30: loc[x[1]] = x[3]
+        elif op == 5 and n >= 3:   # OpName
+            raw = b''.join(struct.pack('<I', v) for v in x[2:]).split(b'\0')[0]
+            names[x[1]] = raw.decode('utf-8', 'replace')
+        i += n
+    out = set()
+    if any(re.fullmatch(r'dm_io\d+', nm) for nm in names.values()): out.add('split')
+    for vid, (ptr, sc) in vars_.items():
+        if sc not in (1, 3) or vid not in loc: continue
+        p = types.get(ptr)
+        if not p or p[0] & 0xffff != 32 or len(p) < 4: continue
+        t = types.get(p[3])
+        if not t: continue
+        if sc == 3 and loc[vid] == 0 and t[0] & 0xffff == 23 and len(t) >= 4 and t[3] == 4:
+            flt = types.get(t[2])
+            if flt and flt[0] & 0xffff == 22 and len(flt) >= 3 and flt[2] == 16 and 'dm_alpha_func' not in names.values():
+                out.add('alpha_half')
+        if t[0] & 0xffff != 28 or len(t) < 4: continue   # not an array
+        vec = types.get(t[2]); exact = False
+        if vec and vec[0] & 0xffff == 23 and len(vec) >= 4 and vec[3] == 4 and consts.get(t[3]) == 32 and loc[vid] == 0:
+            flt = types.get(vec[2])
+            exact = bool(flt and flt[0] & 0xffff == 22 and len(flt) >= 3 and flt[2] == 32)
+        out.add('vec4_32' if exact else 'nonvec')
+    return out
 
 
 def library_hashes(path, zstd, nj=8):
@@ -454,7 +514,7 @@ def repair_keys(keys, index, stage_of, facts, prev_facts, pairs, prev_pairs, vs_
     for k in list(closure):
         if stage_of.get(k) == 'ms':
             closure |= {p for p in (facts.get(k) or {}).get('pair', ()) if p in keys}
-    for k in failed:
+    for k in list(closure):   # [re4-batch2-v1] VS partners of failed AND interface-changed pixel shaders (pads/interface move with them)
         if stage_of.get(k) == 'ps':
             closure |= {v for v in vs_of.get(k, ()) if v in keys}
     return {'failed': failed, 'changed': changed, 'closure': closure}

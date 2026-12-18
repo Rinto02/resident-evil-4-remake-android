@@ -362,6 +362,8 @@ def diag_census_lines(results, stage_of, facts, bf_rw=1, bf_atomic=2, bf_noslot=
             line(f'{what}: {key} {unit}={n} shaders={len(shaders)}')
 
     bad = [r for r in results if r[1] != 'ok']
+    line(f"[re4-batch2-v1] mesh_failed={sum(1 for r in bad if stage_of.get(r[0]) in ('ms', 'ts'))} "
+         f"sured_failed={sum(1 for r in bad if 'SURED' in (r[2] or ''))} (census only: no mesh/SURED work without proof)")
     groups = {}
     for key, st, err, _ in bad: groups.setdefault((st, diag_error_group(err)), collections.Counter())[stage_of.get(key, '?')] += 1
     line(f'failure groups: {len(groups)} groups, {len(bad)} shaders (every group; only shader keys, instruction addresses/words, SPIR-V ids and validator line numbers normalized)')
@@ -1003,7 +1005,7 @@ def finish(key, w, job, c1):
     if stage == 'vs':
         want_in = {location for p in padding_partners(key) for location in PS_INPUTS.get(p, ())}
         pad = spv.init_outputs(m, want_in)
-    elif stage == 'ps': PS_INPUTS[key] = m.io_locations(spv.SC_INPUT)   # [re4-iface-v1] an array input's whole footprint, for the vertex pads
+    elif stage == 'ps': PS_INPUTS[key] = m.io_base_locations(spv.SC_INPUT)   # [re4-batch2-v1] base locations only, no 32 pads
     prim = spv.per_primitive_inputs(m, MESH_PRIM[key]) if stage == 'ps' and key in MESH_PRIM else []
     gl = stage in ('vs', 'ds', 'gs') and spv.gl_depth(m, VK['SPEC_GL_DEPTH'])
     if stage == 'ms':   # the translator adds the constant itself (job gl_depth_spec: a mesh program may not read its outputs back)
@@ -1612,7 +1614,8 @@ if _repair_lib:
                             _ln = _ln.removeprefix('# cover: ')
                             if _ln.strip() and not _ln.startswith('#'): _v, _p = _ln.split(); _prev_pairs[_v].add(_p)
             except (OSError, ValueError) as _e: _repair_stop(f'the previous tables cannot be read ({_e})')
-        _iface = _L.iface_keys(zstd)   # [re4-iface-v1] indexed-attribute (vec4[32] array IO) shaders: the phys ALD/AST component fix must reach them
+        _b2 = _L.batch2_keys(zstd); _iface = set().union(*_b2.values()) if _b2 else set()   # [re4-batch2-v1] repair classes (vk_android_delta.py)
+        print('[re4-batch2-v1] repair classes ' + ' '.join(f'{c}={len(s & set(keys))}' for c, s in sorted(_b2.items())), flush=True)
         REPAIR = delta.repair_keys(keys, _L.index, STAGE_OF, FACTS, _prev_facts, PAIRS, _prev_pairs, VS_OF, _L.noslot_keys() | _iface)
         print(f"[re4-storage-v1] repair retranslates {len(REPAIR['changed'])} changed/noslot shaders; census histogram below names cb_slot/cb_offset", flush=True)
         print(f"[re4-iface-v1] repair indexed-IO shaders in the base library: {len(_iface & set(keys))} (vec4[32] array IO, retranslated for the phys ALD/AST offset)", flush=True)
@@ -1818,7 +1821,10 @@ def translate_keys(ks, count=True):
             for k in sorted(_need):
                 if k not in PS_INPUTS:
                     h = result_head(result_path(k))
-                    if h and h['ps_inputs'] is not None: PS_INPUTS[k] = set(h['ps_inputs'])
+                    if h and h['ps_inputs'] is not None:
+                        _pi = set(h['ps_inputs'])
+                        if set(range(32)) <= _pi: _pi = (_pi - set(range(1, 32)))   # [re4-batch2-v1] an older library's 32 footprint: base only
+                        PS_INPUTS[k] = _pi
                     elif h and h.get('reused') and k in _need:   # kept from an older library: the inputs its base module reads, as finish() takes them
                         try: _r = read_result(k)[3]
                         except ResultCut:   # cut since the check: translated here, which gives its inputs (finish)
@@ -1827,7 +1833,7 @@ def translate_keys(ks, count=True):
                             if open_packs([k]): run_batch([k], False)
                             continue
                         _b = next(m for m in _r[1] if m[0] == VK['MOD_BASE'])
-                        PS_INPUTS[k] = spv.Module(delta.spirv(stored_bytes(_b[2]), _b[3], zstd)).io_locations(spv.SC_INPUT)   # [re4-iface-v1]
+                        PS_INPUTS[k] = spv.Module(delta.spirv(stored_bytes(_b[2]), _b[3], zstd)).io_base_locations(spv.SC_INPUT)   # [re4-batch2-v1] base only
         batches = [_phase[i:i + BATCH] for i in range(0, len(_phase), BATCH)]
         if not batches: continue
         pool = pool_for(-(-len(ks) // BATCH))

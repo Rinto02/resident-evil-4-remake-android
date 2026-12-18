@@ -185,5 +185,56 @@ class SplitArrayIo(unittest.TestCase):
         validate(self, m.data())
 
 
+class Batch2Split(unittest.TestCase):
+    """[re4-batch2-v1] The split is exact-shape only; PS_INPUTS are base locations; repair classes."""
+
+    def mutated(self, fn):
+        data, _ = vs_array_output()
+        w = list(struct.unpack(f'<{len(data) // 4}I', data))
+        fn(w)
+        return struct.pack(f'<{len(w)}I', *w)
+
+    def test_base_locations_no_pads(self):
+        data, _ = vs_array_output()
+        m = spv.Module(data)
+        self.assertEqual(m.io_base_locations(spv.SC_OUTPUT), {0, 40})
+        self.assertEqual(spv.split_array_io(m), (1, 0))
+        self.assertEqual(m.io_base_locations(spv.SC_OUTPUT), {0, 40})   # dm_io1..31 add no pads
+        self.assertEqual(delta.spv_batch2_classes(m.data()), {'split'})
+        validate(self, m.data())
+
+    def test_refusals(self):
+        def nonvec(w):   # vec4[16]: not the exact shape
+            for i in range(5, len(w)):
+                if w[i] & 0xffff == 43 and w[i + 3] == 32:
+                    w[i + 3] = 16
+        def footprint(w):   # the vec4 output inside 0..31
+            for i in range(5, len(w)):
+                if w[i] & 0xffff == 71 and w[i + 3] == 40:
+                    w[i + 3] = 5
+        def deco(w):   # Component decoration on the array: not allowlisted
+            for i in range(5, len(w)):
+                if w[i] & 0xffff == 71 and w[i + 3] == 40:
+                    w[i + 1], w[i + 2], w[i + 3] = 11, 31, 0
+                    return
+        for name, fn in (('nonvec', nonvec), ('footprint', footprint), ('deco', deco)):
+            with self.subTest(name=name):
+                m = spv.Module(self.mutated(fn))
+                self.assertEqual(spv.split_array_io(m), (0, 1))
+        data, _ = vs_array_output()
+        m = spv.Module(data)
+        m.ins.insert(3, ins(spv.OP_NAME, 99, *spv.lit_string('dm_pv0'))); m.names[99] = 'dm_pv0'
+        self.assertEqual(spv.split_array_io(m), (0, 1), 'dm_pv present: refused')
+        self.assertIn('nonvec', delta.spv_batch2_classes(self.mutated(nonvec)))
+        self.assertIn('vec4_32', delta.spv_batch2_classes(data))
+
+    def test_alpha_half_class(self):
+        half = ps_colour([ins(spv.OP_TYPE_FLOAT, 10, 16), ins(spv.OP_TYPE_VECTOR, 11, 10, 4)], 11, caps=(9,))
+        self.assertIn('alpha_half', delta.spv_batch2_classes(half))
+        m = spv.Module(half)
+        self.assertTrue(spv.alpha_test(m, 7))
+        self.assertNotIn('alpha_half', delta.spv_batch2_classes(m.data()))   # repaired: not reselected
+
+
 if __name__ == '__main__':
     unittest.main()

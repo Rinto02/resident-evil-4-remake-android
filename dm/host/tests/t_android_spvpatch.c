@@ -611,6 +611,13 @@ int main(void) {
             5u << 16 | 65, 4, 10, 8, 7, 3u << 16 | 62, 10, 11,  // w
             1u << 16 | 253, 1u << 16 | 56};
         CHECK(!vka_spv_fout_comps(zw, sizeof zw / 4, m) && m[0] == 0xc, "stores into z and w only: mask %x", m[0]);
+        {   // [re4-batch2-v1] a half (and int) output is recognised: its mask was 0, which zeroed the colour write mask (hair)
+            uint32_t half[sizeof zw / 4]; memcpy(half, zw, sizeof zw);
+            for (size_t i = 5; i < sizeof half / 4; i += half[i] >> 16) if ((half[i] & 0xffff) == 22) half[i + 2] = 16;
+            CHECK(!vka_spv_fout_comps(half, sizeof half / 4, m) && m[0] == 0xc, "half output z/w mask %x", m[0]);
+            for (size_t i = 5; i < sizeof half / 4; i += half[i] >> 16) if ((half[i] & 0xffff) == 22) half[i + 2] = 64;
+            CHECK(!vka_spv_fout_comps(half, sizeof half / 4, m) && m[0] == 0xc, "double output z/w mask %x", m[0]);
+        }
     }
     {   // Dual-source blending (vka_spv_dual_source): a pixel shader writing vec4 outputs at locations 0 and 1 gets output 1 at Location 0 Index 1
         // ids: 1 float, 2 vec4, 3 ptr Output vec4, 4 / 5 the outputs, 6 void, 7 fn type, 8 main, 9 label, 10 const 1.0, 11 vec4 of it

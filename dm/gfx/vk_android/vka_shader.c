@@ -6,6 +6,7 @@
 // thread), not at nvnProgramSetShaders
 #if defined(__ANDROID__)
 #include "vka.h"
+#include "vka_batch2.h"
 #include "vka_tess.h"
 #include "vka_memu_spv.h"
 #include "../nvn/nvn_mtl.h"
@@ -674,6 +675,17 @@ void vka_iface_census_stats(char *out, size_t n) {
     for (int k = 1; k < 32; k++) if (rp.skind[k]) { IF_PUT("%sskind_%s:%llu", any ? "," : "", kind[k] ? kind[k] : "?", (unsigned long long)rp.skind[k]); any = 1; }
     if (!any) IF_PUT("0");
     IF_PUT(" alpha_no_test=%llu blend_fcomp=%llu", IF_GET(vka_iface_alpha_no_test), IF_GET(vka_iface_blend_fcomp));
+    {   // [re4-batch2-v1] the batch counters (vka_batch2.h), cumulative
+        static const char *bn[VKA_B2_N] = {"fcomp_half", "fcomp_failopen", "desc_repeat_b2", "samp_repeat", "border_custom", "border_fallback", "mirror_border",
+            "clear_masked_color", "clear_masked_tex", "clear_masked_skip", "adv_ext", "adv_fallback", "sample_mask", "sample_mask_fallback",
+            "conservative", "conservative_fallback", "tiled_queued", "tiled_recorded", "tiled_skip_unsafe", "tiled_skip_shape",
+            "tiled_image_comp", "tiled_store", "tiled_copy", "push_deferred", "mesh_seen", "clear_masked_stencil"};
+        IF_PUT(" [re4-batch2-v1]");
+        for (int i = 0; i < VKA_B2_N; i++) {
+            unsigned long long v = i == VKA_B2_PUSH_DEFERRED ? (unsigned long long)dm_push_deferred_count() : IF_GET(vka_batch2_counts[i]);
+            IF_PUT(" %s=%llu", bn[i], v);
+        }
+    }
     #undef IF_PUT
     #undef IF_GET
 }
@@ -682,7 +694,10 @@ static VkShaderModule spv_module_(const vka_shlib *L, const dmsh_vk_entry *e, co
     if (!w) { *why = err; return VK_NULL_HANDLE; }
     if (census) iface_module_census(e, w, nb / 4);   // [re4-iface-v1] the base module as built, before the replay's rewrites
     if (compute) resolve_uniform_images(compute, w, nb / 4, 0);
-    if (fcomp && vka_spv_fout_comps(w, nb / 4, fcomp)) memset(fcomp, 0xf, 8);   // a pixel shader's output components (the colour write mask: vka_draw.c)
+    if (fcomp) {   // [re4-batch2-v1] half outputs counted: their fcomp mask was 0 before the width fix
+        for (size_t i = 5; i + 2 < nb / 4;) { uint32_t op = w[i] & 0xffff, len = w[i] >> 16; if (!len) break;
+            if (op == 22 && len >= 3 && w[i + 2] == 16) { vka_b2_inc(VKA_B2_FCOMP_HALF); break; } i += len; }
+        if (vka_spv_fout_comps(w, nb / 4, fcomp)) memset(fcomp, 0xf, 8); }   // a pixel shader's output components (the colour write mask: vka_draw.c)
     prep_words(e, key, &w, &nb);
     if (compute && e->mod_count == 1) compute->empty_compute = vka_spv_compute_empty(w, nb / 4);
     VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = nb, .pCode = w};

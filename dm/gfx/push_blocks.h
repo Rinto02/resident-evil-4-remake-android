@@ -39,6 +39,7 @@ static inline int dm_push_replay_ok(int compute, uint32_t off, uint32_t n) {
 // (hle_nvn.c): plain pushes accepted by kind and block, and the ones dropped as not that shape (the deferred pair is censused there, not here)
 typedef struct { uint64_t accepted[2][DM_PUSH_BLOCKS_GFX], invalid[2]; } dm_push_stats;
 void dm_push_stats_get(dm_push_stats *out);
+uint64_t dm_push_deferred_count(void);   // [re4-batch2-v1] deferred push calls censused (hle_nvn.c), not recorded
 // Bind side (vk_android/vka_bind.c): SBUF_UBO reg DM_PUSH_SBUF_UBO_REG walks by kind (0 graphics, 1 compute), the address word nonzero, zero, or the
 // record's offset outside the kind's logical size. first[2][3]: of the nonzero addresses, one walk in 64 sampled for the class of the first word at the
 // bound address (0 unreadable, 1 zero, 2 nonzero; counts only, never the word or the address), so a c[24] address naming empty or absent memory is

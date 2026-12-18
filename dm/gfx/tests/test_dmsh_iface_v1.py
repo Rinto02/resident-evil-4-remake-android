@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """[re4-iface-v1] Ampere indexed attributes and derivative masks through the offline translator (arch sm86):
-a physical ALD / AST of four components addresses Ra + imm11 + index * 4 (every component read and wrote the
-first one's element before), and FSWZADD masks 0x66 / 0x5a over a quad shuffle fold to DPdx / DPdy (the
+a physical ALD / AST of four components addresses Ra + index * 4 - 0x80, imm11 dropped ([re4-batch2-v1]:
+CI35 component 0 correct proved Ra already carries the whole address; adding imm11 shifted every component),
+and FSWZADD masks 0x66 / 0x5a over a quad shuffle fold to DPdx / DPdy (the
 Maxwell masks 0x99 / 0xa5 already did; the Ampere complements ran unfolded). Synthetic instructions only.
 Set DMSH_TEST_XLATE to the offline translator."""
 import json, os, struct, subprocess, tempfile, unittest
@@ -90,21 +91,23 @@ class IfaceV1(unittest.TestCase):
             return (work / 'k.spv').read_bytes()
 
     def test_phys_ald_components_step(self):
-        # R10 from a constant buffer (a runtime address), ALD R20..R23, a[R10 + 0x240], phys: the component
-        # offsets from the user attribute base 0x80 are 0x1c0, 0x1c4, 0x1c8, 0x1cc
+        # R10 from a constant buffer (a runtime address), ALD R20..R23, a[R10 + 0x240], phys: [re4-batch2-v1]
+        # imm11 (0x240) is dropped, the component offsets are index * 4 - 0x80
         code = bytes(0x80) + inst(*mov_cbuf(10)) + inst(*ald(20, 10, 0x240))
         code += b''.join(inst(*stg(20 + i)) for i in range(4)) + inst(*EXIT)
         consts = constants(self.translate(code, 'vs'))
-        for delta in (0x1c0, 0x1c4, 0x1c8, 0x1cc):
-            self.assertIn(delta, consts)
+        for delta in (-0x80, -0x7c, -0x78, -0x74):
+            self.assertIn(delta & 0xffffffff, consts)
+        self.assertNotIn(0x1c0, consts)
 
     def test_phys_ast_components_step(self):
         code = bytes(0x80) + inst(*mov_cbuf(10))
         code += b''.join(inst(*mov_cbuf(20 + i)) for i in range(4))
         code += inst(*ast(10, 20, 0x240)) + inst(*EXIT)
         consts = constants(self.translate(code, 'vs'))
-        for delta in (0x1c0, 0x1c4, 0x1c8, 0x1cc):
-            self.assertIn(delta, consts)
+        for delta in (-0x80, -0x7c, -0x78, -0x74):
+            self.assertIn(delta & 0xffffffff, consts)
+        self.assertNotIn(0x1c0, consts)
 
     def test_ipa_idx_constant_no_w_multiply(self):
         # IPA.IDX R6, a[UR0 + 0x80]: frequency 1 (constant, flat) reads as it is; frequency 0 (pass,

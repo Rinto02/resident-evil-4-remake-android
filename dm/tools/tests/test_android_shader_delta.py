@@ -859,6 +859,9 @@ class Repair(unittest.TestCase):
         self.assertEqual((bare['changed'], bare['closure']), (set(), {ms, ps}), 'no previous tables: the failed and their partners alone')
         noslot = delta.repair_keys(keys, {k: 0 for k in keys}, stage, facts, None, {}, None, {}, noslot={keep, 'zz'})
         self.assertEqual((noslot['changed'], noslot['closure']), ({keep}, {keep}), '[re4-storage-v1] a noslot SBUF entry is retranslated, never reused')
+        iface = delta.repair_keys(keys, {k: 0 for k in keys}, stage, facts, None, {}, None, {ps: {vs}}, noslot={ps})
+        self.assertEqual((iface['changed'], iface['closure']), ({ps}, {ps, vs}),
+                         '[re4-batch2-v1] an iface-changed pixel shader closes over its vertex partner too')
 
     def test_noslot_keys_selects_reg_minus2(self):
         # [re4-literal-base-v1] an older library's SBUF_UBO reg -2 entry (a c[1] pair read as an address) is retranslated by a

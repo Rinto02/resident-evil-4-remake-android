@@ -5,6 +5,7 @@
 // until the shader side lands. Every transfer op is followed by a full memory barrier: correct, not fast
 #if defined(__ANDROID__)
 #include "vka.h"
+#include "vka_batch2.h"
 #include "vka_hangparts.h"
 #include "vka_hangdraw.h"   // [re4-hangdraw-v2] the stuck part's shaders, and the hang record's accumulated counts
 #include "../nvn/nvn_mtl.h"
@@ -1410,6 +1411,109 @@ void vka_clear_outside(const vka_pclear *c) {
                 : VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
     vka_barrier_stages(g_cb, stage, access, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
 }
+// [re4-batch2-v1] A masked colour / texture clear as a draw (Vulkan clears write every channel): the present's
+// fullscreen triangle + a fragment shader outputting the push-constant clear value, colour write mask = the
+// clear's channel mask. kind 0 float / 1 uint / 2 sint (vka_fmt.kind); raw = the shader output's 32-bit words.
+static uint32_t masked_clear_frag(int kind, uint32_t *w) {
+    // ids: 1 main 2 out 3 void 4 fn 5 scalar 6 vec4 7 block 8 ptr_pc_block 9 ptr_pc_vec 10 ptr_out 11 pc 12 const0 13 chain 14 val 15 label
+    uint32_t n = 0;
+    #define W(x) w[n++] = (x)
+    #define INS(op, ...) do { uint32_t a_[] = {__VA_ARGS__}; W((uint32_t)(sizeof a_ / sizeof *a_ + 1) << 16 | (op)); for (size_t i_ = 0; i_ < sizeof a_ / sizeof *a_; i_++) W(a_[i_]); } while (0)
+    W(0x07230203); W(0x00010000); W(0); W(17); W(0);
+    INS(17, 1);                    // OpCapability Shader
+    INS(14, 0, 1);                 // OpMemoryModel Logical GLSL450
+    INS(15, 4, 1, 0x6e69616d, 0, 2);   // OpEntryPoint Fragment main "main" out
+    INS(16, 1, 7);                 // OpExecutionMode OriginUpperLeft
+    INS(71, 2, 30, 0);             // OpDecorate out Location 0
+    INS(71, 7, 2);                 // OpDecorate block Block
+    INS(72, 7, 0, 35, 24);         // [re4-batch2-v1] OpMemberDecorate block 0 Offset 24 (after the vertex push words)
+    INS(19, 3);                    // OpTypeVoid
+    INS(33, 4, 3);                 // OpTypeFunction
+    if (kind == 0) INS(22, 5, 32); else INS(21, 5, 32, kind == 2 ? 1 : 0);   // OpTypeFloat / OpTypeInt
+    INS(23, 6, 5, 4);              // OpTypeVector vec4
+    INS(30, 7, 6);                 // OpTypeStruct block
+    INS(32, 8, 9, 7);              // OpTypePointer PushConstant block
+    INS(32, 9, 9, 6);              // OpTypePointer PushConstant vec4
+    INS(32, 10, 3, 6);             // OpTypePointer Output vec4
+    INS(21, 16, 32, 0);            // OpTypeInt u32 (the access-chain index)
+    INS(43, 16, 12, 0);            // OpConstant 0
+    INS(59, 8, 11, 9);             // OpVariable pc PushConstant
+    INS(59, 10, 2, 3);             // OpVariable out Output
+    INS(54, 3, 1, 0, 4);           // OpFunction
+    INS(248, 15);                  // OpLabel
+    INS(65, 9, 13, 11, 12);        // OpAccessChain pc[0]
+    INS(61, 6, 14, 13);            // OpLoad
+    INS(62, 2, 14);                // OpStore out
+    INS(253);                      // OpReturn
+    INS(56);                       // OpFunctionEnd
+    #undef INS
+    #undef W
+    return n;
+}
+static struct { VkFormat f; uint32_t samples, mask; int kind; VkPipeline p; } g_mcc[16]; static int g_nmcc; static VkPipelineLayout g_mcc_lay; static VkShaderModule g_mcc_vs, g_mcc_fs[3];
+static VkPipeline masked_clear_pipeline(VkFormat fmt, uint32_t samples, uint32_t mask, int kind) {
+    for (int i = 0; i < g_nmcc; i++) if (g_mcc[i].f == fmt && g_mcc[i].samples == samples && g_mcc[i].mask == mask && g_mcc[i].kind == kind) return g_mcc[i].p;
+    if (g_nmcc == 16) return VK_NULL_HANDLE;
+    VkResult r = 0;
+    if (!g_mcc_lay) {
+        VkPushConstantRange pc = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 40};
+        VkPipelineLayoutCreateInfo li = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .pushConstantRangeCount = 1, .pPushConstantRanges = &pc};
+        VkShaderModuleCreateInfo mv = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof vka_rot_vert, .pCode = vka_rot_vert};
+        if ((r = vk.vkCreatePipelineLayout(V.dev, &li, NULL, &g_mcc_lay)) || (r = vk.vkCreateShaderModule(V.dev, &mv, NULL, &g_mcc_vs))) { VRED("masked clear: layout / shader %d", r); return VK_NULL_HANDLE; }
+    }
+    if (!g_mcc_fs[kind]) {
+        uint32_t w[64]; uint32_t nw = masked_clear_frag(kind, w);
+        VkShaderModuleCreateInfo mf = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = nw * 4, .pCode = w};
+        if ((r = vk.vkCreateShaderModule(V.dev, &mf, NULL, &g_mcc_fs[kind]))) { VRED("masked clear fragment shader kind %d: %d", kind, r); return VK_NULL_HANDLE; }
+    }
+    VkPipelineShaderStageCreateInfo st[2] = {
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = g_mcc_vs, .pName = "main"},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = g_mcc_fs[kind], .pName = "main"}};
+    VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+    VkPipelineViewportStateCreateInfo vp = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1};
+    VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE, .lineWidth = 1};
+    VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = (VkSampleCountFlagBits)samples};
+    VkPipelineDepthStencilStateCreateInfo dss = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    VkPipelineColorBlendAttachmentState att = {.blendEnable = VK_FALSE, .colorWriteMask = (VkColorComponentFlags)mask};
+    VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &att};
+    VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2, .pDynamicStates = dyn};
+    VkPipelineRenderingCreateInfo rci = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = 1, .pColorAttachmentFormats = &fmt};
+    VkGraphicsPipelineCreateInfo gi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &rci, .stageCount = 2, .pStages = st, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
+        .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms, .pDepthStencilState = &dss, .pColorBlendState = &cb, .pDynamicState = &ds, .layout = g_mcc_lay};
+    VkPipeline p = VK_NULL_HANDLE;
+    if ((r = vk.vkCreateGraphicsPipelines(V.dev, VK_NULL_HANDLE, 1, &gi, NULL, &p))) { VRED_ONCE("masked clear pipeline (format %d mask %#x): %d", fmt, mask, r); return VK_NULL_HANDLE; }
+    g_mcc[g_nmcc++] = (typeof(g_mcc[0])){fmt, samples, mask, kind, p};
+    return p;
+}
+static int masked_clear_draw(vka_img *im, VkFormat fmt, int kind, uint32_t lv, uint32_t l0, uint32_t nl, VkRect2D rc, uint32_t mask, const uint32_t raw[4]) {
+    if (!(im->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) { vka_b2_inc(VKA_B2_CLEAR_MASKED_SKIP); VRED_ONCE("masked clear of a texture that cannot be an attachment (serial %llu): skipped, counted", (unsigned long long)im->serial); return 0; }
+    VkPipeline p = masked_clear_pipeline(fmt, im->samples, mask & 0xf, kind);
+    if (!p) { vka_b2_inc(VKA_B2_CLEAR_MASKED_SKIP); return 0; }
+    uint32_t w = im->w >> lv ? im->w >> lv : 1, h = im->h >> lv ? im->h >> lv : 1;
+    if (rc.offset.x < 0) { rc.extent.width = rc.offset.x + (int32_t)rc.extent.width > 0 ? (uint32_t)(rc.offset.x + (int32_t)rc.extent.width) : 0; rc.offset.x = 0; }
+    if (rc.offset.y < 0) { rc.extent.height = rc.offset.y + (int32_t)rc.extent.height > 0 ? (uint32_t)(rc.offset.y + (int32_t)rc.extent.height) : 0; rc.offset.y = 0; }
+    if ((uint32_t)rc.offset.x >= w || (uint32_t)rc.offset.y >= h || !rc.extent.width || !rc.extent.height) { vka_b2_inc(VKA_B2_CLEAR_MASKED_SKIP); return 0; }
+    if (rc.extent.width > w - (uint32_t)rc.offset.x) rc.extent.width = w - (uint32_t)rc.offset.x;
+    if (rc.extent.height > h - (uint32_t)rc.offset.y) rc.extent.height = h - (uint32_t)rc.offset.y;
+    for (uint32_t l = l0; l < l0 + nl; l++) {
+        VkImageView view = vka_view(im, fmt, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, lv, 1, l, 1, NULL);
+        if (!view) { vka_b2_inc(VKA_B2_CLEAR_MASKED_SKIP); return 0; }
+        VkRenderingAttachmentInfo a = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+        VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {w, h}}, .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &a};
+        vk.vkCmdBeginRendering(g_cb, &ri);
+        uint32_t pc[10] = {0}; memcpy(pc + 6, raw, 16);   // vertex pc 24 bytes, then the fragment value
+        VkViewport v = {0, 0, (float)w, (float)h, 0, 1};
+        vk.vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+        vk.vkCmdPushConstants(g_cb, g_mcc_lay, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, pc);
+        vk.vkCmdSetViewport(g_cb, 0, 1, &v); vk.vkCmdSetScissor(g_cb, 0, 1, &rc);
+        vk.vkCmdDraw(g_cb, 3, 1, 0, 0);
+        vk.vkCmdEndRendering(g_cb);
+    }
+    vka_dyn_invalidate();
+    return 1;
+}
 static void clear_color(const p_clear_color *c) {
     vka_rp_prep_clear(&S.rt, S.has_rt);
     if (S.rc_skip) return;
@@ -1419,15 +1523,20 @@ static void clear_color(const p_clear_color *c) {
     vka_img *im = vka_tex_get(t, g_cb); vka_fmt f;
     if (!im || !vka_fmt_of(hv && v->set_format ? v->format : t->d.format, &f)) return;
     if (f.kind >= 3) { VRED_ONCE("color clear of a depth texture (format %#x)", t->d.format); return; }
-    if ((c->mask & 0xf) != 0xf) { VRED_ONCE("color clear with channel mask %#x is not on Vulkan yet (needs a pipeline): skipped", c->mask); return; }
     if (!vka_tex_own(im, g_cb)) return;
     uint32_t lv, l0, nl; rt_range(im, v, hv, &lv, &l0, &nl);
     if (lv >= im->levels || !nl) return;
     VkRect2D rc; int part = scissored(im, lv, &rc);
     if (!rc.extent.width) return;
+    if ((c->mask & 0xf) != 0xf) {   // [re4-batch2-v1] masked colour clear drawn, honouring the channel mask
+        vka_rp_end();
+        VkClearColorValue raw = color_value(&(vka_fmt){.kind = f.kind}, c->rgba);   // linear (sRGB view encodes)
+        if (masked_clear_draw(im, f.view, f.kind, lv, l0, nl, rc, c->mask & 0xf, raw.uint32)) vka_b2_inc(VKA_B2_CLEAR_MASKED_COLOR);
+        vka_img_color_written(im, lv); g_stat_ops++; vka_barrier(g_cb); return;
+    }
     vka_fmt fl = f; fl.srgb = 0;   // in a pass the attachment is the sRGB view: the clear colour stays linear there
     vka_pclear pc = {c->index, im, f.vk, VK_IMAGE_ASPECT_COLOR_BIT, lv, l0, nl, rc, !part, {.color = color_value(&f, c->rgba)}, {.color = color_value(&fl, c->rgba)}};
-    vka_img_written(im); g_stat_ops++;
+    vka_img_color_written(im, lv); g_stat_ops++;
     int inpass = clear_in_pass(&pc); if (!inpass) vka_clear_outside(&pc);
     if (g_rcl > 0 && im->d.target == NVN_TEXTURE_TARGET_3D) { g_rcl--; VLOG("rc 3d clear: frame %llu serial %llu %ux%ux%u fmt %#x level %u slices %u+%u of %u, %s, %s, rgba %g %g %g %g", (unsigned long long)g_frame, (unsigned long long)im->serial,
         im->w, im->h, vka_img_slices(im, 0), t->d.format, lv, l0, nl, vka_img_slices(im, lv), part ? "scissored" : "whole", inpass ? "in the pass" : "outside", c->rgba[0], c->rgba[1], c->rgba[2], c->rgba[3]); }   // DM_VK_RC_LOG
@@ -1486,6 +1595,7 @@ static void stencil_masked(vka_img *im, uint32_t lv, uint32_t l0, uint32_t nl, V
         vk.vkCmdEndRendering(g_cb);
     }
     vka_dyn_invalidate();   // its pipeline's static state replaced the draws' dynamic state
+    vka_b2_inc(VKA_B2_CLEAR_MASKED_STENCIL);   // [re4-batch2-v1]
 }
 static void clear_ds(const p_clear_ds *c) {
     vka_rp_prep_clear(&S.rt, S.has_rt);
@@ -1515,7 +1625,7 @@ static void clear_tex(const p_clear_tex *c) {
     vka_img *im = vka_tex_get(c->tex, g_cb); vka_fmt f;
     if (!im || !vka_fmt_of(c->has_view && c->view.set_format ? c->view.format : c->tex->d.format, &f)) return;
     if (f.kind >= 3) { VRED_ONCE("ClearTexture of a depth / stencil texture (format %#x)", c->tex->d.format); return; }
-    if ((c->mask & 0xf) != 0xf) { if (c->mask & 0xf) VRED_ONCE("ClearTexture with channel mask %#x is not on Vulkan yet: skipped", c->mask); return; }
+    if (!(c->mask & 0xf)) return;
     if (!vka_tex_own(im, g_cb)) return;
     uint32_t lv = c->has_view && c->view.set_levels ? c->view.base_level : 0, l0 = (c->has_view && c->view.set_layers ? c->view.min_layer : 0) + (uint32_t)c->r.zoffset, nl = c->r.depth > 0 ? (uint32_t)c->r.depth : 1;
     if (!vka_img_lv(im, &lv)) return;
@@ -1524,12 +1634,18 @@ static void clear_tex(const p_clear_tex *c) {
     uint32_t w, h; level_size(im, lv, &w, &h);
     VkClearValue val;
     if (c->is_uint) for (int i = 0; i < 4; i++) val.color.uint32[i] = c->c.u[i]; else val.color = color_value(&f, c->c.f);
+    if ((c->mask & 0xf) != 0xf) {   // [re4-batch2-v1] masked texture clear drawn (value as the transfer clear's, into the UNORM twin)
+        vka_rp_end();
+        VkRect2D rc = {{c->r.xoffset, c->r.yoffset}, {(uint32_t)c->r.width, (uint32_t)c->r.height}};
+        if (masked_clear_draw(im, f.vk, c->is_uint ? 1 : f.kind, lv, l0, nl, rc, c->mask & 0xf, val.color.uint32)) vka_b2_inc(VKA_B2_CLEAR_MASKED_TEX);
+        vka_img_color_written(im, lv); g_stat_ops++; vka_barrier(g_cb); return;
+    }
     if (c->r.xoffset == 0 && c->r.yoffset == 0 && (uint32_t)c->r.width >= w && (uint32_t)c->r.height >= h && f.vk == im->f.vk && (!is3d || (!l0 && nl == all))) {
         VkImageSubresourceRange rg = {VK_IMAGE_ASPECT_COLOR_BIT, lv, 1, is3d ? 0 : l0, is3d ? 1 : nl}; vk.vkCmdClearColorImage(g_cb, im->img, VK_IMAGE_LAYOUT_GENERAL, &val.color, 1, &rg);
     } else clear_rect(im, f.vk, VK_IMAGE_ASPECT_COLOR_BIT, lv, l0, nl, (VkRect2D){{c->r.xoffset, c->r.yoffset}, {(uint32_t)c->r.width, (uint32_t)c->r.height}}, &val);
     if (g_rcl > 0 && is3d) { g_rcl--; VLOG("rc 3d cleartexture: frame %llu serial %llu %ux%ux%u fmt %#x level %u slices %u+%u of %u, rect %d,%d %dx%d, %s, value %08x %08x %08x %08x", (unsigned long long)g_frame, (unsigned long long)im->serial,
         im->w, im->h, vka_img_slices(im, 0), c->tex->d.format, lv, l0, nl, all, c->r.xoffset, c->r.yoffset, c->r.width, c->r.height, f.vk == im->f.vk ? "own format" : "view format", val.color.uint32[0], val.color.uint32[1], val.color.uint32[2], val.color.uint32[3]); }   // DM_VK_RC_LOG
-    vka_img_written(im); g_stat_ops++;
+    vka_img_color_written(im, lv); g_stat_ops++;
     vka_barrier(g_cb);
 }
 
@@ -2184,7 +2300,7 @@ static int memu_allowed(uint32_t op) {
     case OP_REPORT_COUNTER: case OP_RESET_COUNTER: case OP_FENCE_SYNC: case OP_VIEWPORTS: case OP_DEPTH_RANGE: case OP_BIND_PROGRAM: case OP_BIND_STATE: case OP_BIND_VATTR:
     case OP_BIND_VSTREAM: case OP_BIND_VBUF: case OP_BIND_VBUF1: case OP_BIND_UBO: case OP_BIND_UBO_SMALL: case OP_BIND_SSBO: case OP_BIND_TEX: case OP_BIND_TEX1: case OP_BIND_SAMP:
     case OP_BIND_IMG: case OP_STENCIL: case OP_POLY_OFFSET: case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: case OP_BLEND_COLOR: case OP_DEPTH_CLAMP: case OP_TF_BIND: case OP_TF_STATE:
-    case OP_DEPTH_BOUNDS: case OP_RAST_DISCARD: case OP_VP_SWIZZLE: case OP_PRIM_RESTART: case OP_ALPHA_REF: case OP_PUSH_CONST: case OP_PATCH_SIZE: return 1;
+    case OP_DEPTH_BOUNDS: case OP_RAST_DISCARD: case OP_VP_SWIZZLE: case OP_PRIM_RESTART: case OP_ALPHA_REF: case OP_PUSH_CONST: case OP_PATCH_SIZE: case OP_SAMPLE_MASK: case OP_CONSERVATIVE: return 1;
     default: return 0;
     }
 }

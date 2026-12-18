@@ -47,10 +47,9 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
                 if (phys)
                 {
-                    // [re4-iface-v1] The physical address is Ra + imm11, and a multi-component access steps 4 bytes a component, as the
-                    // fixed form's imm11 + index * 4 does: without both, every component read the first one's element (Ampere's
-                    // a[Ra + addr] form; Maxwell's phys has imm11 = 0 by construction, so only its index step was missing)
-                    int delta = imm11 + index * 4 - AttributeConsts.UserAttributeBase;
+                    // [re4-batch2-v1] Ra already carries the whole attribute address (CI35 component 0 proved it): imm11 is not an
+                    // added offset here, only the per-component 4-byte step is. Adding imm11 shifted every phys read/store.
+                    int delta = index * 4 - AttributeConsts.UserAttributeBase;
                     Operand offset = delta == 0 ? GetSrcReg(context, srcA) : context.IAdd(GetSrcReg(context, srcA), Const(delta));
                     Operand vecIndex = context.ShiftRightU32(offset, Const(4));
                     Operand elemIndex = context.BitwiseAnd(context.ShiftRightU32(offset, Const(2)), Const(3));
@@ -131,8 +130,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
                 if (phys)
                 {
-                    // [re4-iface-v1] As EmitAld: Ra + imm11 + index * 4, not Ra alone for every component
-                    int delta = imm11 + index * 4 - AttributeConsts.UserAttributeBase;
+                    // [re4-batch2-v1] As EmitAld: Ra + index * 4, imm11 dropped
+                    int delta = index * 4 - AttributeConsts.UserAttributeBase;
                     Operand offset = delta == 0 ? GetSrcReg(context, srcA) : context.IAdd(GetSrcReg(context, srcA), Const(delta));
                     Operand vecIndex = context.ShiftRightU32(offset, Const(4));
                     Operand elemIndex = context.BitwiseAnd(context.ShiftRightU32(offset, Const(2)), Const(3));

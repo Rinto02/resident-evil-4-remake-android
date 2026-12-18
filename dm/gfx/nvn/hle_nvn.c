@@ -4046,7 +4046,10 @@ static void push_census_log(const char *what, const push_census_t *e) {
         (unsigned long long)e->w, (unsigned long long)e->off, (unsigned long long)e->n, (unsigned long long)e->count, (unsigned long long)e->dropped,
         (unsigned long long)e->x4, (unsigned long long)e->x5);
 }
+static _Atomic uint64_t g_push_deferred;   // [re4-batch2-v1]
+uint64_t dm_push_deferred_count(void) { return atomic_load_explicit(&g_push_deferred, memory_order_relaxed); }
 static void push_census(int compute, int deferred, uint64_t w, uint64_t off, uint64_t n, int dropped, uint64_t x4, uint64_t x5) {
+    if (deferred) atomic_fetch_add_explicit(&g_push_deferred, 1, memory_order_relaxed);
     pthread_mutex_lock(&g_push_mu);
     g_push_total++; g_push_dropped += dropped != 0;
     push_census_t *e = NULL;
@@ -4369,8 +4372,10 @@ NVN(nvnCommandBufferSetPrimitiveRestart, void, NVNcommandBuffer *c, uint32_t en,
 }
 // Rasterizer discard: draws run their vertex stage only (with transform feedback, the capture); recorded, and at replay such a draw rasterizes nothing (nvn_mtl.m)
 NVN(nvnCommandBufferSetRasterizerDiscard, void, NVNcommandBuffer *c, uint32_t en) { REC(c, OP_RAST_DISCARD, p_rast_discard)->on = (en & 0xff) != 0; }
-NVN(nvnCommandBufferSetSampleMask, void, NVNcommandBuffer *c, int m) { (void)c; if ((m & 0xffff) != 0xffff) ONCE_LOG("SetSampleMask %#x: ignored by the host for now", m); }
-NVN(nvnCommandBufferSetConservativeRasterEnable, void, NVNcommandBuffer *c, uint32_t en) { (void)c; if (en & 0xff) ONCE_LOG("SetConservativeRasterEnable on: ignored by the host for now"); }
+NVN(nvnCommandBufferSetSampleMask, void, NVNcommandBuffer *c, int m) { REC(c, OP_SAMPLE_MASK, p_sample_mask)->mask = (uint32_t)m; }   // [re4-batch2-v1]
+NVN(nvnCommandBufferSetConservativeRasterEnable, void, NVNcommandBuffer *c, uint32_t en) { *REC(c, OP_CONSERVATIVE, p_conservative) = (p_conservative){(en & 0xff) ? 1 : 0, -1.0f}; }
+NVN(nvnCommandBufferSetConservativeRasterDilate, void, NVNcommandBuffer *c, float d) { *REC(c, OP_CONSERVATIVE, p_conservative) = (p_conservative){-1, d}; }
+NVN_NOPROTO(nvnCommandBufferSetConservativeRasterMode, void, NVNcommandBuffer *c, int mode) { *REC(c, OP_CONSERVATIVE, p_conservative) = (p_conservative){mode == 2 ? 2 : mode == 1 ? 1 : 0, -1.0f}; }
 NVN(nvnCommandBufferSetTiledCacheAction, void, NVNcommandBuffer *c, NVNtiledCacheAction a) { (void)c; (void)a; }        // Tegra tiled cache hint, no Metal equivalent
 // A bound target's contents may be discarded: they are undefined afterwards, so keeping them is correct (The Great Ace Attorney Chronicles discards colour target 0)
 NVN(nvnCommandBufferDiscardColor, void, NVNcommandBuffer *c, int i) { (void)c; (void)i; }
