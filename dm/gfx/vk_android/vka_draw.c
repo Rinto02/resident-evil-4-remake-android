@@ -2531,7 +2531,7 @@ static int bisect_drop(vka_shader *const *sh) {
 // 50 M vertices or 1 M instances are logged and their instance count set to 0, to show which draws time the GPU out and what they read (slow: a wait for each such part)
 // The dispatches' writable storage buffers and buffer textures are kept in a ring (ind_note_dispatch), so a line can name the last ones whose bindings cover the arguments
 enum { INDQ = 4096, INDW = 8192 };
-static struct { uint64_t a, vs, ps, mdi; uint32_t mdi_n, mdi_st; uint8_t indexed; } g_indq[INDQ];   // [re4-ind-v3] MDI records too static int g_nindq;   // (the replay thread)
+static struct { uint64_t a, vs, ps, mdi; uint32_t mdi_n, mdi_st; uint8_t indexed; } g_indq[INDQ]; static int g_nindq;   // [re4-ind-v3] MDI records too (the replay thread)
 // With each entry the dispatch's buffer textures (read or written: their IDs), so the line can show what the writer read (ind_inputs)
 static struct { uint64_t key, lo, hi, frame; int tid[8]; } g_indw[INDW]; static unsigned g_nindw;
 int vka_ind_split(void) { return VKA_ENV("DM_VK_IND_PEEK", 0) == 4; }
