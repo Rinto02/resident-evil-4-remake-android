@@ -348,6 +348,12 @@ def split_array_io(m, classes=(SC_INPUT, SC_OUTPUT)):
             if len(x) > 2 and (x[0] & 0xffff) not in (OP_NAME, OP_DECORATE, OP_LABEL, OP_ENTRY_POINT, OP_EXECUTION_MODE):
                 rtype[x[2]] = x[1]
 
+        for idx, comp in chains.values():   # the dispatch constants, declared before the rewrite walks a snapshot
+            for operand in (idx, comp):
+                if operand is not None and rtype.get(operand):
+                    for i in range(max(n, 4)):
+                        m.add_const(rtype[operand], i)
+
         def const_index(idx):
             c = m.consts.get(idx)
             return c[1][0] if c and len(c[1]) == 1 else None
@@ -402,7 +408,7 @@ def split_array_io(m, classes=(SC_INPUT, SC_OUTPUT)):
                 out.append([2 << 16 | OP_LABEL, merge])
 
         out = []
-        for x in m.ins:
+        for x in list(m.ins):   # a snapshot: add_const below declares into m.ins while this walks it
             op = x[0] & 0xffff
             if op in (OP_ACCESS_CHAIN, OP_IN_BOUNDS_ACCESS_CHAIN) and len(x) >= 5 and x[3] == vid:
                 continue   # the chain itself: its loads/stores are dispatched below
