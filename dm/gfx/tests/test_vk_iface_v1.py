@@ -52,10 +52,10 @@ def vs_array_output():
     return module(0, body), out_arr
 
 
-def ps_colour(colour_type_words, colour_type, extra_types=()):
+def ps_colour(colour_type_words, colour_type, caps=()):
     """A pixel shader writing colour 0 of the given type, with the support buffer present."""
     main, void, fn, u32, sb_struct, ptr_sb, sb, ptr_out, out = 1, 2, 3, 4, 5, 6, 7, 8, 9
-    body = [ins(spv.OP_CAPABILITY, 1), ins(OP_MEMORY_MODEL, 0, 1),
+    body = [ins(spv.OP_CAPABILITY, 1), *[ins(spv.OP_CAPABILITY, c) for c in caps], ins(OP_MEMORY_MODEL, 0, 1),
             ins(spv.OP_ENTRY_POINT, 4, main, *spv.lit_string('main'), out),
             ins(spv.OP_EXECUTION_MODE, main, 7),
             ins(spv.OP_NAME, sb, *spv.lit_string('support_buffer')),
@@ -64,7 +64,7 @@ def ps_colour(colour_type_words, colour_type, extra_types=()):
             ins(spv.OP_DECORATE, sb, 33, 0),   # Binding
             ins(spv.OP_TYPE_VOID, void), ins(OP_TYPE_FUNCTION, fn, void),
             ins(spv.OP_TYPE_INT, u32, 32, 0), ins(OP_TYPE_STRUCT, sb_struct, u32),
-            *extra_types, *colour_type_words,
+            *colour_type_words,
             ins(spv.OP_TYPE_POINTER, ptr_sb, spv.SC_UNIFORM, sb_struct),
             ins(spv.OP_TYPE_POINTER, ptr_out, spv.SC_OUTPUT, colour_type),
             ins(spv.OP_VARIABLE, ptr_sb, sb, spv.SC_UNIFORM),
@@ -111,7 +111,7 @@ class ArrayOutputs(unittest.TestCase):
 
 class AlphaShapes(unittest.TestCase):
     def test_half_vec4_takes_the_test(self):
-        data = ps_colour([ins(spv.OP_TYPE_FLOAT, 10, 16), ins(spv.OP_TYPE_VECTOR, 11, 10, 4)], 11)
+        data = ps_colour([ins(spv.OP_TYPE_FLOAT, 10, 16), ins(spv.OP_TYPE_VECTOR, 11, 10, 4)], 11, caps=(9,))   # Float16
         m = spv.Module(data)
         self.assertTrue(spv.alpha_test(m, 7))
         self.assertIn(OP_FCONVERT, [x[0] & 0xffff for x in m.ins])   # the half alpha widened
