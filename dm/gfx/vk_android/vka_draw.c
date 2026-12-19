@@ -273,11 +273,12 @@ int vka_state_op(vka_dstate *d, uint32_t op, const void *a) {
 }
 
 // ---------- Static buffers: zeros, a write sink, the support buffer, absent vertex inputs' defaults ----------
-static vka_span g_zero, g_sink, g_support, g_vdef;   // g_vdef: vka_vdef.h (vin_build); g_zero stays all zero for the unbound descriptors and streams
+static vka_span g_zero, g_sink, g_support, g_vdef, g_one;   // g_vdef: vka_vdef.h (vin_build); g_zero stays all zero for the unbound descriptors and streams; g_one: [re4-clue2-v1] 1.0f words for DM_VK_SPARSE_NULL_FILL
 static int statics(void) {
     static int ok = -1; if (ok >= 0) return ok;
-    ok = vka_static(65536, V.ub_align > V.sb_align ? V.ub_align : V.sb_align, &g_zero) && vka_static(65536, V.sb_align, &g_sink) && vka_static(VKA_SUPPORT_SIZE, V.ub_align, &g_support) && vka_static(VKA_VDEF_SIZE, 16, &g_vdef);
-    if (ok) { memset(g_zero.ptr, 0, 65536); memset(g_sink.ptr, 0, 65536); vka_support_fill(g_support.ptr, VKA_SUPPORT_SIZE); vka_vdef_fill(g_vdef.ptr); }
+    ok = vka_static(65536, V.ub_align > V.sb_align ? V.ub_align : V.sb_align, &g_zero) && vka_static(65536, V.sb_align, &g_sink) && vka_static(VKA_SUPPORT_SIZE, V.ub_align, &g_support) && vka_static(VKA_VDEF_SIZE, 16, &g_vdef) && vka_static(65536, V.sb_align, &g_one);
+    if (ok) { memset(g_zero.ptr, 0, 65536); memset(g_sink.ptr, 0, 65536); vka_support_fill(g_support.ptr, VKA_SUPPORT_SIZE); vka_vdef_fill(g_vdef.ptr);
+              for (uint32_t i = 0; i < 65536 / 4; i++) ((float *)g_one.ptr)[i] = 1.0f; }   // [re4-clue2-v1]
     return ok;
 }
 
@@ -1250,6 +1251,8 @@ static int cpu_read(uint64_t addr, void *out, size_t n) {   // guest bytes as th
             atomic_fetch_add_explicit(miss ? &vka_sc_cpu_sparse_unmapped : &vka_sc_cpu_sparse_mapped, 1, memory_order_relaxed);
             atomic_fetch_add_explicit(&vka_sc_cpu_sparse_mapped_bytes, n - miss, memory_order_relaxed);
             atomic_fetch_add_explicit(&vka_sc_cpu_sparse_unmapped_bytes, miss, memory_order_relaxed);
+            if (miss) { static _Atomic int nlog; if (atomic_fetch_add(&nlog, 1) < 16) { uint64_t vka_frame(void);
+                VLOG("[re4-clue2-v1] cpu sparse miss: frame %llu addr %#llx bytes %zu unmapped %llu (zero-filled)", (unsigned long long)vka_frame(), (unsigned long long)addr, n, (unsigned long long)miss); } }
         }
     }
     if (ok && UB.n) ub_apply(addr, out, n);
@@ -1870,7 +1873,14 @@ static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const
             default: ok = 0; break;
             }
             if (!ok) { if (storage) storage_unbound_note(d, sh, st, &r[i], r, n);
-                       if (V.null_desc) *bi = (VkDescriptorBufferInfo){VK_NULL_HANDLE, 0, VK_WHOLE_SIZE}; else *bi = (VkDescriptorBufferInfo){storage ? g_sink.buf : g_zero.buf, storage ? g_sink.off : g_zero.off, 65536}; }
+                       // [re4-clue2-v1] DM_VK_SPARSE_NULL_FILL=1 (A/B, default off): a never-mapped sparse storage address
+                       // (CI78: the same dummy in every slot, zeros faithful to NVN) binds 1.0f words instead of the null
+                       // descriptor. Any visible change proves the dummy zeros causal; identical proves it an empty sentinel.
+                       int fill = 0;
+                       if (storage && r[i].what == VKA_R_BUF && r[i].addr && VKA_ENV("DM_VK_SPARSE_NULL_FILL", 0)) {
+                           uint64_t pb, ps, run; fill = nvn_sparse_describe(r[i].addr, r[i].size, &pb, &ps, &run) == 1; }
+                       if (fill) { *bi = (VkDescriptorBufferInfo){g_one.buf, g_one.off, 65536}; vka_b2_inc(VKA_C2_SPARSE_FILL_BINDS); }
+                       else if (V.null_desc) *bi = (VkDescriptorBufferInfo){VK_NULL_HANDLE, 0, VK_WHOLE_SIZE}; else *bi = (VkDescriptorBufferInfo){storage ? g_sink.buf : g_zero.buf, storage ? g_sink.off : g_zero.off, 65536}; }
             w->pBufferInfo = bi;
             break; }
         case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: case VK_DESCRIPTOR_TYPE_SAMPLER: case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: {
@@ -3224,8 +3234,9 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     if (d->conservative && V.conservative) { k.conservative = (uint8_t)d->conservative; memcpy(&k.cons_dilate_bits, &d->cons_dilate, 4); vka_b2_inc(VKA_B2_CONSERVATIVE); }
     else if (d->conservative) vka_b2_inc(VKA_B2_CONSERVATIVE_FALLBACK);
     k.provoking = d->provoking_last ? 1 : 0; k.float_clamp = d->float_blend_clamp ? 1 : 0;   // [re4-batch4-v1]
-    vka_b2_inc(d->provoking_last ? VKA_B4_PROVOKING_LAST : VKA_B4_PROVOKING_FIRST);
-    if (d->provoking_last && !V.provoking_last) vka_b2_inc(VKA_B4_PROVOKING_FALLBACK);
+    if (VKA_ENV("DM_VK_PROVOKING_FLIP", 0)) { k.provoking ^= 1; vka_b2_inc(VKA_C2_PROVOKING_FLIP_DRAWS); }   // [re4-clue2-v1] A/B, default off: raw 0 = first is the recorded mapping; flip tests it
+    vka_b2_inc(k.provoking ? VKA_B4_PROVOKING_LAST : VKA_B4_PROVOKING_FIRST);
+    if (k.provoking && !V.provoking_last) vka_b2_inc(VKA_B4_PROVOKING_FALLBACK);
     if (d->float_blend_clamp) vka_b2_inc(VKA_B4_FLOAT_CLAMP_DRAW);
     k.patch_cp = k.topo == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST ? (uint8_t)d->patch_size : 0;
     if (k.patch_cp && d->bst[4]) {
@@ -3237,6 +3248,13 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     if (d->color.logic_op != NVN_LOGIC_OP_COPY && V.logic_op) { k.logic_en = 1; k.logic_op = (uint8_t)d->color.logic_op; }
     k.gl_depth = !vka_depth_zero();
     const vka_shader *fs = d->rast_discard ? NULL : sh[1];
+    if (fs && !mesh && (fs->flat_in_mask & 2u)) {   // [re4-clue2-v1] a Flat loc-1 pixel input drawn through a vertex shader (the census's per-primitive class): counted, first pairs named
+        vka_b2_inc(VKA_C2_FLAT1_PS_DRAWS);
+        static struct { uint64_t ps, vs; } seen[16]; static int nseen;
+        uint64_t pk = fs->key, vk2 = sh[0] ? sh[0]->key : 0; int known = 0;
+        for (int i = 0; i < nseen; i++) if (seen[i].ps == pk && seen[i].vs == vk2) known = 1;
+        if (!known && nseen < 16) { seen[nseen++] = (typeof(seen[0])){pk, vk2}; uint64_t vka_frame(void);
+            VLOG("[re4-clue2-v1] flat1 ps draw: frame %llu ps %016llx vs %016llx flat_in_mask %#x", (unsigned long long)vka_frame(), (unsigned long long)pk, (unsigned long long)vk2, fs->flat_in_mask); } }
     // A blendable colour 0 can take the library's dual-source module or one made from the base. Integer attachments use the pipeline's retype below.
     int variant = DMSH_VK_MOD_BASE;
     if (fs && !g_fs_sub) {   // (prepass_draw's pixel shader has only its base module, moved inputs; it writes no colour)

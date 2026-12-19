@@ -20,7 +20,10 @@ enum {
     VKA_GF_CS_RETRY_OK, VKA_GF_CS_RETRY_FAIL, VKA_GF_CS_SKIP_FAILED,
     VKA_GF_TILED_SKIP_NOT_WANTED, VKA_GF_TILED_SKIP_ELIG_SHAPE, VKA_GF_TILED_SKIP_ELIG_OWN,
     VKA_GF_TILED_REC_KIND, VKA_GF_TILED_REC_PIPELINE, VKA_GF_TILED_REC_NO_STORAGE,
-    VKA_GF_TILED_REC_RANGE, VKA_GF_TILED_REC_GEOM, VKA_GF_TILED_REC_SCRATCH, VKA_B2_N
+    VKA_GF_TILED_REC_RANGE, VKA_GF_TILED_REC_GEOM, VKA_GF_TILED_REC_SCRATCH,
+    // [re4-clue2-v1] CI78 verdict batch: per-primitive-input pixel shaders drawn through a vertex shader,
+    // and the two env A/Bs (provoking flip, sparse-null fill) counted so a log proves they were on
+    VKA_C2_FLAT1_PS_DRAWS, VKA_C2_PROVOKING_FLIP_DRAWS, VKA_C2_SPARSE_FILL_BINDS, VKA_B2_N
 };
 extern _Atomic uint64_t vka_batch2_counts[VKA_B2_N];
 static inline void vka_b2_inc(int i) { atomic_fetch_add_explicit(&vka_batch2_counts[i], 1, memory_order_relaxed); }

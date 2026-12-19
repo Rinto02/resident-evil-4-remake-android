@@ -562,6 +562,7 @@ typedef struct vka_shader {
     struct vka_gslink *gslink;          // a geometry shader's modules with outputs added for a pixel shader's inputs, by vertex / pixel pair (vka_shader_gs_link_module)
     struct vka_barygs *barygs;          // a barycentric pixel shader's synthetic geometry modules, by vertex shader (vka_shader_bary_gs_module)
     uint8_t fcomp[8];                   // a pixel shader: the components of each colour output its module can write (vka_spv_fout_comps), for the write mask; all 0xf when not read
+    uint32_t flat_in_mask;              // [re4-clue2-v1] a pixel shader: locations (< 32) of its Flat inputs, from its base module; loc 1 is the mesh per-primitive input the census names
     struct vka_memu_sh *memu_d;         // a task / mesh shader drawn through compute: its layout and compute / vertex forms (vka_memu.c), made at its first draw
     uint8_t empty_compute;              // its sole compute module immediately returns
     uint8_t memu;                       // such a form itself: 1 a task / mesh shader as compute (the arena, records and push constant in its layout), 2 a generated vertex shader (the arena)

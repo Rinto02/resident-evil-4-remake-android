@@ -738,11 +738,13 @@ void vka_iface_census_stats(char *out, size_t n) {
             "float_clamp", "float_clamp_draw",   // [re4-batch4-v1]
             "bary_flat_ignored", "bary_flat_fallback", "bary_gs_draws", "fb_end", "fb_pool_unknown", "nonuniform_marked",
             "cs_retry_ok", "cs_retry_fail", "cs_skip_failed", "tiled_skip_not_wanted", "tiled_skip_elig_shape", "tiled_skip_elig_own",
-            "tiled_rec_kind", "tiled_rec_pipeline", "tiled_rec_no_storage", "tiled_rec_range", "tiled_rec_geom", "tiled_rec_scratch"};   // [re4-gsfirst-v1]
+            "tiled_rec_kind", "tiled_rec_pipeline", "tiled_rec_no_storage", "tiled_rec_range", "tiled_rec_geom", "tiled_rec_scratch",
+            "flat1_ps_draws", "provoking_flip_draws", "sparse_fill_binds"};   // [re4-gsfirst-v1] [re4-clue2-v1]
         IF_PUT(" [re4-batch2-v1]");
         for (int i = 0; i < VKA_B2_N; i++) {
             if (i == VKA_B4_MIRROR_MODE2) IF_PUT(" [re4-batch4-v1]");
             if (i == VKA_GF_BARY_FLAT_IGNORED) IF_PUT(" [re4-gsfirst-v1]");
+            if (i == VKA_C2_FLAT1_PS_DRAWS) IF_PUT(" [re4-clue2-v1]");
             unsigned long long v = i == VKA_B2_PUSH_DEFERRED ? (unsigned long long)dm_push_deferred_count() : IF_GET(vka_batch2_counts[i]);
             IF_PUT(" %s=%llu", bn[i], v);
         }
@@ -750,7 +752,7 @@ void vka_iface_census_stats(char *out, size_t n) {
     #undef IF_PUT
     #undef IF_GET
 }
-static VkShaderModule spv_module_(const vka_shlib *L, const dmsh_vk_entry *e, const dmsh_vk_module *m, uint64_t key, const char **why, char *err, size_t errn, uint8_t *fcomp, vka_shader *compute, int census) {
+static VkShaderModule spv_module_(const vka_shlib *L, const dmsh_vk_entry *e, const dmsh_vk_module *m, uint64_t key, const char **why, char *err, size_t errn, uint8_t *fcomp, vka_shader *compute, int census, uint32_t *flat_in) {
     size_t nb = 0; uint32_t *w = lib_words(L, e, m, &nb, err, errn);
     if (!w) { *why = err; return VK_NULL_HANDLE; }
     if (census) iface_module_census(e, w, nb / 4);   // [re4-iface-v1] the base module as built, before the replay's rewrites
@@ -759,6 +761,17 @@ static VkShaderModule spv_module_(const vka_shlib *L, const dmsh_vk_entry *e, co
         for (size_t i = 5; i + 2 < nb / 4;) { uint32_t op = w[i] & 0xffff, len = w[i] >> 16; if (!len) break;
             if (op == 22 && len >= 3 && w[i + 2] == 16) { vka_b2_inc(VKA_B2_FCOMP_HALF); break; } i += len; }
         if (vka_spv_fout_comps(w, nb / 4, fcomp)) memset(fcomp, 0xf, 8); }   // a pixel shader's output components (the colour write mask: vka_draw.c)
+    if (flat_in) {   // [re4-clue2-v1] Flat input locations (Decoration Flat = 14, Location = 30; OpVariable Input = storage class 1)
+        *flat_in = 0; uint32_t bound = nb >= 16 ? w[3] : 0;
+        uint32_t *loc = bound ? calloc(bound, 4) : NULL; uint8_t *flat = bound ? calloc(bound, 1) : NULL;
+        if (loc && flat) { for (uint32_t i = 0; i < bound; i++) loc[i] = ~0u;
+            for (size_t i = 5; i < nb / 4;) { uint32_t op = w[i] & 0xffff, len = w[i] >> 16; if (!len || i + len > nb / 4) break;
+                if (op == 71 && len >= 4   /* OpDecorate */ && w[i + 1] < bound) { if (w[i + 2] == 30) loc[w[i + 1]] = w[i + 3]; else if (w[i + 2] == 14) flat[w[i + 1]] = 1; }
+                i += len; }
+            for (size_t i = 5; i < nb / 4;) { uint32_t op = w[i] & 0xffff, len = w[i] >> 16; if (!len || i + len > nb / 4) break;
+                if (op == 59 && len >= 4   /* OpVariable */ && w[i + 3] == 1 && w[i + 2] < bound && flat[w[i + 2]] && loc[w[i + 2]] < 32) *flat_in |= 1u << loc[w[i + 2]];
+                i += len; } }
+        free(loc); free(flat); }
     prep_words(e, key, &w, &nb);
     if (compute && e->mod_count == 1) compute->empty_compute = vka_spv_compute_empty(w, nb / 4);
     VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = nb, .pCode = w};
@@ -767,7 +780,7 @@ static VkShaderModule spv_module_(const vka_shlib *L, const dmsh_vk_entry *e, co
     if (r) { snprintf(err, errn, "vkCreateShaderModule %d (variant %u of %016llx)", r, m->variant, (unsigned long long)key); *why = err; return VK_NULL_HANDLE; }
     return mod;
 }
-static VkShaderModule spv_module(const vka_shlib *L, const dmsh_vk_entry *e, const dmsh_vk_module *m, uint64_t key, const char **why, char *err, size_t errn) { return spv_module_(L, e, m, key, why, err, errn, NULL, NULL, 0); }
+static VkShaderModule spv_module(const vka_shlib *L, const dmsh_vk_entry *e, const dmsh_vk_module *m, uint64_t key, const char **why, char *err, size_t errn) { return spv_module_(L, e, m, key, why, err, errn, NULL, NULL, 0, NULL); }
 // An instanced variant (vka_draw.c's instanced runs): the base module with the uniform block at `binding` read at data[i + d] (vka_spv_instance), made from the
 // library's SPIR-V; the caller caches it. VK_NULL_HANDLE (the reason logged a few times) when the shader cannot take it
 VkShaderModule vka_shader_inst_module(vka_shader *s, uint32_t binding, uint32_t loc) {
@@ -1225,7 +1238,7 @@ static vka_shader *make_new(const vka_shlib *L, uint64_t key) {
             size_t nb = 0; char e2[128] = ""; uint32_t *w = lib_words(L, e, m, &nb, e2, sizeof e2);   // [re4-iface-v1] its base module still counts
             if (w) { iface_module_census(e, w, nb / 4); free(w); }
         }
-        else if (m) s->mods[DMSH_VK_MOD_BASE] = spv_module_(L, e, m, key, &why, err, sizeof err, e->stage == DMSH_VK_STAGE_FS && VKA_ENV("DM_VK_FOUT_COMPS", 1) ? s->fcomp : NULL, compute, 1);
+        else if (m) s->mods[DMSH_VK_MOD_BASE] = spv_module_(L, e, m, key, &why, err, sizeof err, e->stage == DMSH_VK_STAGE_FS && VKA_ENV("DM_VK_FOUT_COMPS", 1) ? s->fcomp : NULL, compute, 1, e->stage == DMSH_VK_STAGE_FS ? &s->flat_in_mask : NULL);   // [re4-clue2-v1]
         if (!why && e->stage == DMSH_VK_STAGE_GS && VKA_ENV("DM_VK_GS_CLAIM", 1)) {   // memory writes: made once per primitive (vka_spv_gs_claim)
             char e2[256] = ""; s->gs_fx = gs_words(s, NULL, NULL, e2, sizeof e2);
             if (s->gs_fx < 0) VRED("geometry shader %016llx: memory writes not put under a claim (%s): drawn as it is, its writes repeated by the device's runs of each primitive", (unsigned long long)key, e2);
