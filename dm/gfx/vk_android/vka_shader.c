@@ -619,7 +619,13 @@ static uint32_t *lib_words(const vka_shlib *L, const dmsh_vk_entry *e, const dms
                                                (unsigned long long)n, (unsigned long long)atomic_load(&g_bary_flat_refused));
         }
     }
-    if (w && e && (e->stage == DMSH_VK_STAGE_CS || e->stage == DMSH_VK_STAGE_FS)) {
+    // [re4-qcom-serial-v1] fragment NonUniform marking is off by default on Qualcomm's proprietary compiler: CI75
+    // crashed in libllvm-qgl on shaders carrying both the synthetic GS and up to 65 NonUniform operands, and the two
+    // cannot be separated from that log. GS stays (the correct barycentric route); DM_VK_FS_NONUNIFORM=1 re-enables.
+    // Compute marking and Turnip are unchanged. Runtime rewrite only: no translator/chain change, no repair.
+    if (w && e && e->stage == DMSH_VK_STAGE_FS && V.driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY && !VKA_ENV("DM_VK_FS_NONUNIFORM", 0)) {
+        static _Atomic int told; if (!atomic_exchange(&told, 1)) VLOG("[re4-qcom-serial-v1] fragment NonUniform marking off on Qualcomm proprietary (DM_VK_FS_NONUNIFORM=1: on); synthetic GS barycentric stays");
+    } else if (w && e && (e->stage == DMSH_VK_STAGE_CS || e->stage == DMSH_VK_STAGE_FS)) {
         // [re4-gsfirst-v1] NonUniform marking for dynamically indexed sampled-image / sampler arrays: compute C2A arrays (as
         // before), and now fragment C2A arrays and the fragment texture/sampler pool reads (set 1) too -- an unmarked varying
         // index may be compiled as a uniform one on Adreno, reading one wrong texture for the whole draw (patchy / black

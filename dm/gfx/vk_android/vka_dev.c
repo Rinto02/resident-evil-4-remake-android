@@ -97,14 +97,23 @@ uint64_t vka_fp_host(const char *who) {
 // The calls of vk.* that compile go through these, so they compile with the host's FPCR on whatever thread calls them (the replay, presents, the NaN scan, NDSR,
 // a replay run inline on the game's thread), and the caller's FPCR is put back afterwards
 static PFN_vkCreateShaderModule g_csm; static PFN_vkCreateGraphicsPipelines g_cgp; static PFN_vkCreateComputePipelines g_ccp;
+// [re4-qcom-serial-v1] Qualcomm's proprietary compiler (libllvm-qgl) aborted with stack corruption on CI75's first
+// synthetic-GS pipeline while prewarm (4 threads), PSO_ASYNC=2 and the frame path could all reach it; the PSO gate
+// capped only background compiles. On that driver every pipeline compile in the process now takes one mutex, frame
+// path included (DM_VK_QCOM_SERIAL=0: off). Other drivers are untouched.
+static pthread_mutex_t g_qcom_compile_mu = PTHREAD_MUTEX_INITIALIZER;
+static int qcom_serial(void) { return V.driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY && VKA_ENV("DM_VK_QCOM_SERIAL", 1) != 0; }
 static VkResult VKAPI_CALL fp_csm(VkDevice d, const VkShaderModuleCreateInfo *ci, const VkAllocationCallbacks *a, VkShaderModule *m) {
     uint64_t f = vka_fp_host(NULL); VkResult r = g_csm(d, ci, a, m); vka_fp_back(f); return r; }
 static VkResult VKAPI_CALL fp_cgp(VkDevice d, VkPipelineCache c, uint32_t n, const VkGraphicsPipelineCreateInfo *ci, const VkAllocationCallbacks *a, VkPipeline *p) {
-    uint64_t f = vka_fp_host(NULL); VkResult r = g_cgp(d, c, n, ci, a, p); vka_fp_back(f); return r; }
+    int ser = qcom_serial(); if (ser) pthread_mutex_lock(&g_qcom_compile_mu);
+    uint64_t f = vka_fp_host(NULL); VkResult r = g_cgp(d, c, n, ci, a, p); vka_fp_back(f);
+    if (ser) pthread_mutex_unlock(&g_qcom_compile_mu); return r; }
 static VkResult VKAPI_CALL fp_ccp(VkDevice d, VkPipelineCache c, uint32_t n, const VkComputePipelineCreateInfo *ci, const VkAllocationCallbacks *a, VkPipeline *p) {
-    uint64_t f = vka_fp_host(NULL); VkResult r = g_ccp(d, c, n, ci, a, p); vka_fp_back(f); return r; }
+    int ser = qcom_serial(); if (ser) pthread_mutex_lock(&g_qcom_compile_mu);
+    uint64_t f = vka_fp_host(NULL); VkResult r = g_ccp(d, c, n, ci, a, p); vka_fp_back(f);
+    if (ser) pthread_mutex_unlock(&g_qcom_compile_mu); return r; }
 static void fp_wrap_compiles(void) {
-    if (vka_fp_guest()) return;
     if ((g_csm = vk.vkCreateShaderModule)) vk.vkCreateShaderModule = fp_csm;
     if ((g_cgp = vk.vkCreateGraphicsPipelines)) vk.vkCreateGraphicsPipelines = fp_cgp;
     if ((g_ccp = vk.vkCreateComputePipelines)) vk.vkCreateComputePipelines = fp_ccp;
@@ -305,6 +314,7 @@ static int init_once(void) {
     V.provoking_ext = x_prov; V.provoking_last = x_prov && fprov.provokingVertexLast;
     VLOG("[re4-batch2-v1] custom_border=%d adv_blend=%d (coherent %d) conservative=%d mirror_clamp_edge=%d", V.custom_border, V.adv_blend, (int)fadv.advancedBlendCoherentOperations, V.conservative, V.mirror_clamp_edge);
     VLOG("[re4-batch4-v1] provoking_vertex ext=%d last_feature=%d (NVN default last, Vulkan default first)", V.provoking_ext, V.provoking_last);
+    VLOG("[re4-qcom-serial-v1] Qualcomm proprietary: all pipeline compiles serialized process-wide, compiler stack 32 MiB, prewarm/async capped to 1 thread; host-only, no shader-chain change");
     VLOG("[re4-gsfirst-v1] host batch: GS-first barycentric (DM_VK_BARY_FLAT only a per-shader fallback), provoking-aware Flat copy, feedback pass ends (DM_VK_FB_END), fragment pool/C2A NonUniform, compute pipeline no-cache retry, Qualcomm proprietary background compile slots capped at 1, tiled write-back reasons; host-only, no shader-chain change");
     VLOG("fragment shader barycentric (VK_KHR_fragment_shader_barycentric): extension %d, fragmentShaderBarycentric %d; PerVertexKHR / barycentric pixel shaders %s (components: pixel in %u, geometry in %u, out %u, total %u)",
          x_bary, (int)fbary.fragmentShaderBarycentric,
