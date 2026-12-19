@@ -9,6 +9,9 @@ int vka_spv_uniform_image(uint32_t *w, size_t nw, unsigned image_binding, unsign
                           unsigned buffer_binding, unsigned driver_row, unsigned align, unsigned count, int scalar, unsigned *offset);
 // Mark dynamic reads of sampled-image/sampler arrays of set 0 selected by binding_bits.
 uint32_t *vka_spv_sampled_nonuniform(const uint32_t *w, size_t nw, uint64_t binding_bits, size_t *out_nw);
+// [re4-gsfirst-v1] The same for set 0 (set0_bits) and the texture/sampler pools of set 1 (set1_bits) together; *marked
+// (either may be NULL with out_nw) counts the operands given a NonUniform decoration they did not already carry
+uint32_t *vka_spv_sampled_nonuniform2(const uint32_t *w, size_t nw, uint64_t set0_bits, uint64_t set1_bits, size_t *out_nw, int *marked);
 // The vertex module w (nw words) with the vec4 float Input variables at the locations of umask retyped as uvec4 and those of smask as ivec4, every load of them bit-cast back
 // to float: the shader then sees the integer register bits Maxwell's fetch gives an integer format. A malloc'd copy (*out_nw words), or NULL with the reason in err
 uint32_t *vka_spv_vin_retype(const uint32_t *w, size_t nw, uint32_t umask, uint32_t smask, size_t *out_nw, char *err, size_t errn);
@@ -114,6 +117,9 @@ typedef struct {
 } vka_bary_plan;
 int vka_spv_bary_plan_of(const uint32_t *fs, size_t n, const vka_bary_limits *lim, vka_bary_plan *plan, char *err, size_t errn);
 uint32_t *vka_spv_bary_fs(const uint32_t *w, size_t nw, const vka_bary_plan *plan, size_t *out_nw, char *err, size_t errn);
-// The whole synthetic geometry module for one vertex / original-pixel pair (*copied / *nulled: ordinary locations copied / constant-filled)
+// The whole synthetic geometry module for one vertex / original-pixel pair (*copied / *nulled: ordinary locations copied /
+// constant-filled). provoking ([re4-gsfirst-v1]): 0 = a Flat input is copied from vertex 0, 1 = from vertex 2, the
+// primitive's first / last vertex as the geometry stage presents it (triangle list and strip alike: the strip's newest
+// vertex is presented last, and its first is the assembled primitive's first), matching the pipeline's provoking mode
 uint32_t *vka_spv_bary_gs(const uint32_t *vw, size_t vn, const uint32_t *fw, size_t fn, const vka_bary_plan *plan, const vka_bary_limits *lim,
-                          uint32_t *copied, uint32_t *nulled, size_t *out_nw, char *err, size_t errn);
+                          int provoking, uint32_t *copied, uint32_t *nulled, size_t *out_nw, char *err, size_t errn);

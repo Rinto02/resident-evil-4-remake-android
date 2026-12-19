@@ -2147,6 +2147,24 @@ static int bar_hazard(vka_shader *const sh[VKA_NSTAGE], const vka_dstate *d) {
     }
     return 0;
 }
+// [re4-gsfirst-v1] This draw samples an attachment of the open pass at an overlapping level (vka_tex_id_fb_overlap): a
+// feedback read, undefined in Vulkan, so the pass ends before it (its full barrier) whether or not the game put a barrier
+// inside the pass -- before, only a kept game barrier (bar_hazard) or the depth/stencil rule ended it, and a colour
+// feedback read at the attached level sampled whatever the tiler held. A pool read names no texture ID here: counted
+// (fb_pool_unknown), not ended on, since ending every pool-reading draw's pass would store/load every attachment per draw.
+// DM_VK_FB_END=0 (live) restores the old behaviour for A/B
+static int fb_hazard(vka_shader *const sh[VKA_NSTAGE], const vka_dstate *d) {
+    int pool = 0;
+    for (int st = 0; st < VKA_NSTAGE; st++) {
+        if (!sh[st] || (st == 1 && d->rast_discard)) continue;
+        if (g_wk.pool[st]) pool = 1;
+        const vka_res *r = g_wk.r[st];
+        for (int i = 0; i < g_wk.n[st]; i++)
+            if ((r[i].what == VKA_R_TEX || r[i].what == VKA_R_TBUF) && r[i].tid && vka_tex_id_fb_overlap(r[i].tid, r[i].sid)) return 1;
+    }
+    if (pool) vka_b2_inc(VKA_GF_FB_POOL_UNKNOWN);
+    return 0;
+}
 static unsigned depth_sampled(vka_shader *const sh[VKA_NSTAGE], const vka_dstate *d) {   // the planes (vka_dsplanes.h) of the pass's depth / stencil attachment the draw samples
     unsigned p = 0;
     for (int st = 0; st < VKA_NSTAGE; st++) {
@@ -3163,6 +3181,12 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     int same = R.on && rt_same(rt, has_rt, &R.rt);
     if (R.on && g_pass_keep && !same) vka_rp_end();   // a SET_RT of other targets ends the pass here, before the checks below (its end is no late barrier)
     if (R.on && R.bar_pending && bar_hazard(sh, d)) { g_bar_late++; vka_rp_end(); }   // the game barrier taken inside the pass is needed here: the pass ends (its full barrier) first
+    if (R.on && same && VKA_ENV("DM_VK_FB_END", 1) && fb_hazard(sh, d)) {   // [re4-gsfirst-v1] a feedback read at the attached level, barrier or not
+        vka_b2_inc(VKA_GF_FB_END);
+        static _Atomic uint64_t n; uint64_t k = atomic_fetch_add(&n, 1) + 1;
+        if (k <= 8 || !(k & (k - 1))) VLOG("[re4-gsfirst-v1] %llu passes ended before a draw sampling its own attachment at an overlapping level (feedback read; DM_VK_FB_END=0: the old behaviour)", (unsigned long long)k);
+        vka_rp_end();
+    }
     if (R.on && UB.n && ub_hazard(d, sh, mesh, dw, di)) vka_rp_end();
     if (R.on && (R.df || R.sf) && same) { unsigned ds; if (ds_feedback(sh, d, &ds)) vka_rp_end(); else R.dread |= (int)ds; }
     uint64_t tstats = 0;   // DM_VK_TEX_STATS: this draw's fragment shader, its inputs' level 0 scanned and logged
@@ -3287,7 +3311,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
                   else if (ind) SC_INC(g_sc_skip_ind); else SC_INC(g_sc_skip_ord);
               }
               return; }   // the driver refused it (logged when it was made); one still being made in the background is not the driver's (vka_skipwarn.h)
-    if (bary_gs_draw) { static _Atomic uint64_t n; uint64_t k = atomic_fetch_add(&n, 1) + 1;
+    if (bary_gs_draw) { vka_b2_inc(VKA_GF_BARY_GS_DRAWS); static _Atomic uint64_t n; uint64_t k = atomic_fetch_add(&n, 1) + 1;   // [re4-gsfirst-v1] bary_gs_draws in the census line
                         if (k == 1 || !(k & (k - 1))) VLOG("[re4-bary-gs-v1] %llu draws with a pipeline behind the synthetic geometry shader", (unsigned long long)k); }
     // DM_VK_INSTANCE: a direct indexed draw of one instance with only vertex and pixel shaders, their base modules and no retyped inputs may join the open run (its
     // instanced pipeline stays bound) or start one (decided at the sets, below)

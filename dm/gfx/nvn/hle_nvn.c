@@ -4381,7 +4381,15 @@ NVN_NOPROTO(nvnCommandBufferSetConservativeRasterMode, void, NVNcommandBuffer *c
 // VK_EXT_provoking_vertex is first, so the replay must carry it into the pipeline, vka_pso.c). FloatBlendClamp:
 // clamp a float blend's result on overflow instead of letting it become infinity; Vulkan has no fixed-function
 // equivalent, so it is recorded and counted at replay, never silently dropped or claimed clamped.
-NVN_NOPROTO(nvnCommandBufferSetProvokingVertexMode, void, NVNcommandBuffer *c, int mode) { REC(c, OP_PROVOKING, p_state_int)->v = mode == 0 ? 0 : 1; }
+NVN_NOPROTO(nvnCommandBufferSetProvokingVertexMode, void, NVNcommandBuffer *c, int mode) {
+    // [re4-gsfirst-v1] the raw value, once per distinct value: the 0 = first / 1 = last mapping above was never verified
+    // against a log (every draw so far counted provoking_first), so the next log settles what the game actually passes
+    static _Atomic uint32_t seen;
+    if (mode >= 0 && mode < 32) { uint32_t bit = 1u << mode; if (!(atomic_fetch_or_explicit(&seen, bit, memory_order_relaxed) & bit))
+        LOG("[re4-gsfirst-v1] SetProvokingVertexMode raw=%d (recorded as %s vertex)", mode, mode == 0 ? "first" : "last"); }
+    else { static _Atomic int told; if (!atomic_exchange(&told, 1)) LOG("[re4-gsfirst-v1] SetProvokingVertexMode raw=%d (outside 0..31, recorded as last vertex)", mode); }
+    REC(c, OP_PROVOKING, p_state_int)->v = mode == 0 ? 0 : 1;
+}
 NVN_NOPROTO(nvnCommandBufferSetFloatBlendClamp, void, NVNcommandBuffer *c, int on) { REC(c, OP_FLOAT_BLEND_CLAMP, p_state_int)->v = on; }
 NVN(nvnCommandBufferSetTiledCacheAction, void, NVNcommandBuffer *c, NVNtiledCacheAction a) { (void)c; (void)a; }        // Tegra tiled cache hint, no Metal equivalent
 // A bound target's contents may be discarded: they are undefined afterwards, so keeping them is correct (The Great Ace Attorney Chronicles discards colour target 0)

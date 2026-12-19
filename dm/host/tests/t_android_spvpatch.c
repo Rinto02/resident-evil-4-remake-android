@@ -751,7 +751,7 @@ int main(void) {
             free(o);
         }
         uint32_t copied = 0, nulled = 0; size_t gn = 0;
-        uint32_t *g = vka_spv_bary_gs(vs, vn, fs, fn_, &plan, &lim, &copied, &nulled, &gn, err, sizeof err);
+        uint32_t *g = vka_spv_bary_gs(vs, vn, fs, fn_, &plan, &lim, 0, &copied, &nulled, &gn, err, sizeof err);
         CHECK(g && copied == 1 && nulled == 2, "synthetic geometry shader: %s (copied %#x, nulled %#x)", err, copied, nulled);
         if (g) {
             int modes = 0, emits = 0, corners = 0, prim = 0; uint32_t out_locs = 0;
@@ -774,8 +774,28 @@ int main(void) {
         uint32_t badvs[sizeof vs / sizeof *vs]; memcpy(badvs, vs, sizeof vs);
         for (size_t i = 5; i < vn; i += badvs[i] >> 16) if ((badvs[i] & 0xffff) == 71 && badvs[i + 1] == 17) badvs[i + 3] = 7;   // the per-vertex source gone
         err[0] = 0;
-        CHECK(!vka_spv_bary_gs(badvs, vn, fs, fn_, &plan, &lim, &copied, &nulled, &gn, err, sizeof err) && strstr(err, "does not write PerVertexKHR"),
+        CHECK(!vka_spv_bary_gs(badvs, vn, fs, fn_, &plan, &lim, 0, &copied, &nulled, &gn, err, sizeof err) && strstr(err, "does not write PerVertexKHR"),
               "a missing per-vertex source is refused, never constant-filled: %s", err);
+        {   // [re4-gsfirst-v1] the Flat copy follows the provoking vertex: with the vertex shader writing the Flat location 1,
+            // provoking-first indexes it with constant 0 at every emit, provoking-last with constant 2 (three chains move)
+            uint32_t vs1[sizeof vs / sizeof *vs]; memcpy(vs1, vs, sizeof vs);
+            for (size_t i = 5; i < vn; i += vs1[i] >> 16) if ((vs1[i] & 0xffff) == 71 && vs1[i + 1] == 18 && vs1[i + 2] == 30) vs1[i + 3] = 1;
+            int chains[2][3] = {{0}};
+            for (int prov = 0; prov < 2; prov++) {
+                size_t pn = 0; uint32_t *pg = vka_spv_bary_gs(vs1, vn, fs, fn_, &plan, &lim, prov, &copied, &nulled, &pn, err, sizeof err);
+                CHECK(pg, "synthetic geometry shader, provoking %s: %s", prov ? "last" : "first", err);
+                if (!pg) continue;
+                uint32_t cval[256] = {0}; int isconst[256] = {0};
+                for (size_t i = 5; i < pn; i += pg[i] >> 16) if ((pg[i] & 0xffff) == 43 && pg[i + 2] < 256) { isconst[pg[i + 2]] = 1; cval[pg[i + 2]] = pg[i + 3]; }
+                for (size_t i = 5; i < pn; i += pg[i] >> 16)
+                    if ((pg[i] & 0xffff) == 65 && (pg[i] >> 16) == 5 && pg[i + 4] < 256 && isconst[pg[i + 4]] && cval[pg[i + 4]] < 3) chains[prov][cval[pg[i + 4]]]++;
+                if (val) CHECK(validate(pg, pn, "synthetic geometry, provoking"), "provoking %s geometry shader is valid SPIR-V", prov ? "last" : "first");
+                free(pg);
+            }
+            CHECK(chains[0][0] == chains[1][0] + 3 && chains[1][2] == chains[0][2] + 3,
+                  "Flat chains move from vertex 0 to vertex 2 with provoking-last (const0 %d->%d, const2 %d->%d)",
+                  chains[0][0], chains[1][0], chains[0][2], chains[1][2]);
+        }
         // Corner interpolation is the barycentric definition: perspective sum a_i e_i/w_i / sum a_i/w_i, linear sum a_i e_i
         { double a[3] = {0.2, 0.3, 0.5}, w[3] = {1.0, 2.0, 4.0}, d = a[0] / w[0] + a[1] / w[1] + a[2] / w[2];
           CHECK(a[1] / w[1] / d > 0.31 && a[1] / w[1] / d < 0.32 && a[0] + a[1] + a[2] == 1.0, "corner weights interpolate to the barycentrics"); }
@@ -1058,6 +1078,15 @@ int main(void) {
         src[used - 5] = 12;   // the invocation-dependent load becomes the descriptor index
         x = vka_spv_sampled_nonuniform(src, used, 1u << 2, &on);
         CHECK(x && on > used, "an invocation-dependent index needs NonUniform");
+        free(x);
+        // [re4-gsfirst-v1] the same array in set 1 (a texture/sampler pool): only the set-1 bits select it, and marked counts
+        for (size_t i = 5; i < used; i += src[i] >> 16) if ((src[i] & 0xffff) == 71 && src[i + 2] == 34) src[i + 3] = 1;
+        int marked = -1;
+        x = vka_spv_sampled_nonuniform2(src, used, 1u << 2, 0, &on, &marked);
+        CHECK(!x && marked == 0, "a set-1 pool array is not selected by set-0 bits");
+        free(x);
+        x = vka_spv_sampled_nonuniform2(src, used, 0, 1u << 2, &on, &marked);
+        CHECK(x && on > used && marked > 0, "a set-1 pool array with a varying index is marked NonUniform (%d operands)", marked);
         free(x);
     }
     {   // Half-subgroup shuffles ((lane & ~31) | k) -> constant-lane broadcast + select (vka_spv_half_bcast)

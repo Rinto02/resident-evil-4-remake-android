@@ -1639,12 +1639,16 @@ uint32_t *vka_spv_no_int64(const uint32_t *w, size_t nw, size_t *out_nw, int *ch
 // NVN's indexed texture handles can differ across lanes. Mark the resource operands, including an OpImage or a sampled image
 // made from them, so the Vulkan compiler keeps that distinction. Constant and provably uniform indices need no decoration.
 uint32_t *vka_spv_sampled_nonuniform(const uint32_t *w, size_t nw, uint64_t binding_bits, size_t *out_nw) {
+    return vka_spv_sampled_nonuniform2(w, nw, binding_bits, 0, out_nw, NULL);
+}
+// [re4-gsfirst-v1] set1_bits selects the pool arrays of descriptor set 1 (the fragment texture/sampler pools) as well
+uint32_t *vka_spv_sampled_nonuniform2(const uint32_t *w, size_t nw, uint64_t binding_bits, uint64_t set1_bits, size_t *out_nw, int *marked) {
     enum { OpExtension = 10, OpCapability = 17, CapShaderNonUniform = 5301, CapSampledNonUniform = 5307, DecNonUniform = 5300 };
-    enum { Set0 = 1, Binding = 2, Constant = 4, Array = 8, Varying = 16, Decorated = 32, UniformPtr = 64, UniformValue = 128, UniformBlock = 256 };
+    enum { Set0 = 1, Binding = 2, Constant = 4, Array = 8, Varying = 16, Decorated = 32, UniformPtr = 64, UniformValue = 128, UniformBlock = 256, Set1 = 512, Binding1 = 1024 };
     enum { SCUniform = 2, SCPushConstant = 9, DecBlock = 2, OpCompositeExtract = 81,
            OpIAdd = 128, OpISub = 130, OpIMul = 132, OpShiftRightLogical = 194, OpBitwiseAnd = 199 };
-    *out_nw = 0;
-    if (!binding_bits || nw < 5 || w[0] != 0x07230203 || w[3] > nw * 4) return NULL;
+    *out_nw = 0; if (marked) *marked = 0;
+    if ((!binding_bits && !set1_bits) || nw < 5 || w[0] != 0x07230203 || w[3] > nw * 4) return NULL;
     uint32_t bound = w[3];
     uint16_t *ids = calloc(bound, sizeof *ids);
     if (!ids) return NULL;
@@ -1668,7 +1672,9 @@ uint32_t *vka_spv_sampled_nonuniform(const uint32_t *w, size_t nw, uint64_t bind
                 if (x[2] == DecNonUniform) ids[x[1]] |= Decorated;
                 if (x[2] == DecBlock) ids[x[1]] |= UniformBlock;
                 if (len == 4 && x[2] == DecDescriptorSet && x[3] == 0) ids[x[1]] |= Set0;
+                if (len == 4 && x[2] == DecDescriptorSet && x[3] == 1) ids[x[1]] |= Set1;
                 if (len == 4 && x[2] == DecBinding && x[3] < 64 && (binding_bits >> x[3] & 1)) ids[x[1]] |= Binding;
+                if (len == 4 && x[2] == DecBinding && x[3] < 64 && (set1_bits >> x[3] & 1)) ids[x[1]] |= Binding1;
             }
         } else if ((op == OpConstant || op == OpConstantNull || op == OpSpecConstant) && len >= 3 && x[2] < bound) {
             ids[x[2]] |= Constant;
@@ -1677,7 +1683,7 @@ uint32_t *vka_spv_sampled_nonuniform(const uint32_t *w, size_t nw, uint64_t bind
             if (x[2] == SCUniform && (ids[x[3]] & UniformBlock)) ids[x[1]] |= UniformPtr;
         } else if (op == OpVariable && len >= 4 && x[2] < bound) {
             if (x[3] == SCPushConstant || (x[3] == SCUniform && x[1] < bound && (ids[x[1]] & UniformPtr))) ids[x[2]] |= UniformPtr;
-            if (x[3] == 0 && (ids[x[2]] & (Set0 | Binding)) == (Set0 | Binding)) ids[x[2]] |= Array;
+            if (x[3] == 0 && ((ids[x[2]] & (Set0 | Binding)) == (Set0 | Binding) || (ids[x[2]] & (Set1 | Binding1)) == (Set1 | Binding1))) ids[x[2]] |= Array;
         } else if (len >= 4 && x[2] < bound && x[3] < bound) {
             if (op == OpAccessChain || op == OpInBoundsAccessChain) {
                 if (len == 5 && (ids[x[3]] & Array) && x[4] < bound && !(ids[x[4]] & (Constant | UniformValue)))
@@ -1713,6 +1719,7 @@ uint32_t *vka_spv_sampled_nonuniform(const uint32_t *w, size_t nw, uint64_t bind
     for (uint32_t id = 1; id < bound; ++id) if ((ids[id] & (Varying | Decorated)) == Varying) {
         uint32_t x[] = {3u << 16 | OpDecorate, id, DecNonUniform};
         if (!put_n(&out, x, 3)) goto done;
+        if (marked) (*marked)++;
     }
     if (!put_n(&out, w + first_annotation, nw - first_annotation)) goto done;
     *out_nw = out.n;
@@ -2696,7 +2703,7 @@ static uint32_t bg_consts(bg_gen *g) {   // 0.0, 1.0, the corners, (0,0,0,1); 0 
     return put_n(&g->decl, y, 7) ? g->f0 : 0;
 }
 uint32_t *vka_spv_bary_gs(const uint32_t *vw, size_t vn, const uint32_t *fw, size_t fn, const vka_bary_plan *plan, const vka_bary_limits *lim,
-                          uint32_t *copied, uint32_t *nulled, size_t *out_nw, char *err, size_t errn) {
+                          int provoking, uint32_t *copied, uint32_t *nulled, size_t *out_nw, char *err, size_t errn) {
 #define FAIL(...) do { snprintf(err, errn, __VA_ARGS__); goto fail; } while (0)
     bg_iface v, f; bg_gen g; vec_t o = {0}, body = {0};
     memset(&g, 0, sizeof g); g.nb = 1; *copied = *nulled = 0; err[0] = 0;
@@ -2767,7 +2774,7 @@ uint32_t *vka_spv_bary_gs(const uint32_t *vw, size_t vn, const uint32_t *fw, siz
     { uint32_t x[] = {2u << 16 | OpTypeVoid, t_void, 3u << 16 | 33, t_fn, t_void}; if (!put_n(&g.decl, x, sizeof x / 4)) FAIL("out of memory"); }   // OpTypeFunction
     // The body, unrolled: no control flow, no descriptors, OutputVertices 3
     for (int i = 0; i < 3; i++) {
-        uint32_t ci = bg_uconst(&g, (uint32_t)i), c0 = bg_uconst(&g, 0);
+        uint32_t ci = bg_uconst(&g, (uint32_t)i), c0 = bg_uconst(&g, provoking ? 2u : 0u);   // [re4-gsfirst-v1] the Flat source: the provoking vertex
         if (!ci || !c0) FAIL("out of memory");
         for (int m = 0; m < v.nblk; m++) {
             uint32_t cm = bg_uconst(&g, (uint32_t)m), pin = bg_ptr(&g, SCInput, blk_mt[m]), pout = bg_ptr(&g, SCOutput, blk_mt[m]);
@@ -2779,7 +2786,7 @@ uint32_t *vka_spv_bary_gs(const uint32_t *vw, size_t vn, const uint32_t *fw, siz
         }
         for (int k = 0; k < ncp; k++) {
             uint32_t t = bg_type_id(&g, cp[k].io.t), val;
-            if (cp[k].src) {   // a Flat input from vertex 0 at every emit, so the provoking vertex cannot change it either
+            if (cp[k].src) {   // a Flat input from the provoking vertex at every emit (c0 above), so rasterization cannot change it either
                 uint32_t pin = bg_ptr(&g, SCInput, t), p1 = g.nb++; val = g.nb++;
                 uint32_t x[] = {5u << 16 | OpAccessChain, pin, p1, cp[k].in, cp[k].io.flat ? c0 : ci, 4u << 16 | OpLoad, t, val, p1};
                 if (!pin || !put_n(&body, x, sizeof x / 4)) FAIL("out of memory");

@@ -426,12 +426,36 @@ static int bary_flat_on(void) { static int v = -1; if (v < 0) v = VKA_ENV("DM_VK
 static _Atomic uint64_t g_bary_flat_ok, g_bary_flat_refused;   // modules, not shaders: lib_words makes every variant and retype from these words
 // DM_VK_BARY_GS (restart, default on where the device has geometry shaders): the correct route without the extension -- a synthetic
 // geometry shader copies the triangle, each PerVertexKHR location as three Flat vec4s and the corner weights as ordinary varyings
-// (vka_spvpatch.h). DM_VK_BARY_FLAT=1, set explicitly, still takes the diagnostic instead. The draw and pipeline gates take only
-// triangle list/strip behind a vertex shader; mesh, tessellation, a game geometry shader, transform feedback, adjacency and
-// points/lines are skipped by name and counted, never approximated
+// (vka_spvpatch.h). [re4-gsfirst-v1] GS-first: DM_VK_BARY_FLAT=1 no longer overrides the synthetic GS for a shader whose GS plan
+// is eligible (a stale diagnostic line in the player's extra environment must not silently turn correct interpolation into one
+// Flat provoking vertex and constant thirds); FLAT is only the per-shader fallback where the GS plan is refused, or where no GS
+// route exists at all, and every such fallback is counted with its reason. Where neither works the shader is refused by name.
+// The draw and pipeline gates take only triangle list/strip behind a vertex shader; mesh, tessellation, a game geometry
+// shader, transform feedback, adjacency and points/lines are skipped by name and counted, never approximated
 static int bary_gs_on(void) { static int v = -1; if (v < 0) v = VKA_ENV("DM_VK_BARY_GS", 1) != 0; return v && V.geom; }
+// The per-shader route lib_words chose, by library key (variants and retypes of one shader must agree, and the pipeline gate
+// must know a FLAT-fallback shader takes no synthetic GS): 1 = GS form, 2 = FLAT fallback. Open-addressed, process life
+enum { BARY_ROUTE_GS = 1, BARY_ROUTE_FLAT = 2 };
+static struct { uint64_t key; uint8_t route; } g_bary_route[8192];
+static pthread_mutex_t g_bary_route_mu = PTHREAD_MUTEX_INITIALIZER;
+static int bary_route_get(uint64_t key) {
+    pthread_mutex_lock(&g_bary_route_mu);
+    size_t i = (size_t)((key * 0x9E3779B97F4A7C15ull) >> 17) & 8191;
+    while (g_bary_route[i].key && g_bary_route[i].key != key) i = (i + 1) & 8191;
+    int r = g_bary_route[i].key == key ? g_bary_route[i].route : 0;
+    pthread_mutex_unlock(&g_bary_route_mu);
+    return r;
+}
+static void bary_route_put(uint64_t key, int route) {
+    pthread_mutex_lock(&g_bary_route_mu);
+    size_t i = (size_t)((key * 0x9E3779B97F4A7C15ull) >> 17) & 8191;
+    while (g_bary_route[i].key && g_bary_route[i].key != key) i = (i + 1) & 8191;
+    if (!g_bary_route[i].key) g_bary_route[i] = (typeof(g_bary_route[i])){key, (uint8_t)route};
+    pthread_mutex_unlock(&g_bary_route_mu);
+}
 int vka_shader_bary_gs(const vka_shader *fs) {
-    return fs && fs->e && fs->e->stage == DMSH_VK_STAGE_FS && (fs->e->flags & DMSH_VK_F_BARYCENTRIC) && !V.barycentric && !bary_flat_on() && bary_gs_on();
+    if (!fs || !fs->e || fs->e->stage != DMSH_VK_STAGE_FS || !(fs->e->flags & DMSH_VK_F_BARYCENTRIC) || V.barycentric || !bary_gs_on()) return 0;
+    return bary_route_get(fs->e->key) != BARY_ROUTE_FLAT;   // undecided (module not made yet): GS-eligible until lib_words proves otherwise
 }
 static vka_bary_limits bary_limits(void) {
     const VkPhysicalDeviceLimits *l = &V.props.limits;
@@ -548,51 +572,70 @@ static void prep_words(const dmsh_vk_entry *e, uint64_t key, uint32_t **w, size_
 static uint32_t *lib_words(const vka_shlib *L, const dmsh_vk_entry *e, const dmsh_vk_module *m, size_t *nb, char *err, size_t errn) {
     uint32_t *w = vka_shlib_spirv(L, m, nb, err, errn);
     if (w && e && e->stage == DMSH_VK_STAGE_FS && (e->flags & DMSH_VK_F_BARYCENTRIC) && !V.barycentric) {
-        // DM_VK_BARY_FLAT (bary_flat_on above), in lib_words so every variant and retype is made from the approximated words. Fail closed: a module the rewrite
-        // cannot take is refused by name, never handed to the driver with the extension still in it
-        if (!bary_flat_on() && bary_gs_on()) {
-            // The correct form, in lib_words so every variant and retype shares the plan (a function of the pixel shader alone)
-            vka_bary_limits lim = bary_limits(); vka_bary_plan plan; char e2[256] = ""; size_t on = 0;
-            uint32_t *o = vka_spv_bary_plan_of(w, *nb / 4, &lim, &plan, e2, sizeof e2) ? vka_spv_bary_fs(w, *nb / 4, &plan, &on, e2, sizeof e2) : NULL;
-            if (!o) {
+        // [re4-gsfirst-v1] GS-first (above), in lib_words so every variant and retype shares the route. Fail closed: a module
+        // neither rewrite can take is refused by name, never handed to the driver with the extension still in it
+        char gs_err[256] = "";
+        int done = 0;
+        if (bary_gs_on() && bary_route_get(e->key) != BARY_ROUTE_FLAT) {
+            vka_bary_limits lim = bary_limits(); vka_bary_plan plan; size_t on = 0;
+            uint32_t *o = vka_spv_bary_plan_of(w, *nb / 4, &lim, &plan, gs_err, sizeof gs_err) ? vka_spv_bary_fs(w, *nb / 4, &plan, &on, gs_err, sizeof gs_err) : NULL;
+            if (o) {
+                free(w); w = o; *nb = on * 4; done = 1;
+                bary_route_put(e->key, BARY_ROUTE_GS);
+                uint64_t n = atomic_fetch_add(&g_bary_gs_ok, 1) + 1;
+                if (bary_flat_on()) {
+                    vka_b2_inc(VKA_GF_BARY_FLAT_IGNORED);
+                    static _Atomic int told;
+                    if (!atomic_exchange(&told, 1)) VLOG("[re4-gsfirst-v1] DM_VK_BARY_FLAT=1 is set but IGNORED for GS-eligible pixel shaders: the correct synthetic geometry shader runs instead (Flat is only the per-shader fallback where the GS plan is refused); remove the line when convenient, it is harmless now");
+                }
+                if (n == 1) VLOG("[re4-bary-gs-v1] correct barycentric without VK_KHR_fragment_shader_barycentric: synthetic geometry shader, per-vertex triples and corner weights (device components: pixel in %u, geometry in %u, out %u, total %u; DM_VK_BARY_GS=0: off)",
+                                 lim.fs_in, lim.gs_in, lim.gs_out, lim.gs_total);
+                if (n == 1 || !(n & (n - 1))) VLOG("[re4-bary-gs-v1] %llu pixel modules rewritten, %llu refused (the latest %016llx: %d PerVertexKHR locations as Flat triples, corners %d/%d, %u user components)",
+                                                   (unsigned long long)n, (unsigned long long)atomic_load(&g_bary_gs_refused), (unsigned long long)e->key, plan.npv, plan.bary, plan.bary_np, plan.components);
+            } else if (!bary_flat_on()) {
                 uint64_t n = atomic_fetch_add(&g_bary_gs_refused, 1) + 1;
                 if (n <= 8 || !(n & (n - 1))) VRED("[re4-bary-gs-v1] pixel shader %016llx refused (%s); %llu modules rewritten, %llu refused so far (its draws are skipped, never approximated)",
-                                                   (unsigned long long)e->key, e2[0] ? e2 : "no reason", (unsigned long long)atomic_load(&g_bary_gs_ok), (unsigned long long)n);
-                free(w); snprintf(err, errn, "shader %016llx: synthetic geometry barycentric refused: %s", (unsigned long long)e->key, e2); return NULL;
+                                                   (unsigned long long)e->key, gs_err[0] ? gs_err : "no reason", (unsigned long long)atomic_load(&g_bary_gs_ok), (unsigned long long)n);
+                free(w); snprintf(err, errn, "shader %016llx: synthetic geometry barycentric refused: %s", (unsigned long long)e->key, gs_err); return NULL;
+            }
+        }
+        if (!done) {
+            if (!bary_flat_on()) { free(w); snprintf(err, errn, "shader %016llx: VK_KHR_fragment_shader_barycentric on a device without it, and DM_VK_BARY_GS / DM_VK_BARY_FLAT are off", (unsigned long long)e->key); return NULL; }
+            // The FLAT fallback: the GS plan was refused for this shader, or no GS route exists (DM_VK_BARY_GS=0 / no geometry shaders)
+            size_t on = 0; int npv = 0, nba = 0; char e2[256] = "";
+            uint32_t *o = vka_spv_bary_flat(w, *nb / 4, &on, &npv, &nba, e2, sizeof e2);
+            if (!o) {
+                uint64_t n = atomic_fetch_add(&g_bary_flat_refused, 1) + 1;
+                if (n <= 8 || !(n & (n - 1))) VRED("[re4-gsfirst-v1] pixel shader %016llx refused by both routes (GS: %s; FLAT: %s); its draws are skipped, never approximated",
+                                                   (unsigned long long)e->key, gs_err[0] ? gs_err : bary_gs_on() ? "no reason" : "no GS route", e2[0] ? e2 : "no reason");
+                free(w); snprintf(err, errn, "shader %016llx: barycentric refused (GS: %s; FLAT: %s)", (unsigned long long)e->key, gs_err, e2); return NULL;
             }
             free(w); w = o; *nb = on * 4;
-            uint64_t n = atomic_fetch_add(&g_bary_gs_ok, 1) + 1;
-            if (n == 1) VLOG("[re4-bary-gs-v1] correct barycentric without VK_KHR_fragment_shader_barycentric: synthetic geometry shader, per-vertex triples and corner weights (device components: pixel in %u, geometry in %u, out %u, total %u; DM_VK_BARY_GS=0: off)",
-                             lim.fs_in, lim.gs_in, lim.gs_out, lim.gs_total);
-            if (n == 1 || !(n & (n - 1))) VLOG("[re4-bary-gs-v1] %llu pixel modules rewritten, %llu refused (the latest %016llx: %d PerVertexKHR locations as Flat triples, corners %d/%d, %u user components)",
-                                               (unsigned long long)n, (unsigned long long)atomic_load(&g_bary_gs_refused), (unsigned long long)e->key, plan.npv, plan.bary, plan.bary_np, plan.components);
-        } else if (!bary_flat_on()) { free(w); snprintf(err, errn, "shader %016llx: VK_KHR_fragment_shader_barycentric on a device without it, and DM_VK_BARY_GS / DM_VK_BARY_FLAT are off", (unsigned long long)e->key); return NULL; }
-        else {
-        size_t on = 0; int npv = 0, nba = 0; char e2[256] = "";
-        uint32_t *o = vka_spv_bary_flat(w, *nb / 4, &on, &npv, &nba, e2, sizeof e2);
-        if (!o) {
-            uint64_t n = atomic_fetch_add(&g_bary_flat_refused, 1) + 1;
-            if (n <= 8 || !(n & (n - 1))) VRED("DM_VK_BARY_FLAT diagnostic approximate: pixel shader %016llx refused (%s); %llu modules rewritten, %llu refused so far (Flat provoking vertex and constant thirds: not barycentric interpolation, not fixed)",
-                                               (unsigned long long)e->key, e2[0] ? e2 : "no reason", (unsigned long long)atomic_load(&g_bary_flat_ok), (unsigned long long)n);
-            free(w); snprintf(err, errn, "shader %016llx: DM_VK_BARY_FLAT diagnostic approximation refused: %s", (unsigned long long)e->key, e2); return NULL;
-        }
-        free(w); w = o; *nb = on * 4;
-        uint64_t n = atomic_fetch_add(&g_bary_flat_ok, 1) + 1;
-        if (n == 1 || !(n & (n - 1))) VLOG("DM_VK_BARY_FLAT diagnostic approximate: %llu modules rewritten, %llu refused (the latest %016llx: %d PerVertexKHR inputs as Flat, %d barycentric built-ins as (1/3, 1/3, 1/3); faceted, not barycentric interpolation, not fixed)",
-                                           (unsigned long long)n, (unsigned long long)atomic_load(&g_bary_flat_refused), (unsigned long long)e->key, npv, nba);
+            bary_route_put(e->key, BARY_ROUTE_FLAT);
+            vka_b2_inc(VKA_GF_BARY_FLAT_FALLBACK);
+            uint64_t n = atomic_fetch_add(&g_bary_flat_ok, 1) + 1;
+            if (n <= 8 || !(n & (n - 1))) VLOG("[re4-gsfirst-v1] DM_VK_BARY_FLAT fallback for pixel shader %016llx (%s): %llu modules on the Flat diagnostic, %llu refused (Flat provoking vertex and constant thirds: faceted, not barycentric interpolation, not fixed)",
+                                               (unsigned long long)e->key, gs_err[0] ? gs_err : "no GS route (DM_VK_BARY_GS=0 or no geometry shaders)",
+                                               (unsigned long long)n, (unsigned long long)atomic_load(&g_bary_flat_refused));
         }
     }
-    if (w && e && e->stage == DMSH_VK_STAGE_CS) {
-        uint64_t indexed = 0;
+    if (w && e && (e->stage == DMSH_VK_STAGE_CS || e->stage == DMSH_VK_STAGE_FS)) {
+        // [re4-gsfirst-v1] NonUniform marking for dynamically indexed sampled-image / sampler arrays: compute C2A arrays (as
+        // before), and now fragment C2A arrays and the fragment texture/sampler pool reads (set 1) too -- an unmarked varying
+        // index may be compiled as a uniform one on Adreno, reading one wrong texture for the whole draw (patchy / black
+        // materials). A runtime SPIR-V rewrite of the library words only: no translator or chain change, no shader repair
+        uint64_t indexed = 0, pool = 0;
         const dmsh_vk_bind *bind = vka_shlib_binds(L, e);
         for (unsigned i = 0; i < e->bind_count; i++) {
             const dmsh_vk_bind *b = &bind[i];
             if (b->set == DMSH_VK_SET_DRAW && b->count > 1 && b->binding < 64 &&
                 ((b->kind == DMSH_VK_KIND_TEX_C2A && (b->desc == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || b->desc == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)) ||
                  (b->kind == DMSH_VK_KIND_SAMP_C2A && b->desc == VK_DESCRIPTOR_TYPE_SAMPLER))) indexed |= UINT64_C(1) << b->binding;
+            if (b->kind == DMSH_VK_KIND_TEX_POOL) pool |= UINT64_C(1) << DMSH_VK_POOL_TEX_BINDING;
+            if (b->kind == DMSH_VK_KIND_SAMP_POOL) pool |= UINT64_C(1) << DMSH_VK_POOL_SAMP_BINDING;
         }
-        size_t out_nw;
-        uint32_t *fixed = vka_spv_sampled_nonuniform(w, *nb / 4, indexed, &out_nw);
+        size_t out_nw; int marked = 0;
+        uint32_t *fixed = vka_spv_sampled_nonuniform2(w, *nb / 4, indexed, pool, &out_nw, &marked);
         if (fixed) {
             free(w);
             if (!V.sampled_nonuniform) {
@@ -602,6 +645,11 @@ static uint32_t *lib_words(const vka_shlib *L, const dmsh_vk_entry *e, const dms
             }
             w = fixed;
             *nb = out_nw * 4;
+            vka_b2_add(VKA_GF_NONUNIFORM_MARKED, (uint64_t)marked);
+            static _Atomic int told;
+            if (atomic_fetch_add(&told, 1) < 8) VLOG("[re4-gsfirst-v1] %s shader %016llx: %d dynamically indexed sampled-image/sampler operands marked NonUniform (set0 %#llx, pool %#llx)",
+                                                     e->stage == DMSH_VK_STAGE_FS ? "pixel" : "compute", (unsigned long long)e->key, marked,
+                                                     (unsigned long long)indexed, (unsigned long long)pool);
         }
     }
     if (w && V.memu && e && e->stage == DMSH_VK_STAGE_FS && (e->flags & DMSH_VK_F_MESH_PRIM)) {
@@ -681,10 +729,14 @@ void vka_iface_census_stats(char *out, size_t n) {
             "conservative", "conservative_fallback", "tiled_queued", "tiled_recorded", "tiled_skip_unsafe", "tiled_skip_shape",
             "tiled_image_comp", "tiled_store", "tiled_copy", "push_deferred", "mesh_seen", "clear_masked_stencil",
             "mirror_mode2", "adv_zero_src", "provoking_first", "provoking_last", "provoking_fallback",
-            "float_clamp", "float_clamp_draw"};   // [re4-batch4-v1] the last seven
+            "float_clamp", "float_clamp_draw",   // [re4-batch4-v1]
+            "bary_flat_ignored", "bary_flat_fallback", "bary_gs_draws", "fb_end", "fb_pool_unknown", "nonuniform_marked",
+            "cs_retry_ok", "cs_retry_fail", "cs_skip_failed", "tiled_skip_not_wanted", "tiled_skip_elig_shape", "tiled_skip_elig_own",
+            "tiled_rec_kind", "tiled_rec_pipeline", "tiled_rec_no_storage", "tiled_rec_range", "tiled_rec_geom", "tiled_rec_scratch"};   // [re4-gsfirst-v1]
         IF_PUT(" [re4-batch2-v1]");
         for (int i = 0; i < VKA_B2_N; i++) {
             if (i == VKA_B4_MIRROR_MODE2) IF_PUT(" [re4-batch4-v1]");
+            if (i == VKA_GF_BARY_FLAT_IGNORED) IF_PUT(" [re4-gsfirst-v1]");
             unsigned long long v = i == VKA_B2_PUSH_DEFERRED ? (unsigned long long)dm_push_deferred_count() : IF_GET(vka_batch2_counts[i]);
             IF_PUT(" %s=%llu", bn[i], v);
         }
@@ -895,11 +947,11 @@ VkShaderModule vka_shader_gs_link_module(vka_shader *gs, vka_shader *vs, vka_sha
 // The synthetic geometry module for one vertex / barycentric-pixel pair (vka_spv_bary_gs, from the pixel shader's original words: its
 // rewritten form no longer says which Flat inputs are triples). Vertex input and texture retypes do not change the vertex outputs, so the
 // pair is the whole key. Refusals are cached too, the reason logged once; the pipeline is then not made and its draws are skipped
-struct vka_barygs { struct vka_barygs *next; const vka_shader *vs; VkShaderModule mod; };
-VkShaderModule vka_shader_bary_gs_module(vka_shader *vs, vka_shader *fs) {
+struct vka_barygs { struct vka_barygs *next; const vka_shader *vs; int provoking; VkShaderModule mod; };   // [re4-gsfirst-v1] provoking in the key: the Flat copy source differs
+VkShaderModule vka_shader_bary_gs_module(vka_shader *vs, vka_shader *fs, int provoking) {   // provoking: 0 first vertex, 1 last (the pipeline key carries it)
     if (!vs || !vka_shader_bary_gs(fs)) return VK_NULL_HANDLE;
     pthread_mutex_lock(&g_mu);
-    for (struct vka_barygs *l = fs->barygs; l; l = l->next) if (l->vs == vs) { VkShaderModule m = l->mod; pthread_mutex_unlock(&g_mu); return m; }
+    for (struct vka_barygs *l = fs->barygs; l; l = l->next) if (l->vs == vs && l->provoking == provoking) { VkShaderModule m = l->mod; pthread_mutex_unlock(&g_mu); return m; }
     pthread_mutex_unlock(&g_mu);
     char err[256] = ""; size_t vn = 0, fn = 0, on = 0; uint32_t copied = 0, nulled = 0; VkShaderModule mod = VK_NULL_HANDLE;
     const dmsh_vk_module *fm = vka_shlib_module(fs->lib, fs->e, DMSH_VK_MOD_BASE);
@@ -907,20 +959,20 @@ VkShaderModule vka_shader_bary_gs_module(vka_shader *vs, vka_shader *fs) {
     uint32_t *f = v && fm ? vka_shlib_spirv(fs->lib, fm, &fn, err, sizeof err) : NULL;
     vka_bary_limits lim = bary_limits(); vka_bary_plan plan = {0}; uint32_t *o = NULL;
     if (f && vka_spv_bary_plan_of(f, fn / 4, &lim, &plan, err, sizeof err))
-        o = vka_spv_bary_gs(v, vn / 4, f, fn / 4, &plan, &lim, &copied, &nulled, &on, err, sizeof err);
+        o = vka_spv_bary_gs(v, vn / 4, f, fn / 4, &plan, &lim, provoking, &copied, &nulled, &on, err, sizeof err);
     if (o) { VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = on * 4, .pCode = o};
              VkResult r = vk.vkCreateShaderModule(V.dev, &ci, NULL, &mod); if (r) { snprintf(err, sizeof err, "vkCreateShaderModule %d", r); mod = VK_NULL_HANDLE; } }
     free(v); free(f); free(o);
     if (mod) { uint64_t n = atomic_fetch_add(&g_bary_gs_modules, 1) + 1;
-               if (n <= 8 || !(n & (n - 1))) VLOG("[re4-bary-gs-v1] %llu synthetic geometry modules (the latest: vertex %016llx, pixel %016llx, locations %#x copied, %#x constant, %d per-vertex triples)",
-                                                  (unsigned long long)n, (unsigned long long)vs->key, (unsigned long long)fs->key, copied, nulled, plan.npv); }
+               if (n <= 8 || !(n & (n - 1))) VLOG("[re4-bary-gs-v1] %llu synthetic geometry modules (the latest: vertex %016llx, pixel %016llx, locations %#x copied, %#x constant, %d per-vertex triples, Flat from the %s vertex [re4-gsfirst-v1])",
+                                                  (unsigned long long)n, (unsigned long long)vs->key, (unsigned long long)fs->key, copied, nulled, plan.npv, provoking ? "last" : "first"); }
     else { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 16) VRED("[re4-bary-gs-v1] vertex %016llx with pixel %016llx refused: %s; its draws are skipped, never approximated",
                                                                         (unsigned long long)vs->key, (unsigned long long)fs->key, err[0] ? err : "no module"); }
     pthread_mutex_lock(&g_mu);
-    for (struct vka_barygs *l = fs->barygs; l; l = l->next) if (l->vs == vs) {
+    for (struct vka_barygs *l = fs->barygs; l; l = l->next) if (l->vs == vs && l->provoking == provoking) {
         VkShaderModule had = l->mod; pthread_mutex_unlock(&g_mu); if (mod && mod != had) vk.vkDestroyShaderModule(V.dev, mod, NULL); return had; }
     struct vka_barygs *l = malloc(sizeof *l);
-    if (l) { *l = (struct vka_barygs){fs->barygs, vs, mod}; fs->barygs = l; }
+    if (l) { *l = (struct vka_barygs){fs->barygs, vs, provoking, mod}; fs->barygs = l; }
     pthread_mutex_unlock(&g_mu);
     if (!l && mod) { vk.vkDestroyShaderModule(V.dev, mod, NULL); return VK_NULL_HANDLE; }
     return mod;

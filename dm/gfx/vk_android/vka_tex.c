@@ -3097,9 +3097,13 @@ static int tiled_wb_pipeline(void) {
     return rc == VK_SUCCESS;
 }
 
+// [re4-gsfirst-v1] why a queued tiled write-back did not record, for the census counters (eligibility is not widened here,
+// only named): the queue-time class split is at vka_img_written_lv_at, these are the record-time stages
+enum { TWB_OK = 0, TWB_KIND, TWB_PIPELINE, TWB_NO_STORAGE, TWB_RANGE, TWB_GEOM, TWB_SCRATCH };
 static int tiled_wb_record(VkCommandBuffer cb, vka_img *im, uint32_t levels) {
     int tgt = twb_tgt_kind(im, 0);   // the profile's target (any DM_VK_TILED_WB mode)
-    if (!(tiled_wb_kind(im) || tgt) || !tiled_wb_pipeline()) return 0;
+    if (!(tiled_wb_kind(im) || tgt)) return -TWB_KIND;
+    if (!tiled_wb_pipeline()) return -TWB_PIPELINE;
     VkDeviceSize align = V.props.limits.minStorageBufferOffsetAlignment;
     VkDeviceSize dst_off;
     VkBuffer dst;
@@ -3107,11 +3111,11 @@ static int tiled_wb_record(VkCommandBuffer cb, vka_img *im, uint32_t levels) {
         static _Atomic unsigned misses;
         if (atomic_fetch_add(&misses, 1) < 8)
             VLOG("block-linear texture %ux%u format %#x: no placed storage at %p", im->w, im->h, im->d.format, im->mem);
-        return 0;
+        return -TWB_NO_STORAGE;
     }
     VkDeviceSize dst_base = dst_off / align * align;
     VkDeviceSize dst_bytes = dst_off - dst_base + im->L.size;
-    if (dst_bytes > V.props.limits.maxStorageBufferRange) return 0;
+    if (dst_bytes > V.props.limits.maxStorageBufferRange) return -TWB_RANGE;
 
     VkBufferImageCopy copies[32];
     uint32_t geometry[32][9], count = 0;
@@ -3122,11 +3126,11 @@ static int tiled_wb_record(VkCommandBuffer cb, vka_img *im, uint32_t levels) {
         uint64_t base;
         unsigned th, td;
         if (nvn_deswizzle_geom(&im->d, lv, 0, &row, &rows, &slices, &base, &th, &td, &bpb)
-            || td || slices != 1 || bpb != im->f.bpb || base % 4) return 0;
+            || td || slices != 1 || bpb != im->f.bpb || base % 4) return -TWB_GEOM;
         uint32_t gobs = nvn_tex_level_gobs(&im->d, lv);
         uint64_t bytes = (uint64_t)gobs * ((rows + (8u << th) - 1) >> (3 + th)) * (512u << th);
         if (!gobs || base + bytes > im->L.size
-            || (bytes / 4 + 63) / 64 > V.props.limits.maxComputeWorkGroupCount[0]) return 0;
+            || (bytes / 4 + 63) / 64 > V.props.limits.maxComputeWorkGroupCount[0]) return -TWB_GEOM;
         uint32_t pitch = (row + 3) & ~3u;
         size = (size + 15) & ~(VkDeviceSize)15;
         copies[count] = (VkBufferImageCopy){size, pitch / bpb, 0,
@@ -3137,8 +3141,9 @@ static int tiled_wb_record(VkCommandBuffer cb, vka_img *im, uint32_t levels) {
         size += (VkDeviceSize)pitch * rows;
     }
     vka_span staging;
-    if (!count || size > V.props.limits.maxStorageBufferRange
-        || !vka_scratch(size, align > 16 ? align : 16, &staging)) return 0;
+    if (!count) return -TWB_GEOM;
+    if (size > V.props.limits.maxStorageBufferRange) return -TWB_RANGE;
+    if (!vka_scratch(size, align > 16 ? align : 16, &staging)) return -TWB_SCRATCH;
     for (uint32_t i = 0; i < count; i++) copies[i].bufferOffset += staging.off;
 
     vka_barrier(cb);
@@ -3219,8 +3224,16 @@ void vka_img_written_lv_at(vka_img *im, uint32_t lv, int color_level, const char
                 if (store) vka_b2_inc(VKA_B2_TILED_STORE);
                 if (copy) vka_b2_inc(VKA_B2_TILED_COPY);
             }
-        } else if (want) vka_b2_inc(VKA_B2_TILED_SKIP_UNSAFE);
-        else vka_b2_inc(VKA_B2_TILED_SKIP_SHAPE);
+        } else if (want) {   // [re4-gsfirst-v1] the eligibility class: shape (format/samples/layers/linear) or ownership
+            vka_b2_inc(VKA_B2_TILED_SKIP_UNSAFE);
+            vka_b2_inc(tiled_wb_shape(im) ? VKA_GF_TILED_SKIP_ELIG_OWN : VKA_GF_TILED_SKIP_ELIG_SHAPE);
+            static _Atomic int told;
+            if (atomic_fetch_add(&told, 1) < 8)
+                VLOG("[re4-gsfirst-v1] tiled write-back not queued: serial %llu %ux%u format %#x flags %#x levels %#x class=%s (samples %u layers %u target %d mem %p L.size %llu par %d kids %d ovl %u rs %d base %u soft %d pdead %d)",
+                     (unsigned long long)im->serial, im->w, im->h, im->d.format, im->d.flags, levels,
+                     tiled_wb_shape(im) ? "ownership" : "shape", im->samples, im->layers, im->d.target, im->mem,
+                     (unsigned long long)im->L.size, im->par != NULL, im->nkids, im->novl, im->rs != NULL, im->base, im->soft, im->pdead);
+        } else { vka_b2_inc(VKA_B2_TILED_SKIP_SHAPE); vka_b2_inc(VKA_GF_TILED_SKIP_NOT_WANTED); }
     }
     pthread_mutex_unlock(&g_tmu);
 }
@@ -3232,9 +3245,20 @@ void vka_tex_writeback(VkCommandBuffer cb) {
         if (!im) continue;   // cancelled (wb_cancel_locked); block-linear mips are packed by tiled_wb_record
         im->wb_pending = 0;
         if (im->tiled_wb_levels) {
-            if (tiled_wb_record(cb, im, im->tiled_wb_levels)) { any = 0; vka_b2_inc(VKA_B2_TILED_RECORDED); }   // [re4-batch2-v1] its compute pass wrote guest storage
-            else { vka_b2_inc(VKA_B2_TILED_SKIP_UNSAFE); VRED_ONCE("block-linear texture serial %llu %ux%u format %#x: rendered mips %#x not written back into its storage: the CPU reads what it held",
-                           (unsigned long long)im->serial, im->w, im->h, im->d.format, im->tiled_wb_levels); }
+            int twb = tiled_wb_record(cb, im, im->tiled_wb_levels);
+            if (twb > 0) { any = 0; vka_b2_inc(VKA_B2_TILED_RECORDED); }   // [re4-batch2-v1] its compute pass wrote guest storage
+            else {   // [re4-gsfirst-v1] the record stage that failed, counted apart and logged for the first few of each
+                static const int ctr[] = {0, VKA_GF_TILED_REC_KIND, VKA_GF_TILED_REC_PIPELINE, VKA_GF_TILED_REC_NO_STORAGE,
+                                          VKA_GF_TILED_REC_RANGE, VKA_GF_TILED_REC_GEOM, VKA_GF_TILED_REC_SCRATCH};
+                static const char *why[] = {"ok", "kind changed since queueing", "write-back pipeline not made", "no placed storage",
+                                            "storage range over the device limit", "level geometry", "no scratch"};
+                static _Atomic int told[7];
+                int reason = -twb; if (reason < 1 || reason > 6) reason = TWB_KIND;
+                vka_b2_inc(VKA_B2_TILED_SKIP_UNSAFE); vka_b2_inc(ctr[reason]);
+                if (atomic_fetch_add(&told[reason], 1) < 4)
+                    VRED("[re4-gsfirst-v1] block-linear texture serial %llu %ux%u format %#x: rendered mips %#x not written back (%s): the CPU reads what its storage held",
+                         (unsigned long long)im->serial, im->w, im->h, im->d.format, im->tiled_wb_levels, why[reason]);
+            }
             im->tiled_wb_levels = 0;
             im->wb_gob = 0;
             unref_locked(im);
@@ -3998,6 +4022,39 @@ static vmemo g_vm[2048]; static struct { int id; uint32_t ver; VkSampler s; } g_
 static inline vmemo *vm_slot(int id, uint8_t dim) { return &g_vm[((unsigned)id * 7u + dim) & 2047]; }
 static inline int vm_hit(const vmemo *m, int id, uint8_t dim) {
     return m->id == id && m->dim == dim && g_tver && m->ver == atomic_load_explicit(&g_tver[id], memory_order_acquire) && m->gen == atomic_load_explicit(&g_tgen, memory_order_acquire) && !in_fb(m->im);
+}
+// [re4-gsfirst-v1] 1 when sampling texture ID id (through sampler ID sid, 0 = not known) in the open pass reads an
+// attachment level its view still includes after fb_view_levels: a single-level or at-level view of the pass's own target,
+// or a sampler pinned to the attached level. A view cut to the levels below (the mip-chain pass) does not overlap and the
+// pass stays open. The view's levels are computed as view_of computes them
+int vka_tex_id_fb_overlap(int id, int sid) {
+    if (!g_nfb || id <= 0) return 0;
+    pthread_mutex_lock(&g_tmu);
+    int r = 0;
+    const treg_ent *te = treg_lookup(id);
+    if (te->t.serial) {
+        smap_ent *e = map_get(te->t.serial);
+        vka_img *im = e ? e->im : NULL;
+        if (im && in_fb(im)) {
+            const view_t *v = te->has_v ? &te->v : NULL;
+            uint32_t tl = im->base + im->levels - im->lvk, l0 = v && v->set_levels ? v->base_level : 0,
+                     nl = v && v->set_levels && v->nlevels ? v->nlevels : tl > l0 ? tl - l0 : 1;
+            if (im->vtrack && l0 < im->vmin) { uint32_t cut = im->vmin - l0; nl = nl > cut ? nl - cut : 1; l0 = im->vmin; }
+            vksoft_view(im->base, &l0, &nl);
+            l0 += im->lvk;
+            if (l0 < im->levels) {
+                if (l0 + nl > im->levels) nl = im->levels - l0;
+                int pin = sid > 0 && VKA_ENV("DM_VK_FB_PIN", 1) && sid < g_nsreg ? fb_samp_pin(&g_sreg[sid]) : -1;
+                for (int i = 0; i < g_nfb && !r; i++) if (g_fb_im[i] == im) {
+                    uint32_t a0 = l0, an = nl;
+                    fb_view_levels(&a0, &an, g_fb_lv[i], pin);   // the cut view_of would sample through
+                    r = g_fb_lv[i] >= a0 && g_fb_lv[i] - a0 < an;
+                }
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_tmu);
+    return r;
 }
 int vka_tex_id_in_pass_rec(int id, uint8_t dim) {
     if (!g_nfb || id <= 0) return 0;

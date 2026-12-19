@@ -11,6 +11,7 @@
 #include "vka_pwlist.h"
 #include "vka_pworder.h"
 #include "vka_psogate.h"
+#include "vka_batch2.h"   // [re4-gsfirst-v1] compute retry / skipped-dispatch counters
 #include "vka_pwbusy.h"
 #include "vk_prewarm_seed.h"   // captured Vulkan pipelines and imported compute keys (dm/games/game.py seed)
 #include "../nvn/nvn_mtl.h"
@@ -497,7 +498,7 @@ static int pstate_fill(pstate *P, vka_shader *const sh[VKA_NSTAGE], const vka_la
         // twin without them (vka_shader.c "Texture pool reads")
         if (fs) mod = vka_shader_pfb_pick(mod, k->a2c, k->alpha_func);
         if (fs && bary_gs) {   // before the pixel stage; the GL depth constant stays on the vertex shader, whose Position this copies
-            VkShaderModule gm = vka_shader_bary_gs_module(sh[0], sh[1]);
+            VkShaderModule gm = vka_shader_bary_gs_module(sh[0], sh[1], k->provoking);   // [re4-gsfirst-v1] Flat copies follow the pipeline provoking mode
             if (!gm) return 0;
             P->ss[P->ns++] = (VkPipelineShaderStageCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_GEOMETRY_BIT, .module = gm, .pName = "main"};
         }
@@ -1078,9 +1079,13 @@ static vkpg_state g_gate; static _Atomic int g_gate_slots = 1, g_gate_slots_logg
 // on Turnip"; Mario Kart World) and no run yet shows that a hold, where the game submits nothing, avoids it. vkpg_slots still gives fewer while MemAvailable or the
 // memory maps' headroom are short, and a known long compile still runs alone
 static _Atomic int g_prep;
-static int prep_raises(void) { return VKA_ENV("DM_VK_RAM_SAVER", 0) < 2 && (V.driver_id != VK_DRIVER_ID_MESA_TURNIP || getenv("DM_VK_PREPARE_SLOTS")); }
+// [re4-gsfirst-v1] Qualcomm's proprietary driver joins Turnip at one background compile at a time by default: its compiler
+// died in libllvm-qgl (stack_chk_fail) with several asynchronous compiles in flight, and the synthetic barycentric geometry
+// modules now compile on that driver too. An explicit DM_VK_PSO_SLOTS / DM_VK_PREPARE_SLOTS still wins
+static int gate_one_default(void) { return V.driver_id == VK_DRIVER_ID_MESA_TURNIP || V.driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY; }
+static int prep_raises(void) { return VKA_ENV("DM_VK_RAM_SAVER", 0) < 2 && (!gate_one_default() || getenv("DM_VK_PREPARE_SLOTS")); }
 static int gate_cap(void) {
-    int strong = VKA_ENV("DM_VK_RAM_SAVER", 0) >= 2, cap = VKA_ENV("DM_VK_PSO_SLOTS", strong ? 1 : vkpg_cap_default(V.driver_id == VK_DRIVER_ID_MESA_TURNIP));
+    int strong = VKA_ENV("DM_VK_RAM_SAVER", 0) >= 2, cap = VKA_ENV("DM_VK_PSO_SLOTS", strong ? 1 : vkpg_cap_default(gate_one_default()));
     if (atomic_load_explicit(&g_prep, memory_order_relaxed) && prep_raises()) { int p = VKA_ENV("DM_VK_PREPARE_SLOTS", VKPG_CAP); if (p > cap) cap = p; }
     return cap;
 }
@@ -1093,7 +1098,7 @@ static int gate_slots(void) {
         atomic_store(&g_gate_maps, maps); atomic_store(&g_gate_mx, mx);
         if ((n != was || !last) && atomic_fetch_add(&g_gate_slots_logged, 1) < 32)
             VLOG("background pipeline compiles: %d at once (was %d): MemAvailable %llu MiB, memory maps %d of %d (DM_VK_PSO_SLOTS at most %d%s)", n, was, (unsigned long long)av, maps, mx,
-                 cap, atomic_load(&g_prep) && prep_raises() ? ", DM_VK_PREPARE_SLOTS while the boot hold runs" : getenv("DM_VK_PSO_SLOTS") ? "" : VKA_ENV("DM_VK_RAM_SAVER", 0) >= 2 ? ", 1 by default with RAM saver Strong" : V.driver_id == VK_DRIVER_ID_MESA_TURNIP ? ", 1 on Turnip by default, also in the boot hold" : "");
+                 cap, atomic_load(&g_prep) && prep_raises() ? ", DM_VK_PREPARE_SLOTS while the boot hold runs" : getenv("DM_VK_PSO_SLOTS") ? "" : VKA_ENV("DM_VK_RAM_SAVER", 0) >= 2 ? ", 1 by default with RAM saver Strong" : V.driver_id == VK_DRIVER_ID_MESA_TURNIP ? ", 1 on Turnip by default, also in the boot hold" : V.driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY ? ", 1 on Qualcomm's proprietary driver by default [re4-gsfirst-v1], also in the boot hold (DM_VK_PSO_SLOTS=n: more)" : "");
     }
     return atomic_load(&g_gate_slots);
 }
@@ -2218,7 +2223,9 @@ static VkPipeline cs_obtain(vka_shader *cs, const vka_layout *lay, int prewarm, 
         }
         if (g->busy) busy_wait(g);
         if (!prewarm) atomic_store_explicit(&g->used, atomic_load_explicit(&g_pso_epoch, memory_order_relaxed), memory_order_relaxed);
-        VkPipeline p = g->p; pthread_mutex_unlock(&g_mu); return p;
+        VkPipeline p = g->p; pthread_mutex_unlock(&g_mu);
+        if (!p && !prewarm) vka_b2_inc(VKA_GF_CS_SKIP_FAILED);   // [re4-gsfirst-v1] a dispatch skipped for a pipeline that failed to make
+        return p;
     }
     if (!g) {
         g = calloc(1, sizeof *g);
@@ -2255,14 +2262,14 @@ static VkPipeline cs_obtain(vka_shader *cs, const vka_layout *lay, int prewarm, 
         }
         int wms = VKA_ENV("DM_VK_CS_WAIT_MS", 150);
         int w = wms > 0 ? csw_wait(g, cs, lay, csm, umask, smask, wms) : -1;
-        if (w > 0) return __atomic_load_n(&g->p, __ATOMIC_ACQUIRE);   // (made in time; NULL: refused, cs_build logged it)
+        if (w > 0) { VkPipeline p = __atomic_load_n(&g->p, __ATOMIC_ACQUIRE); if (!p) vka_b2_inc(VKA_GF_CS_SKIP_FAILED); return p; }   // (made in time; NULL: refused, cs_build logged it)
         if (w == 0) { atomic_fetch_add_explicit(&g_as_skips, 1, memory_order_relaxed); vka_pso_wait = 1; return VK_NULL_HANDLE; }   // still being made on its thread
         cs_queue(g, cs, lay, csm, umask, smask);
         atomic_fetch_add_explicit(&g_as_skips, 1, memory_order_relaxed); vka_pso_wait = 1;
         return VK_NULL_HANDLE;
     }
     cs_build(g, cs, lay, csm, umask, smask, prewarm, 0);
-    return __atomic_load_n(&g->p, __ATOMIC_ACQUIRE);
+    { VkPipeline p = __atomic_load_n(&g->p, __ATOMIC_ACQUIRE); if (!p && !prewarm) vka_b2_inc(VKA_GF_CS_SKIP_FAILED); return p; }
 }
 // A new compute entry g (busy) made and published. async: a frame-path miss made on an asynchronous thread (cs_queue), its time not the frame's
 static void cs_build(gval *g, vka_shader *cs, const vka_layout *lay, VkShaderModule csm, uint64_t umask, uint64_t smask, int prewarm, int async) {
@@ -2284,7 +2291,18 @@ static void cs_build(gval *g, vka_shader *cs, const vka_layout *lay, VkShaderMod
         r = VK_ERROR_FEATURE_NOT_PRESENT; over = 1;
         static _Atomic int n; if (atomic_fetch_add(&n, 1) < 16) VRED("compute program %016llx takes %u bytes of shared memory, the device at most %u: not made, its dispatches are skipped (the first 16 are logged; the count is in the pipeline line)", (unsigned long long)cs->key, cs->e->shared, smax);
     } else if (!csm) { r = VK_ERROR_INITIALIZATION_FAILED; }
-    else { int bs = build_begin("compute pipeline", cs->key, 0); r = vk.vkCreateComputePipelines(V.dev, g_pc, 1, &ci, NULL, &p); build_end(bs); }
+    else { int bs = build_begin("compute pipeline", cs->key, 0); r = vk.vkCreateComputePipelines(V.dev, g_pc, 1, &ci, NULL, &p); build_end(bs);
+        if (r) {   // [re4-gsfirst-v1] one retry without the pipeline cache: two compute pipelines failed -13 on Qualcomm's
+                   // proprietary driver with the cache and ran on Turnip; a poisoned cache entry must not lose the dispatch
+                   // for the whole run. The result is logged per key either way, never swallowed
+            VkResult r1 = r; p = VK_NULL_HANDLE;
+            int bs2 = build_begin("compute pipeline (no-cache retry)", cs->key, 0);
+            r = vk.vkCreateComputePipelines(V.dev, VK_NULL_HANDLE, 1, &ci, NULL, &p); build_end(bs2);
+            if (r) { p = VK_NULL_HANDLE; vka_b2_inc(VKA_GF_CS_RETRY_FAIL);
+                     VRED("[re4-gsfirst-v1] compute pipeline %016llx: %d with the pipeline cache, %d on the no-cache retry; its dispatches are skipped (counted cs_skip_failed)", (unsigned long long)cs->key, r1, r); }
+            else { vka_b2_inc(VKA_GF_CS_RETRY_OK);
+                   VLOG("[re4-gsfirst-v1] compute pipeline %016llx: %d with the pipeline cache, made on the no-cache retry", (unsigned long long)cs->key, r1); }
+        } }
     pthread_mutex_lock(&g_mu);
     if (over) { p = VK_NULL_HANDLE; g_ncs_over++; } else if (r) { p = VK_NULL_HANDLE; g_nfail++; } else { g_ncs++; g_made++; if (!prewarm && !async) g_frame_made++; }
     { uint64_t dns = now_ns() - t0; g_create_ms += dns / 1e6; if (!prewarm && !async) g_create_ns += dns; }

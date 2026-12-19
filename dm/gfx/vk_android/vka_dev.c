@@ -305,9 +305,10 @@ static int init_once(void) {
     V.provoking_ext = x_prov; V.provoking_last = x_prov && fprov.provokingVertexLast;
     VLOG("[re4-batch2-v1] custom_border=%d adv_blend=%d (coherent %d) conservative=%d mirror_clamp_edge=%d", V.custom_border, V.adv_blend, (int)fadv.advancedBlendCoherentOperations, V.conservative, V.mirror_clamp_edge);
     VLOG("[re4-batch4-v1] provoking_vertex ext=%d last_feature=%d (NVN default last, Vulkan default first)", V.provoking_ext, V.provoking_last);
+    VLOG("[re4-gsfirst-v1] host batch: GS-first barycentric (DM_VK_BARY_FLAT only a per-shader fallback), provoking-aware Flat copy, feedback pass ends (DM_VK_FB_END), fragment pool/C2A NonUniform, compute pipeline no-cache retry, Qualcomm proprietary background compile slots capped at 1, tiled write-back reasons; host-only, no shader-chain change");
     VLOG("fragment shader barycentric (VK_KHR_fragment_shader_barycentric): extension %d, fragmentShaderBarycentric %d; PerVertexKHR / barycentric pixel shaders %s (components: pixel in %u, geometry in %u, out %u, total %u)",
          x_bary, (int)fbary.fragmentShaderBarycentric,
-         V.barycentric ? "run" : V.geom ? "run behind a synthetic geometry shader (DM_VK_BARY_GS; DM_VK_BARY_FLAT=1: a diagnostic Flat approximation, not fixed)" : "are refused (no geometry shaders either)",
+         V.barycentric ? "run" : V.geom ? "run behind a synthetic geometry shader (DM_VK_BARY_GS; [re4-gsfirst-v1] DM_VK_BARY_FLAT=1 no longer overrides it, Flat is only the per-shader fallback)" : "are refused (no geometry shaders either)",
          V.props.limits.maxFragmentInputComponents, V.props.limits.maxGeometryInputComponents, V.props.limits.maxGeometryOutputComponents, V.props.limits.maxGeometryTotalOutputComponents);
     {   // 64-bit image atomics, each fact apart: a driver may have the extension without the feature, or both without R64_UINT storage atomics, and the refusal names the whole set
         VkFormatProperties fp; vk.vkGetPhysicalDeviceFormatProperties(V.pd, VK_FORMAT_R64_UINT, &fp);

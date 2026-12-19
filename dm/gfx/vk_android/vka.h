@@ -507,6 +507,7 @@ void vka_tex_id_peek(int id, char *b, size_t n);   // the same with its storage 
 void vka_tex_feedback(vka_img *const *ims, const uint32_t *levels, int n);   // the open pass's attachments and their levels (n 0: none), for vka_tex_id_view
 int vka_tex_id_in_pass(int id);   // texture ID id's image is an attachment of the open pass (1 = colour, 2 = depth / stencil, 0 = neither)
 int vka_tex_id_in_pass_rec(int id, uint8_t dim);
+int vka_tex_id_fb_overlap(int id, int sid);   // [re4-gsfirst-v1] texture ID id samples an attachment of the open pass at a level its view (after the fb_view_levels cut, sampler sid's pin) still includes: a feedback read Vulkan leaves undefined (vka_draw.c ends the pass)
 int vka_tex_id_ds_planes(int id);   // vka_tex.c: the plane (vka_dsplanes.h) a texture ID of a depth / stencil image reads
 int vka_tex_id_target(int id);                      // the NVN target texture ID id stands for (its view's), -1 = not registered
 int vka_tex_id_3d_mismatch(int id, uint8_t dim);
@@ -605,8 +606,8 @@ VkShaderModule vka_shader_img_module(vka_shader *s, uint64_t umask, uint64_t sma
 VkShaderModule vka_shader_inst_module(vka_shader *s, uint32_t binding, uint32_t loc);   // an instanced variant of the base module (vka_spv_instance), made each call
 VkShaderModule vka_shader_gs_module(vka_shader *s);   // a geometry shader's module with its memory writes made once per primitive (vka_spv_gs_claim)
 VkShaderModule vka_shader_gs_link_module(vka_shader *gs, vka_shader *vs, vka_shader *fs, int claim);   // with the pixel inputs it does not write added (VK_NULL_HANDLE: none to add)
-int vka_shader_bary_gs(const vka_shader *fs);   // the pixel shader runs behind the synthetic geometry shader (DM_VK_BARY_GS, no extension)
-VkShaderModule vka_shader_bary_gs_module(vka_shader *vs, vka_shader *fs);   // that geometry module, made once a pair; VK_NULL_HANDLE = refused by name (logged)
+int vka_shader_bary_gs(const vka_shader *fs);   // the pixel shader runs behind the synthetic geometry shader (DM_VK_BARY_GS, no extension; [re4-gsfirst-v1] a FLAT-fallback shader does not)
+VkShaderModule vka_shader_bary_gs_module(vka_shader *vs, vka_shader *fs, int provoking);   // that geometry module, made once a pair and provoking mode (0 first / 1 last, [re4-gsfirst-v1]); VK_NULL_HANDLE = refused by name (logged)
 #define VKA_GS_CLAIM_BINDING (DMSH_VK_STAGE_GS * DMSH_VK_STAGE_BINDINGS + DMSH_VK_STAGE_BINDINGS - 1)   // set 0: the claim words of such a shader (the stage's last binding)
 VkShaderModule vka_shader_fout_module(vka_shader *s, uint32_t umask, uint32_t smask);
 typedef struct { int variant; uint32_t vin_u, vin_s, fout_u, fout_s; int frz; uint64_t tex_u, tex_s; unsigned tess_mode; } vka_texmod_key;   // variant: DMSH_VK_MOD_*; frz: -1 or the folded GL depth
