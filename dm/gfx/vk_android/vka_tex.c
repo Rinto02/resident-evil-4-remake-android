@@ -3100,6 +3100,18 @@ static int tiled_wb_pipeline(void) {
 // [re4-gsfirst-v1] why a queued tiled write-back did not record, for the census counters (eligibility is not widened here,
 // only named): the queue-time class split is at vka_img_written_lv_at, these are the record-time stages
 enum { TWB_OK = 0, TWB_KIND, TWB_PIPELINE, TWB_NO_STORAGE, TWB_RANGE, TWB_GEOM, TWB_SCRATCH };
+
+// [re4-clue-v1] Write-back storage, placed on demand: lazy placement meant a render target's pool was often
+// never placed (no command named its address), so the copy-back failed "no placed storage" and the CPU read
+// stale bytes (serial 401, 768x432). Place the range first, as ssbo_desc/addr_need do; a sparse virtual
+// address resolves to its physical run. Whole range in one buffer or nothing.
+static int wb_storage(const vka_img *im, uint64_t bytes, VkBuffer *b, VkDeviceSize *o) {
+    if (!im->mem || !bytes) return 0;
+    if (vka_addr((uintptr_t)im->mem, bytes, b, o, NULL)) return 1;
+    mtl_pool_need(im->mem, bytes, "a texture write-back");
+    if (vka_addr((uintptr_t)im->mem, bytes, b, o, NULL)) return 1;
+    return vka_gpu_addr_run((uintptr_t)im->mem, bytes, b, o) >= bytes;
+}
 static int tiled_wb_record(VkCommandBuffer cb, vka_img *im, uint32_t levels) {
     int tgt = twb_tgt_kind(im, 0);   // the profile's target (any DM_VK_TILED_WB mode)
     if (!(tiled_wb_kind(im) || tgt)) return -TWB_KIND;
@@ -3107,7 +3119,7 @@ static int tiled_wb_record(VkCommandBuffer cb, vka_img *im, uint32_t levels) {
     VkDeviceSize align = V.props.limits.minStorageBufferOffsetAlignment;
     VkDeviceSize dst_off;
     VkBuffer dst;
-    if (!vka_addr((uintptr_t)im->mem, im->L.size, &dst, &dst_off, NULL) || dst_off % 4) {
+    if (!wb_storage(im, im->L.size, &dst, &dst_off) || dst_off % 4) {
         static _Atomic unsigned misses;
         if (atomic_fetch_add(&misses, 1) < 8)
             VLOG("block-linear texture %ux%u format %#x: no placed storage at %p", im->w, im->h, im->d.format, im->mem);
@@ -3272,7 +3284,7 @@ void vka_tex_writeback(VkCommandBuffer cb) {
             if (!gob || !img_wb_gob(im, &trb, &trows, &tbase, &th, &td)) {
                 VRED_ONCE("block-linear texture serial %llu %ux%u format %#x queued for a copy-back of no known kind: not copied, the CPU reads what its storage held", (unsigned long long)im->serial, im->w, im->h, im->d.format);
                 unref_locked(im); continue; }
-            if ((im->pgen && nvn_pool_live(im->pool, NULL, NULL) != im->pgen) || !vka_addr((uint64_t)(uintptr_t)im->mem, tbase + 512, &b, &o, NULL) || o % 16) {
+            if ((im->pgen && nvn_pool_live(im->pool, NULL, NULL) != im->pgen) || !wb_storage(im, tbase + 512, &b, &o) || o % 16) {
                 VRED_ONCE("block-linear texture serial %llu (format %#x, pool flags %#x) cannot be copied back into its storage: the CPU reads what it held", (unsigned long long)im->serial, im->d.format,
                           im->pool ? pool_flags(im->pool) : 0); unref_locked(im); continue; }
             VkBufferImageCopy c[32]; uint32_t n = 0;
@@ -3288,7 +3300,7 @@ void vka_tex_writeback(VkCommandBuffer cb) {
             unref_locked(im);
             continue;
         }
-        if ((im->pgen && nvn_pool_live(im->pool, NULL, NULL) != im->pgen) || row % bpb || !vka_addr((uint64_t)(uintptr_t)im->mem, (uint64_t)row * (h - 1) + (uint64_t)im->w * bpb, &b, &o, NULL) || o % (bpb % 4 ? 4 * bpb : bpb)) {
+        if ((im->pgen && nvn_pool_live(im->pool, NULL, NULL) != im->pgen) || row % bpb || !wb_storage(im, (uint64_t)row * (h - 1) + (uint64_t)im->w * bpb, &b, &o) || o % (bpb % 4 ? 4 * bpb : bpb)) {
             VRED_ONCE("linear texture serial %llu (format %#x, row %zu) cannot be copied back into its storage: the CPU reads what it held", (unsigned long long)im->serial, im->d.format, row); unref_locked(im); continue; }
         if (!any) { vka_barrier(cb); any = 1; }
         VkBufferImageCopy c = {o, (uint32_t)(row / bpb), h, {im->aspect, 0, 0, 1}, {0, 0, 0}, {im->w, h, 1}};

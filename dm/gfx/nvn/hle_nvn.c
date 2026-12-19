@@ -4164,7 +4164,9 @@ int nvn_host_readable(uint64_t a, uint64_t n) {
     int ok = 1; pthread_mutex_lock(&g_vp_mu);
     for (int k = 0; k < g_nvp; k++) { struct vpool *v = g_vp[k]; if (a < (uint64_t)(uintptr_t)v->base || a >= (uint64_t)(uintptr_t)v->base + v->len) continue;
         uint64_t o = a - (uint64_t)(uintptr_t)v->base; ok = 0;
-        for (int r = 0; r < v->nrun; r++) if (o >= v->run[r].lo && o + n <= v->run[r].hi) { ok = 1; break; }
+        // [re4-clue-v1] Android never aliases runs into the reservation (vpool_map), so v->run stays empty there and
+        // every sparse address read as unreadable. The page table is the truth on every platform.
+        if (o + n <= v->size) { ok = 1; for (uint64_t q = o; q < o + n;) { const vpte *e = vpt_get(v, q); if (!e || !e->phys) { ok = 0; break; } q += 0x1000 - (q & 0xfff); } }
         break; }
     pthread_mutex_unlock(&g_vp_mu); return ok;
 }
@@ -4226,7 +4228,9 @@ int nvn_sparse_describe(uint64_t a, uint64_t n, uint64_t *pool_base, uint64_t *p
     pthread_mutex_lock(&g_vp_mu); struct vpool *v = vpool_at(NULL, a);
     *pool_base = v ? (uint64_t)(uintptr_t)v->base : 0; *pool_size = v ? v->size : 0; *run = 0;
     int rc = v ? 1 : 0;
-    if (v) { uint64_t phys; pthread_mutex_unlock(&g_vp_mu); *run = nvn_sparse_run(a, n ? n : 0x1000, &phys); return *run ? 2 : rc; }
+    if (v) { uint64_t o = a - (uint64_t)(uintptr_t)v->base; const vpte *e = o < v->size ? vpt_get(v, o) : NULL;
+        if (e && !e->phys && e->gen) rc = 3;   // [re4-clue-v1] mapped once, unmapped since (replay-time state vs record time)
+        uint64_t phys; pthread_mutex_unlock(&g_vp_mu); *run = nvn_sparse_run(a, n ? n : 0x1000, &phys); return *run ? 2 : rc; }
     pthread_mutex_unlock(&g_vp_mu); return rc;
 }
 // Every contiguous mapped run of every sparse virtual pool, by virtual address (the pools are kept sorted by base, offsets

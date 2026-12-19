@@ -1795,7 +1795,8 @@ static void storage_unbound_note(const vka_dstate *d, const vka_shader *sh, int 
     if (r->flags & DMSH_VK_BF_NOSLOT) { reason = "noslot"; rc = 0; SC_INC(g_sc_storage_noslot); SC_INC(g_sc_storage_null); }
     else if (r->what == VKA_R_NULL) { reason = "nothing-bound"; rc = 1; SC_INC(g_sc_storage_null); }
     else if (r->what == VKA_R_BUF) { uint64_t pb, ps, run; int src = r->addr ? nvn_sparse_describe(r->addr, r->size, &pb, &ps, &run) : 0;
-        if (src == 1) { reason = "sparse-null"; rc = 7; SC_INC(g_sc_storage_sparse_null); }   // in-pool, no page: the game's dummy, reads zero by design
+        if (src == 1) { reason = "sparse-null-never-mapped"; rc = 7; SC_INC(g_sc_storage_sparse_null); }   // [re4-clue-v1] in-pool, page never mapped: dummy/sentinel or a mapping we refused
+        else if (src == 3) { reason = "sparse-unmapped-after-map"; rc = 8; SC_INC(g_sc_storage_sparse_null); }   // [re4-clue-v1] was mapped, unmapped by replay time
         else { reason = "addr-not-placed"; rc = 2; SC_INC(g_sc_storage_addr); } }
     else if (r->what == VKA_R_GMEM_MAP || r->what == VKA_R_GMEM_LOG) { reason = "gmem-table-failed"; rc = 3; SC_INC(g_sc_storage_other); }
     else if (r->what == VKA_R_SHARED_SPILL) { reason = "spill-unavailable"; rc = 4; SC_INC(g_sc_storage_other); }
@@ -1816,7 +1817,7 @@ static void storage_unbound_note(const vka_dstate *d, const vka_shader *sh, int 
         so += snprintf(slots + so, sizeof slots - so, "%s%d:%#llx+%#llx%s", so ? "," : "", i, (unsigned long long)d->b.ssbo[st][i].addr, (unsigned long long)d->b.ssbo[st][i].size, used ? "(used)" : "");
     }
     if (r->addr) { uint64_t pb, ps, run; int src = nvn_sparse_describe(r->addr, r->size, &pb, &ps, &run);
-        snprintf(sparse, sizeof sparse, " sparse=%s pool=%#llx+%#llx run=%#llx", src == 0 ? "no-pool" : src == 1 ? "unmapped" : "short-run", (unsigned long long)pb, (unsigned long long)ps, (unsigned long long)run); }
+        snprintf(sparse, sizeof sparse, " sparse=%s pool=%#llx+%#llx run=%#llx", src == 0 ? "no-pool" : src == 1 ? "never-mapped" : src == 3 ? "unmapped-after-map" : "short-run", (unsigned long long)pb, (unsigned long long)ps, (unsigned long long)run); }
     VLOG("[re4-storage-v1] frame %llu unbound storage: stage %d shader %016llx binding %u kind %u flags %#x reg %d off %u reason %s addr %#llx size %#llx bound_ssbo[%s]%s (%d distinct named, DM_VK_STORAGE_LOG)",
          (unsigned long long)vka_frame(), st, (unsigned long long)sh->key, r->binding, r->kind, r->flags, r->reg, r->off, reason,
          (unsigned long long)r->addr, (unsigned long long)r->size, slots, sparse, nseen);
