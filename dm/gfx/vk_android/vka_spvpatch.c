@@ -2679,6 +2679,11 @@ static uint32_t bg_var(bg_gen *g, uint32_t sc, uint32_t t, int32_t loc, int32_t 
     if (builtin >= 0) { uint32_t d[4] = {4u << 16 | OpDecorate, id, DecBuiltIn, (uint32_t)builtin}; if (!put_n(&g->annot, d, 4)) return 0; }
     return id;
 }
+// [re4-qcom-serial-v1] interpolation decoration on a generated GS output, matching the fragment input it feeds:
+// Flat for per-vertex triples / flat or integer varyings, NoPerspective for the no-perspective corner weights.
+// Without these the GS outputs were smooth while the FS inputs are Flat -- Turnip tolerates it, Qualcomm's
+// proprietary compiler is stricter (CI75 stack corruption on the first such pipeline).
+static int bg_decorate(bg_gen *g, uint32_t id, uint32_t dec) { uint32_t d[3] = {3u << 16 | OpDecorate, id, dec}; return put_n(&g->annot, d, 3); }
 static uint32_t bg_null(bg_gen *g, uint32_t t) {
     for (int i = 0; i < g->nnul; i++) if (g->nul[i].t == t) return g->nul[i].id;
     if (g->nnul == 32) return 0;
@@ -2755,15 +2760,16 @@ uint32_t *vka_spv_bary_gs(const uint32_t *vw, size_t vn, const uint32_t *fw, siz
         uint32_t t = bg_type_id(&g, cp[i].io.t); if (!t) FAIL("out of memory");
         if (cp[i].src) { cp[i].in = bg_var(&g, SCInput, bg_array(&g, t, 3), (int32_t)cp[i].io.loc, -1); if (!cp[i].in) FAIL("out of memory"); iface[niface++] = cp[i].in; }
         cp[i].out = bg_var(&g, SCOutput, t, (int32_t)cp[i].io.loc, -1); if (!cp[i].out) FAIL("out of memory"); iface[niface++] = cp[i].out;
+        if ((cp[i].io.flat || cp[i].io.t.kind != 1) && !bg_decorate(&g, cp[i].out, DecFlat)) FAIL("out of memory");
     }
     uint32_t t_v4 = bg_type_id(&g, (bg_type){1, 4, 0}), t_v3 = bg_type_id(&g, (bg_type){1, 3, 0});
     for (int i = 0; i < plan->npv; i++) {
         pv[i].in = bg_var(&g, SCInput, bg_array(&g, t_v4, 3), (int32_t)plan->pv[i].src, -1); if (!pv[i].in) FAIL("out of memory"); iface[niface++] = pv[i].in;
-        for (int k = 0; k < 3; k++) { pv[i].out[k] = bg_var(&g, SCOutput, t_v4, (int32_t)plan->pv[i].loc[k], -1); if (!pv[i].out[k]) FAIL("out of memory"); iface[niface++] = pv[i].out[k]; }
+        for (int k = 0; k < 3; k++) { pv[i].out[k] = bg_var(&g, SCOutput, t_v4, (int32_t)plan->pv[i].loc[k], -1); if (!pv[i].out[k] || !bg_decorate(&g, pv[i].out[k], DecFlat)) FAIL("out of memory"); iface[niface++] = pv[i].out[k]; }
     }
     uint32_t bary_out = 0, bary_np_out = 0, prim_in = 0, prim_out = 0;
     if (plan->bary >= 0) { bary_out = bg_var(&g, SCOutput, t_v3, plan->bary, -1); if (!bary_out) FAIL("out of memory"); iface[niface++] = bary_out; }
-    if (plan->bary_np >= 0) { bary_np_out = bg_var(&g, SCOutput, t_v3, plan->bary_np, -1); if (!bary_np_out) FAIL("out of memory"); iface[niface++] = bary_np_out; }
+    if (plan->bary_np >= 0) { bary_np_out = bg_var(&g, SCOutput, t_v3, plan->bary_np, -1); if (!bary_np_out || !bg_decorate(&g, bary_np_out, 13)) FAIL("out of memory"); iface[niface++] = bary_np_out; }   // NoPerspective
     if (f.prim) {
         uint32_t ti = bg_scalar(&g, 2);
         prim_in = bg_var(&g, SCInput, ti, -1, 7); prim_out = bg_var(&g, SCOutput, ti, -1, 7);

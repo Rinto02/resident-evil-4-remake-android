@@ -2059,12 +2059,12 @@ static void gfx_build(gval *g, size_t len, vka_shader *const sh[VKA_NSTAGE], con
     if (vka_shader_bary_gs(sh[1])) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 16) VLOG("[re4-qcom-serial-v1] compiling synthetic-GS pipeline vertex %016llx fragment %016llx prewarm %d async %d", (unsigned long long)(sh[0] ? sh[0]->key : 0), (unsigned long long)(sh[1] ? sh[1]->key : 0), prewarm, async); }
     pstate *P = malloc(sizeof *P);
     if (P && pstate_fill(P, sh, lay, k)) {   // (else logged by vka_shader_module)
-        if (async && gpl_on() && !P->mesh) {
+        if (async && gpl_on() && !P->mesh && !vka_shader_bary_gs(sh[1])) {   // [re4-qcom-serial-v1] bary-GS pipelines compile whole, no GPL
             uint64_t t1 = now_ns();
             p = gpl_link(P, k);
             if (p) { linked = 1; pthread_mutex_lock(&g_mu); g_ngfx++; g_create_ms += (now_ns() - t1) / 1e6; pthread_mutex_unlock(&g_mu); }
         }
-        else if (!prewarm && !async && gpl_on() && !P->mesh) {   // (a mesh pipeline is made whole: the libraries here are cut for vertex input pipelines)
+        else if (!prewarm && !async && gpl_on() && !P->mesh && !vka_shader_bary_gs(sh[1])) {   // (a mesh pipeline is made whole: the libraries here are cut for vertex input pipelines)
             // The pipeline cache may already hold the optimized one (made in an earlier run): then it is made at once (a fraction of a millisecond), else linked from parts
             P->ci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
             uint64_t t0 = now_ns();
